@@ -2,8 +2,55 @@
 // std.file - Dedicated File Handling and Operations for TAMARIN
 // ============================================================================
 
+public int SEEK_SET = 0;
+public int SEEK_CUR = 1;
+public int SEEK_END = 2;
+
+@cfg(target_os = "windows")
+extern "C" int _fseeki64(*void fp, long offset, int origin);
+@cfg(target_os = "windows")
+extern "C" long _ftelli64(*void fp);
+@cfg(not(target_os = "windows"))
+extern "C" int fseek(*void fp, long offset, int origin);
+@cfg(not(target_os = "windows"))
+extern "C" long ftell(*void fp);
+
+extern "C" {
+    *void fopen(*const u8 filename, *const u8 mode);
+    int fclose(*void stream);
+    u64 fread(*void ptr, u64 size, u64 count, *void stream);
+    u64 fwrite(*const void ptr, u64 size, u64 count, *void stream);
+    int fflush(*void stream);
+    int feof(*void stream);
+    int ferror(*void stream);
+}
+
+@cfg(target_os = "windows")
+int c_fseek(*void fp, long offset, int origin) { return _fseeki64(fp, offset, origin); }
+@cfg(target_os = "windows")
+long c_ftell(*void fp) { return _ftelli64(fp); }
+@cfg(not(target_os = "windows"))
+int c_fseek(*void fp, long offset, int origin) { return fseek(fp, offset, origin); }
+@cfg(not(target_os = "windows"))
+long c_ftell(*void fp) { return ftell(fp); }
+
+int cstr_len_internal(const char buf[]) {
+    int n = (int)len(buf);
+    int i = 0;
+    while (i < n && buf[i] != 0) {
+        i = i + 1;
+    }
+    return i;
+}
+
+const char[] cstr_slice_internal(const char buf[]) {
+    int n = cstr_len_internal(buf);
+    if (n <= 0) { return ""; }
+    return buf[0..n];
+}
+
 public long open(const char path[], const char mode[]) {
-    return __builtin_file_open(path, mode);
+    return __builtin_file_open(cstr_slice_internal(path), cstr_slice_internal(mode));
 }
 
 public int close(long handle) {
@@ -11,33 +58,33 @@ public int close(long handle) {
 }
 
 public int read(const char path[], char buffer[], int maxBytes) {
-    return __builtin_read_file(path, buffer, maxBytes);
+    return __builtin_read_file(cstr_slice_internal(path), buffer, maxBytes);
 }
 
 public int write(const char path[], const char text[]) {
-    return __builtin_write_file(path, text);
+    return __builtin_write_file(cstr_slice_internal(path), text);
 }
 
 public int append(const char path[], const char text[]) {
-    return __builtin_append_file(path, text);
+    return __builtin_append_file(cstr_slice_internal(path), text);
 }
 
 public bool exists(const char path[]) {
-    return __builtin_file_exists(path);
+    return __builtin_file_exists(cstr_slice_internal(path));
 }
 
 public int remove(const char path[]) {
-    return __builtin_file_remove(path);
+    return __builtin_file_remove(cstr_slice_internal(path));
 }
 
 public class File {
 private:
-    long handle;
+    *void fp;
     bool is_open;
 
 public:
     File() {
-        this.handle = 0;
+        this.fp = null;
         this.is_open = false;
     }
 
@@ -51,8 +98,35 @@ public:
         if (this.is_open) {
             this.close();
         }
-        this.handle = __builtin_file_open(path, mode);
-        if (this.handle != 0) {
+        int pLen = cstr_len_internal(path);
+        int mLen = cstr_len_internal(mode);
+        if (pLen <= 0 || mLen <= 0 || pLen > 65536 || mLen > 63) {
+            return false;
+        }
+        u8 modeBuf[64];
+        for (int i = 0; i < mLen; ++i) {
+            modeBuf[i] = (u8)mode[i];
+        }
+        modeBuf[mLen] = 0u8;
+
+        if (pLen < 512) {
+            u8 pathBuf[512];
+            for (int i = 0; i < pLen; ++i) {
+                pathBuf[i] = (u8)path[i];
+            }
+            pathBuf[pLen] = 0u8;
+            this.fp = fopen((*const u8)&pathBuf[0], (*const u8)&modeBuf[0]);
+        } else {
+            u8 heapPath[] = __builtin_alloc<u8>(pLen + 1);
+            for (int i = 0; i < pLen; ++i) {
+                heapPath[i] = (u8)path[i];
+            }
+            heapPath[pLen] = 0u8;
+            this.fp = fopen((*const u8)&heapPath[0], (*const u8)&modeBuf[0]);
+            __builtin_free(heapPath);
+        }
+
+        if (this.fp != null) {
             this.is_open = true;
             return true;
         }
@@ -60,9 +134,9 @@ public:
     }
 
     void close() {
-        if (this.is_open) {
-            __builtin_file_close(this.handle);
-            this.handle = 0;
+        if (this.is_open && this.fp != null) {
+            fclose(this.fp);
+            this.fp = null;
             this.is_open = false;
         }
     }
@@ -72,32 +146,112 @@ public:
     }
 
     int read(char buffer[], int maxBytes) {
-        if (!this.is_open) {
+        if (!this.is_open || this.fp == null) {
             return -1;
         }
-        return __builtin_file_read(this.handle, buffer, maxBytes);
+        int cap = (int)len(buffer);
+        if (maxBytes <= 0 || cap <= 0) {
+            return 0;
+        }
+        int actual = maxBytes;
+        if (actual > cap) { actual = cap; }
+        u64 n = fread((*void)&buffer[0], 1u64, (u64)actual, this.fp);
+        if (n == 0u64 && ferror(this.fp) != 0) {
+            return -1;
+        }
+        return (int)n;
+    }
+
+    int read_bytes(u8 buffer[], int maxBytes) {
+        if (!this.is_open || this.fp == null) {
+            return -1;
+        }
+        int cap = (int)len(buffer);
+        if (maxBytes <= 0 || cap <= 0) {
+            return 0;
+        }
+        int actual = maxBytes;
+        if (actual > cap) { actual = cap; }
+        u64 n = fread((*void)&buffer[0], 1u64, (u64)actual, this.fp);
+        if (n == 0u64 && ferror(this.fp) != 0) {
+            return -1;
+        }
+        return (int)n;
     }
 
     int write(const char text[]) {
-        if (!this.is_open) {
+        if (!this.is_open || this.fp == null) {
             return -1;
         }
-        return __builtin_file_write(this.handle, text);
+        int n = (int)len(text);
+        if (n <= 0) {
+            return 0;
+        }
+        u64 w = fwrite((*const void)&text[0], 1u64, (u64)n, this.fp);
+        if (ferror(this.fp) != 0) {
+            return -1;
+        }
+        return (int)w;
+    }
+
+    int write_cstr(const char text[]) {
+        return this.write(cstr_slice_internal(text));
+    }
+
+    int write_bytes(const u8 data[]) {
+        if (!this.is_open || this.fp == null) {
+            return -1;
+        }
+        int n = (int)len(data);
+        if (n <= 0) {
+            return 0;
+        }
+        u64 w = fwrite((*const void)&data[0], 1u64, (u64)n, this.fp);
+        if (ferror(this.fp) != 0) {
+            return -1;
+        }
+        return (int)w;
     }
 
     int writeLine(const char text[]) {
-        if (!this.is_open) {
+        if (!this.is_open || this.fp == null) {
             return -1;
         }
-        int w1 = __builtin_file_write(this.handle, text);
-        int w2 = __builtin_file_write(this.handle, "\n");
+        int w1 = this.write(text);
+        if (w1 < 0) {
+            return -1;
+        }
+        int w2 = this.write("\n");
+        if (w2 < 0) {
+            return -1;
+        }
         return w1 + w2;
     }
 
+    bool seek(long offset, int origin) {
+        if (!this.is_open || this.fp == null) {
+            return false;
+        }
+        return c_fseek(this.fp, offset, origin) == 0;
+    }
+
+    long tell() {
+        if (!this.is_open || this.fp == null) {
+            return -1L;
+        }
+        return c_ftell(this.fp);
+    }
+
+    bool eof() {
+        if (!this.is_open || this.fp == null) {
+            return true;
+        }
+        return feof(this.fp) != 0;
+    }
+
     void flush() {
-        if (this.is_open) {
-            __builtin_file_flush(this.handle);
+        if (this.is_open && this.fp != null) {
+            fflush(this.fp);
         }
     }
 };
-

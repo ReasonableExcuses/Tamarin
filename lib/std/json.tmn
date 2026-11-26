@@ -22,7 +22,7 @@ public struct JsonStringView {
     int length;
 
     bool equals(const char other[]) {
-        int oLen = len(other);
+        int oLen = (int)len(other);
         if (oLen != this.length) { return false; }
         for (int i = 0; i < this.length; ++i) {
             if (this.buffer[this.start + i] != other[i]) { return false; }
@@ -37,12 +37,16 @@ public struct JsonStringView {
 
 public struct JsonNode {
     int type;        // JSON_*
-    int int_val;     // For Int (and Bool: 0 or 1)
-    float float_val; // For Float
-    int str_start;   // String start offset in document source
+    int int_val;     // For Int (32-bit) and Bool (0 or 1)
+    long i64_val;    // For Int (64-bit)
+    float float_val; // For Float (32-bit)
+    double double_val; // For Float (64-bit)
+    int str_start;   // String start offset in source or decoded_buf
     int str_len;     // String length
+    bool str_decoded;// True if str_start/str_len index decoded_buf
     int key_start;   // Object member key start offset
     int key_len;     // Object member key length
+    bool key_decoded;// True if key_start/key_len index decoded_buf
     int first_child; // Index of first child node in tape (-1 if none)
     int next_sibling;// Index of next sibling node in tape (-1 if none)
     int child_count; // Number of children (for Array and Object)
@@ -58,12 +62,17 @@ public struct JsonDocument {
     int node_count;
     int node_capacity;
     int root_node;
+    char decoded_buf[];
+    int decoded_len;
+    int decoded_cap;
 
     void init() {
         this.node_capacity = 32;
         this.node_count = 0;
         this.root_node = -1;
         this.nodes = __builtin_alloc<JsonNode>(32);
+        this.decoded_len = 0;
+        this.decoded_cap = 0;
     }
 
     ~JsonDocument() {
@@ -73,17 +82,85 @@ public struct JsonDocument {
     void release() {
         if (this.node_capacity > 0) {
             __builtin_free(this.nodes);
+            this.nodes = __builtin_alloc<JsonNode>(0);
             this.node_capacity = 0;
             this.node_count = 0;
             this.root_node = -1;
+        }
+        if (this.decoded_cap > 0) {
+            __builtin_free(this.decoded_buf);
+            this.decoded_buf = __builtin_alloc<char>(0);
+            this.decoded_cap = 0;
+            this.decoded_len = 0;
         }
     }
 
     void reserve(int newCap) {
         if (newCap > this.node_capacity) {
-            this.nodes = __builtin_realloc<JsonNode>(this.nodes, newCap);
+            if (this.node_capacity <= 0) {
+                this.nodes = __builtin_alloc<JsonNode>(newCap);
+            } else {
+                this.nodes = __builtin_realloc<JsonNode>(this.nodes, newCap);
+            }
             this.node_capacity = newCap;
         }
+    }
+
+    void reserve_decoded(int extra) {
+        int needed = this.decoded_len + extra;
+        if (needed > this.decoded_cap) {
+            int newCap = this.decoded_cap * 2;
+            if (newCap < 64) { newCap = 64; }
+            if (newCap < needed) { newCap = needed; }
+            if (this.decoded_cap <= 0) {
+                this.decoded_buf = __builtin_alloc<char>(newCap);
+            } else {
+                this.decoded_buf = __builtin_realloc<char>(this.decoded_buf, newCap);
+            }
+            this.decoded_cap = newCap;
+        }
+    }
+
+    void append_decoded_byte(char c) {
+        this.reserve_decoded(1);
+        this.decoded_buf[this.decoded_len] = c;
+        this.decoded_len = this.decoded_len + 1;
+    }
+
+    void append_decoded_utf8(int cp) {
+        if (cp < 128) {
+            this.append_decoded_byte((char)cp);
+        } else if (cp < 2048) {
+            this.append_decoded_byte((char)(192 | (cp >> 6)));
+            this.append_decoded_byte((char)(128 | (cp & 63)));
+        } else if (cp < 65536) {
+            this.append_decoded_byte((char)(224 | (cp >> 12)));
+            this.append_decoded_byte((char)(128 | ((cp >> 6) & 63)));
+            this.append_decoded_byte((char)(128 | (cp & 63)));
+        } else {
+            this.append_decoded_byte((char)(240 | (cp >> 18)));
+            this.append_decoded_byte((char)(128 | ((cp >> 12) & 63)));
+            this.append_decoded_byte((char)(128 | ((cp >> 6) & 63)));
+            this.append_decoded_byte((char)(128 | (cp & 63)));
+        }
+    }
+
+    int hex_digit(char c) const {
+        if (c >= 48 && c <= 57) { return (int)(c - 48); }
+        if (c >= 65 && c <= 70) { return (int)(c - 55); }
+        if (c >= 97 && c <= 102) { return (int)(c - 87); }
+        return -1;
+    }
+
+    int parse_hex4(int pos, int end) const {
+        if (pos + 4 > end) { return -1; }
+        int val = 0;
+        for (int i = 0; i < 4; ++i) {
+            int d = this.hex_digit(this.source[pos + i]);
+            if (d < 0) { return -1; }
+            val = (val << 4) | d;
+        }
+        return val;
     }
 
     int alloc_node() {
@@ -94,15 +171,19 @@ public struct JsonDocument {
         }
         int id = this.node_count;
         this.node_count = this.node_count + 1;
-        
+
         JsonNode node;
         node.type = JSON_NULL;
         node.int_val = 0;
+        node.i64_val = 0L;
         node.float_val = 0.0f;
+        node.double_val = 0.0;
         node.str_start = 0;
         node.str_len = 0;
+        node.str_decoded = false;
         node.key_start = 0;
         node.key_len = 0;
+        node.key_decoded = false;
         node.first_child = -1;
         node.next_sibling = -1;
         node.child_count = 0;
@@ -124,25 +205,38 @@ public struct JsonDocument {
     bool parse(const char input[]) {
         this.source = input;
         this.node_count = 0;
-        int slen = len(input);
+        this.decoded_len = 0;
+        this.root_node = -1;
+        int slen = (int)len(input);
         int pos = 0;
         this.skip_whitespace(pos, slen);
         if (pos >= slen) {
             return false;
         }
-        this.root_node = this.parse_value(pos, slen);
-        return this.root_node >= 0;
+        int root = this.parse_value(pos, slen, 0);
+        if (root < 0) {
+            this.root_node = -1;
+            return false;
+        }
+        this.skip_whitespace(pos, slen);
+        if (pos != slen) {
+            this.root_node = -1;
+            return false;
+        }
+        this.root_node = root;
+        return true;
     }
 
-    int parse_value(int& pos, int end) {
+    int parse_value(int& pos, int end, int depth) {
+        if (depth > 256) { return -1; }
         this.skip_whitespace(pos, end);
         if (pos >= end) { return -1; }
 
         char c = this.source[pos];
         if (c == 123 /* '{' */) {
-            return this.parse_object(pos, end);
+            return this.parse_object(pos, end, depth + 1);
         } else if (c == 91 /* '[' */) {
-            return this.parse_array(pos, end);
+            return this.parse_array(pos, end, depth + 1);
         } else if (c == 34 /* '"' */) {
             return this.parse_string(pos, end);
         } else if (c == 116 /* 't' */) { // true
@@ -152,6 +246,7 @@ public struct JsonDocument {
                 int nid = this.alloc_node();
                 this.nodes[nid].type = JSON_BOOL;
                 this.nodes[nid].int_val = 1;
+                this.nodes[nid].i64_val = 1L;
                 return nid;
             }
         } else if (c == 102 /* 'f' */) { // false
@@ -162,6 +257,7 @@ public struct JsonDocument {
                 int nid = this.alloc_node();
                 this.nodes[nid].type = JSON_BOOL;
                 this.nodes[nid].int_val = 0;
+                this.nodes[nid].i64_val = 0L;
                 return nid;
             }
         } else if (c == 110 /* 'n' */) { // null
@@ -178,26 +274,107 @@ public struct JsonDocument {
         return -1;
     }
 
-    int parse_string(int& pos, int end) {
-        pos = pos + 1; // skip opening quote '"'
-        int start = pos;
+    bool scan_and_decode_string(int& pos, int end, int& outStart, int& outLen, bool& outDecoded) {
+        if (pos >= end || this.source[pos] != 34 /* '"' */) {
+            return false;
+        }
+        pos = pos + 1; // skip opening quote
+        int rawStart = pos;
+        bool hasEscape = false;
         while (pos < end) {
             char c = this.source[pos];
+            if (c >= 0 && c < 32) {
+                return false; // unescaped control character disallowed by RFC 8259
+            }
             if (c == 92 /* '\\' */) {
-                pos = pos + 2; // skip escape
+                if (pos + 1 >= end) { return false; }
+                hasEscape = true;
+                char esc = this.source[pos + 1];
+                if (esc == 34 || esc == 92 || esc == 47 || esc == 98 ||
+                    esc == 102 || esc == 110 || esc == 114 || esc == 116) {
+                    pos = pos + 2;
+                } else if (esc == 117 /* 'u' */) {
+                    if (this.parse_hex4(pos + 2, end) < 0) { return false; }
+                    pos = pos + 6;
+                } else {
+                    return false;
+                }
             } else if (c == 34 /* '"' */) {
-                int length = pos - start;
+                int rawEnd = pos;
                 pos = pos + 1; // skip closing quote
-                int nid = this.alloc_node();
-                this.nodes[nid].type = JSON_STRING;
-                this.nodes[nid].str_start = start;
-                this.nodes[nid].str_len = length;
-                return nid;
+                if (!hasEscape) {
+                    outStart = rawStart;
+                    outLen = rawEnd - rawStart;
+                    outDecoded = false;
+                    return true;
+                }
+                int decStart = this.decoded_len;
+                int p = rawStart;
+                while (p < rawEnd) {
+                    char sc = this.source[p];
+                    if (sc == 92) {
+                        char esc = this.source[p + 1];
+                        if (esc == 34) { this.append_decoded_byte(34); p = p + 2; }
+                        else if (esc == 92) { this.append_decoded_byte(92); p = p + 2; }
+                        else if (esc == 47) { this.append_decoded_byte(47); p = p + 2; }
+                        else if (esc == 98) { this.append_decoded_byte(8); p = p + 2; }
+                        else if (esc == 102) { this.append_decoded_byte(12); p = p + 2; }
+                        else if (esc == 110) { this.append_decoded_byte(10); p = p + 2; }
+                        else if (esc == 114) { this.append_decoded_byte(13); p = p + 2; }
+                        else if (esc == 116) { this.append_decoded_byte(9); p = p + 2; }
+                        else if (esc == 117) {
+                            int cp1 = this.parse_hex4(p + 2, rawEnd);
+                            p = p + 6;
+                            if (cp1 >= 55296 && cp1 <= 56319) { // high surrogate
+                                if (p + 6 <= rawEnd && this.source[p] == 92 && this.source[p + 1] == 117) {
+                                    int cp2 = this.parse_hex4(p + 2, rawEnd);
+                                    if (cp2 >= 56320 && cp2 <= 57343) {
+                                        int full = 65536 + ((cp1 - 55296) << 10) + (cp2 - 56320);
+                                        this.append_decoded_utf8(full);
+                                        p = p + 6;
+                                    } else {
+                                        this.append_decoded_utf8(65533); // U+FFFD
+                                    }
+                                } else {
+                                    this.append_decoded_utf8(65533);
+                                }
+                            } else if (cp1 >= 56320 && cp1 <= 57343) {
+                                this.append_decoded_utf8(65533);
+                            } else {
+                                this.append_decoded_utf8(cp1);
+                            }
+                        } else {
+                            return false;
+                        }
+                    } else {
+                        this.append_decoded_byte(sc);
+                        p = p + 1;
+                    }
+                }
+                outStart = decStart;
+                outLen = this.decoded_len - decStart;
+                outDecoded = true;
+                return true;
             } else {
                 pos = pos + 1;
             }
         }
-        return -1;
+        return false;
+    }
+
+    int parse_string(int& pos, int end) {
+        int sStart = 0;
+        int sLen = 0;
+        bool sDec = false;
+        if (!this.scan_and_decode_string(pos, end, sStart, sLen, sDec)) {
+            return -1;
+        }
+        int nid = this.alloc_node();
+        this.nodes[nid].type = JSON_STRING;
+        this.nodes[nid].str_start = sStart;
+        this.nodes[nid].str_len = sLen;
+        this.nodes[nid].str_decoded = sDec;
+        return nid;
     }
 
     int parse_number(int& pos, int end) {
@@ -210,27 +387,53 @@ public struct JsonDocument {
             pos = pos + 1;
         }
 
-        int intPart = 0;
+        if (pos >= end || this.source[pos] < 48 || this.source[pos] > 57) {
+            return -1; // missing digits after '-'
+        }
+
+        // RFC 8259: leading zero cannot be followed by another digit
+        if (this.source[pos] == 48 && pos + 1 < end && this.source[pos + 1] >= 48 && this.source[pos + 1] <= 57) {
+            return -1;
+        }
+
+        int intDigitStart = pos;
+        long negAcc = 0L;
+        long minDiv10 = -922337203685477580L;
+        long maxDigit = isNeg ? 8L : 7L;
+        bool intOverflow = false;
+        double floatAcc = 0.0;
+
         while (pos < end) {
             char c = this.source[pos];
             if (c >= 48 && c <= 57) {
-                intPart = intPart * 10 + (c - 48);
+                long d = (long)(c - 48);
+                if (!intOverflow) {
+                    if (negAcc < minDiv10 || (negAcc == minDiv10 && d > maxDigit)) {
+                        intOverflow = true;
+                    } else {
+                        negAcc = negAcc * 10L - d;
+                    }
+                }
+                floatAcc = floatAcc * 10.0 + (double)d;
                 pos = pos + 1;
             } else {
                 break;
             }
         }
+        if (pos == intDigitStart) { return -1; }
 
-        float fracPart = 0.0f;
-        float fracDiv = 1.0f;
         if (pos < end && this.source[pos] == 46 /* '.' */) {
             isFloat = true;
             pos = pos + 1;
+            if (pos >= end || this.source[pos] < 48 || this.source[pos] > 57) {
+                return -1; // missing fractional digits
+            }
+            double scale = 0.1;
             while (pos < end) {
                 char c = this.source[pos];
                 if (c >= 48 && c <= 57) {
-                    fracPart = fracPart * 10.0f + ((float)(c - 48));
-                    fracDiv = fracDiv * 10.0f;
+                    floatAcc = floatAcc + ((double)(c - 48)) * scale;
+                    scale = scale * 0.1;
                     pos = pos + 1;
                 } else {
                     break;
@@ -248,36 +451,68 @@ public struct JsonDocument {
             } else if (pos < end && this.source[pos] == 43 /* '+' */) {
                 pos = pos + 1;
             }
+            if (pos >= end || this.source[pos] < 48 || this.source[pos] > 57) {
+                return -1; // missing exponent digits
+            }
             int expVal = 0;
             while (pos < end && this.source[pos] >= 48 && this.source[pos] <= 57) {
-                expVal = expVal * 10 + (this.source[pos] - 48);
+                if (expVal < 10000) {
+                    expVal = expVal * 10 + (int)(this.source[pos] - 48);
+                }
                 pos = pos + 1;
             }
-            float mul = 1.0f;
-            for (int e = 0; e < expVal; ++e) { mul = mul * 10.0f; }
-            if (expNeg) { fracDiv = fracDiv * mul; }
-            else { fracDiv = fracDiv / mul; }
+            if (floatAcc != 0.0) {
+                if (!expNeg && expVal > 308) {
+                    return -1; // double overflow
+                }
+                if (expNeg && expVal > 350) {
+                    floatAcc = 0.0;
+                } else {
+                    double p10 = 1.0;
+                    double base10 = 10.0;
+                    int ev = expVal;
+                    while (ev > 0) {
+                        if ((ev & 1) != 0) { p10 = p10 * base10; }
+                        ev = ev >> 1;
+                        if (ev > 0) { base10 = base10 * base10; }
+                    }
+                    if (expNeg) { floatAcc = floatAcc / p10; }
+                    else { floatAcc = floatAcc * p10; }
+                }
+            }
+        }
+
+        if (!isFloat && intOverflow) {
+            return -1; // i64 integer overflow
+        }
+
+        if (isFloat) {
+            if (floatAcc != floatAcc || floatAcc > 1.7976931348623157e308 || floatAcc < -1.7976931348623157e308) {
+                return -1;
+            }
         }
 
         int nid = this.alloc_node();
         this.nodes[nid].str_start = start;
         this.nodes[nid].str_len = pos - start;
+        this.nodes[nid].str_decoded = false;
 
         if (isFloat) {
             this.nodes[nid].type = JSON_FLOAT;
-            float f = ((float)intPart) + (fracPart / fracDiv);
-            if (isNeg) { f = -f; }
-            this.nodes[nid].float_val = f;
+            double dv = isNeg ? -floatAcc : floatAcc;
+            this.nodes[nid].double_val = dv;
+            this.nodes[nid].float_val = (float)dv;
         } else {
             this.nodes[nid].type = JSON_INT;
-            int iv = intPart;
-            if (isNeg) { iv = -iv; }
-            this.nodes[nid].int_val = iv;
+            long iv = isNeg ? negAcc : -negAcc;
+            this.nodes[nid].i64_val = iv;
+            this.nodes[nid].int_val = (int)iv;
         }
         return nid;
     }
 
-    int parse_array(int& pos, int end) {
+    int parse_array(int& pos, int end, int depth) {
+        if (depth > 256) { return -1; }
         pos = pos + 1; // skip '['
         int arrId = this.alloc_node();
         this.nodes[arrId].type = JSON_ARRAY;
@@ -290,9 +525,10 @@ public struct JsonDocument {
 
         int prevChild = -1;
         int count = 0;
+        bool closed = false;
         while (pos < end) {
             this.skip_whitespace(pos, end);
-            int childId = this.parse_value(pos, end);
+            int childId = this.parse_value(pos, end, depth);
             if (childId < 0) { return -1; }
 
             if (prevChild < 0) {
@@ -308,16 +544,19 @@ public struct JsonDocument {
                 pos = pos + 1;
             } else if (pos < end && this.source[pos] == 93 /* ']' */) {
                 pos = pos + 1;
+                closed = true;
                 break;
             } else {
                 return -1;
             }
         }
+        if (!closed) { return -1; }
         this.nodes[arrId].child_count = count;
         return arrId;
     }
 
-    int parse_object(int& pos, int end) {
+    int parse_object(int& pos, int end, int depth) {
+        if (depth > 256) { return -1; }
         pos = pos + 1; // skip '{'
         int objId = this.alloc_node();
         this.nodes[objId].type = JSON_OBJECT;
@@ -330,20 +569,15 @@ public struct JsonDocument {
 
         int prevChild = -1;
         int count = 0;
+        bool closed = false;
         while (pos < end) {
             this.skip_whitespace(pos, end);
-            if (pos >= end || this.source[pos] != 34 /* '"' */) {
+            int kStart = 0;
+            int kLen = 0;
+            bool kDec = false;
+            if (!this.scan_and_decode_string(pos, end, kStart, kLen, kDec)) {
                 return -1;
             }
-            pos = pos + 1; // skip quote
-            int kStart = pos;
-            while (pos < end && this.source[pos] != 34) {
-                if (this.source[pos] == 92 /* '\\' */) { pos = pos + 2; }
-                else { pos = pos + 1; }
-            }
-            if (pos >= end) { return -1; }
-            int kLen = pos - kStart;
-            pos = pos + 1; // skip closing quote
 
             this.skip_whitespace(pos, end);
             if (pos >= end || this.source[pos] != 58 /* ':' */) {
@@ -352,11 +586,12 @@ public struct JsonDocument {
             pos = pos + 1; // skip ':'
 
             this.skip_whitespace(pos, end);
-            int valId = this.parse_value(pos, end);
+            int valId = this.parse_value(pos, end, depth);
             if (valId < 0) { return -1; }
 
             this.nodes[valId].key_start = kStart;
             this.nodes[valId].key_len = kLen;
+            this.nodes[valId].key_decoded = kDec;
 
             if (prevChild < 0) {
                 this.nodes[objId].first_child = valId;
@@ -371,11 +606,13 @@ public struct JsonDocument {
                 pos = pos + 1;
             } else if (pos < end && this.source[pos] == 125 /* '}' */) {
                 pos = pos + 1;
+                closed = true;
                 break;
             } else {
                 return -1;
             }
         }
+        if (!closed) { return -1; }
         this.nodes[objId].child_count = count;
         return objId;
     }
@@ -424,12 +661,25 @@ public struct JsonDocument {
         return this.nodes[nid].int_val;
     }
 
+    long as_i64(int nid) const {
+        if (nid < 0 || nid >= this.node_count) { return 0L; }
+        return this.nodes[nid].i64_val;
+    }
+
     float as_float(int nid) const {
         if (nid < 0 || nid >= this.node_count) { return 0.0f; }
         if (this.nodes[nid].type == JSON_INT) {
-            return (float)this.nodes[nid].int_val;
+            return (float)this.nodes[nid].i64_val;
         }
         return this.nodes[nid].float_val;
+    }
+
+    double as_double(int nid) const {
+        if (nid < 0 || nid >= this.node_count) { return 0.0; }
+        if (this.nodes[nid].type == JSON_INT) {
+            return (double)this.nodes[nid].i64_val;
+        }
+        return this.nodes[nid].double_val;
     }
 
     bool as_bool(int nid) const {
@@ -442,14 +692,31 @@ public struct JsonDocument {
         return this.nodes[nid].str_len;
     }
 
+    const char[] str_view(int nid) const {
+        if (nid < 0 || nid >= this.node_count) { return ""; }
+        int s = this.nodes[nid].str_start;
+        int n = this.nodes[nid].str_len;
+        if (n <= 0) { return ""; }
+        if (this.nodes[nid].str_decoded) {
+            return this.decoded_buf[s..(s + n)];
+        }
+        return this.source[s..(s + n)];
+    }
+
     bool str_equals(int nid, const char expected[]) {
         if (nid < 0 || nid >= this.node_count) { return false; }
-        int expectedLen = len(expected);
+        int expectedLen = (int)len(expected);
         int nodeLen = this.nodes[nid].str_len;
         if (expectedLen != nodeLen) { return false; }
         int start = this.nodes[nid].str_start;
-        for (int i = 0; i < nodeLen; ++i) {
-            if (this.source[start + i] != expected[i]) { return false; }
+        if (this.nodes[nid].str_decoded) {
+            for (int i = 0; i < nodeLen; ++i) {
+                if (this.decoded_buf[start + i] != expected[i]) { return false; }
+            }
+        } else {
+            for (int i = 0; i < nodeLen; ++i) {
+                if (this.source[start + i] != expected[i]) { return false; }
+            }
         }
         return true;
     }
@@ -480,16 +747,25 @@ public struct JsonDocument {
 
     int find_field(int nid, const char key[]) {
         if (nid < 0 || nid >= this.node_count) { return -1; }
-        int kLen = len(key);
+        int kLen = (int)len(key);
         int curr = this.nodes[nid].first_child;
         while (curr >= 0) {
             if (this.nodes[curr].key_len == kLen) {
                 int ks = this.nodes[curr].key_start;
                 bool isMatch = true;
-                for (int i = 0; i < kLen; ++i) {
-                    if (this.source[ks + i] != key[i]) {
-                        isMatch = false;
-                        break;
+                if (this.nodes[curr].key_decoded) {
+                    for (int i = 0; i < kLen; ++i) {
+                        if (this.decoded_buf[ks + i] != key[i]) {
+                            isMatch = false;
+                            break;
+                        }
+                    }
+                } else {
+                    for (int i = 0; i < kLen; ++i) {
+                        if (this.source[ks + i] != key[i]) {
+                            isMatch = false;
+                            break;
+                        }
                     }
                 }
                 if (isMatch) {
@@ -507,10 +783,22 @@ public struct JsonDocument {
         return 0;
     }
 
+    long get_i64(int objId, const char key[]) {
+        int fid = this.find_field(objId, key);
+        if (fid >= 0) { return this.as_i64(fid); }
+        return 0L;
+    }
+
     float get_float(int objId, const char key[]) {
         int fid = this.find_field(objId, key);
         if (fid >= 0) { return this.as_float(fid); }
         return 0.0f;
+    }
+
+    double get_double(int objId, const char key[]) {
+        int fid = this.find_field(objId, key);
+        if (fid >= 0) { return this.as_double(fid); }
+        return 0.0;
     }
 
     bool get_bool(int objId, const char key[]) {

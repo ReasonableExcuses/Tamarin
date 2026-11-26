@@ -1513,3 +1513,311 @@ TAMARIN_TEST(Stdlib, ImportStdJsonZeroAlloc) {
     safeRemoveAll(tempDir);
     return true;
 }
+
+// Helper to compile and run a Tamarin snippet via ModuleGraph + LLVMCodeGen
+static bool compileAndRunStdlibSnippet(const std::filesystem::path& tempDir,
+                                       const std::string& name,
+                                       const std::string& source,
+                                       int& outExitCode) {
+    safeRemoveAll(tempDir);
+    std::filesystem::create_directories(tempDir);
+    auto mainPath = tempDir / "main.tmn";
+    writeStdlibTestFile(mainPath, source);
+
+    SourceManager sm;
+    std::ostringstream errs;
+    DiagnosticEngine diag(sm, errs);
+
+    driver::ModuleGraph graph(sm, diag, { tempDir.string(), getStdlibDir() });
+    if (!graph.buildGraph(mainPath.string())) {
+        std::cerr << name << " buildGraph error: " << errs.str() << "\n";
+        return false;
+    }
+
+    sema::Sema sema(diag);
+    if (!sema.analyzeModules(graph.getTopologicalOrder())) {
+        std::cerr << name << " sema error: " << errs.str() << "\n";
+        return false;
+    }
+
+    ir::IRBuilder irBuilder(sema.checker());
+    auto mod = irBuilder.buildProgram(graph.getTopologicalOrder(), "main");
+    if (!mod) return false;
+
+    backend::LLVMCodeGen codegen(*mod, diag);
+    auto llPath  = tempDir / (name + ".ll");
+    auto exePath = tempDir / (name + ".exe");
+    if (!codegen.emitLLVMIRToFile(llPath)) return false;
+    if (!codegen.compileToExecutable(llPath, exePath, 0)) return false;
+
+    outExitCode = runCommand("\"" + exePath.string() + "\"");
+    safeRemoveAll(tempDir);
+    return true;
+}
+
+TAMARIN_TEST(Stdlib, PostReleaseReuseUAFAndViewAliasing) {
+    auto tempDir = std::filesystem::temp_directory_path() / "tamarin_test_std01_02";
+    int ret = -1;
+    bool ok = compileAndRunStdlibSnippet(tempDir, "std01_02",
+        "import std.string as str;\n"
+        "import std.collections.vec as col;\n"
+        "import std.json as json;\n"
+        "int main() {\n"
+        "    str::String s;\n"
+        "    s.init_from(\"hi\");\n"
+        "    if (len(s.view()) != 2) return 1;\n"
+        "    if (!s.equals(s.view())) return 2;\n"
+        "    s.append(s.view());\n"
+        "    if (!s.equals(\"hihi\")) return 3;\n"
+        "    s.append(s.view());\n"
+        "    s.append(s.view());\n"
+        "    if (!s.equals(\"hihihihihihihihi\")) return 4;\n"
+        "    s.release();\n"
+        "    if (s.length() != 0 || s.cap() != 0 || len(s.view()) != 0) return 5;\n"
+        "    s.append(\"world\");\n"
+        "    if (!s.equals(\"world\")) return 6;\n"
+        "    s.release();\n"
+        "    col::Vec<int> v;\n"
+        "    v.init();\n"
+        "    v.push(42);\n"
+        "    if (len(v.as_slice()) != 1) return 7;\n"
+        "    v.release();\n"
+        "    v.push(99);\n"
+        "    if (v.size() != 1 || v[0] != 99) return 8;\n"
+        "    v.release();\n"
+        "    json::JsonDocument doc;\n"
+        "    doc.init();\n"
+        "    if (!doc.parse(\"{\\\"a\\\":1}\")) return 9;\n"
+        "    doc.release();\n"
+        "    if (!doc.parse(\"{\\\"b\\\":2}\")) return 10;\n"
+        "    if (doc.get_int(doc.root(), \"b\") != 2) return 11;\n"
+        "    doc.release();\n"
+        "    return 0;\n"
+        "}\n", ret);
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(ret, 0);
+    return true;
+}
+
+TAMARIN_TEST(Stdlib, VecBoundsAndTryPop) {
+    auto tempDir = std::filesystem::temp_directory_path() / "tamarin_test_std04";
+    int ret = -1;
+    bool ok = compileAndRunStdlibSnippet(tempDir, "std04_ok",
+        "import std.collections.vec as col;\n"
+        "int main() {\n"
+        "    col::Vec<int> v;\n"
+        "    v.init();\n"
+        "    int out = 0;\n"
+        "    if (v.try_pop(out)) return 1;\n"
+        "    v.push(10);\n"
+        "    v.push(20);\n"
+        "    if (v.peek() != 20) return 2;\n"
+        "    if (!v.try_pop(out) || out != 20) return 3;\n"
+        "    if (!v.try_pop(out) || out != 10) return 4;\n"
+        "    if (v.try_pop(out)) return 5;\n"
+        "    v.push(7);\n"
+        "    v.set_unchecked(0, 8);\n"
+        "    if (v.get_unchecked(0) != 8) return 6;\n"
+        "    v.release();\n"
+        "    return 0;\n"
+        "}\n", ret);
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(ret, 0);
+
+    int trapPop = 0;
+    EXPECT_TRUE(compileAndRunStdlibSnippet(tempDir, "std04_trap_pop",
+        "import std.collections.vec as col;\n"
+        "int main() { col::Vec<int> v; v.init(); return v.pop(); }\n", trapPop));
+    EXPECT_TRUE(trapPop != 0);
+
+    int trapGet = 0;
+    EXPECT_TRUE(compileAndRunStdlibSnippet(tempDir, "std04_trap_get",
+        "import std.collections.vec as col;\n"
+        "int main() { col::Vec<int> v; v.init(); v.push(1); return v.get(1); }\n", trapGet));
+    EXPECT_TRUE(trapGet != 0);
+    return true;
+}
+
+TAMARIN_TEST(Stdlib, HashMapTryGetAndTombstoneChurn) {
+    auto tempDir = std::filesystem::temp_directory_path() / "tamarin_test_std05_06";
+    int ret = -1;
+    bool ok = compileAndRunStdlibSnippet(tempDir, "std05_06",
+        "import std.collections.hash_map as hm;\n"
+        "int main() {\n"
+        "    hm::HashMap<int, int> m;\n"
+        "    m.init();\n"
+        "    m.insert(1, 100);\n"
+        "    int val = 0;\n"
+        "    if (!m.try_get(1, val) || val != 100) return 1;\n"
+        "    if (m.try_get(999, val)) return 2;\n"
+        "    for (int k = 10; k < 200; ++k) {\n"
+        "        m.insert(k, k * 2);\n"
+        "        m.remove(k);\n"
+        "    }\n"
+        "    if (m.size() != 1 || m.cap() != 16) return 3;\n"
+        "    m.release();\n"
+        "    m.insert(5, 55);\n"
+        "    if (!m.try_get(5, val) || val != 55) return 4;\n"
+        "    m.release();\n"
+        "    return 0;\n"
+        "}\n", ret);
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(ret, 0);
+
+    int trapGet = 0;
+    EXPECT_TRUE(compileAndRunStdlibSnippet(tempDir, "std05_trap_get",
+        "import std.collections.hash_map as hm;\n"
+        "int main() { hm::HashMap<int, int> m; m.init(); m.insert(1, 99); return m.get(2); }\n", trapGet));
+    EXPECT_TRUE(trapGet != 0);
+    return true;
+}
+
+TAMARIN_TEST(Stdlib, JsonValidationEscapesAndPrecision) {
+    auto tempDir = std::filesystem::temp_directory_path() / "tamarin_test_std07";
+    int ret = -1;
+    bool ok = compileAndRunStdlibSnippet(tempDir, "std07",
+        "import std.json as json;\n"
+        "int main() {\n"
+        "    json::JsonDocument doc;\n"
+        "    doc.init();\n"
+        "    if (doc.parse(\"[1,\")) return 1;\n"
+        "    if (doc.parse(\"{\\\"a\\\":1,\")) return 2;\n"
+        "    if (doc.parse(\"-\")) return 3;\n"
+        "    if (doc.parse(\"1.\")) return 4;\n"
+        "    if (doc.parse(\"1e\")) return 5;\n"
+        "    if (doc.parse(\"123 garbage\")) return 6;\n"
+        "    if (doc.parse(\"1e1000000000\")) return 7;\n"
+        "    if (doc.parse(\"01\")) return 8;\n"
+        "    if (doc.parse(\"\\\"unterminated\\\\\")) return 9;\n"
+        "    char deep[600];\n"
+        "    for (int i = 0; i < 300; ++i) { deep[i] = 91; deep[300 + i] = 93; }\n"
+        "    if (doc.parse(deep)) return 10;\n"
+        "    if (!doc.parse(\"{\\\"k\\\\\\\"1\\\": \\\"a\\\\\\\"b\\\\n\\\\t\\\\\\\\\\\", \\\"big\\\": 9000000000000, \\\"d\\\": 3.141592653589793, \\\"tiny\\\": 1e-1000, \\\"rocket\\\": \\\"\\\\uD83D\\\\uDE80\\\"}\")) return 11;\n"
+        "    int r = doc.root();\n"
+        "    int kf = doc.find_field(r, \"k\\\"1\");\n"
+        "    if (kf < 0 || !doc.str_equals(kf, \"a\\\"b\\n\\t\\\\\")) return 12;\n"
+        "    if (doc.get_i64(r, \"big\") != 9000000000000L) return 13;\n"
+        "    double piJ = doc.get_double(r, \"d\");\n"
+        "    if (piJ < 3.1415926535897 || piJ > 3.1415926535899) return 14;\n"
+        "    if (doc.get_double(r, \"tiny\") != 0.0) return 15;\n"
+        "    int rid = doc.find_field(r, \"rocket\");\n"
+        "    if (rid < 0 || doc.str_length(rid) != 4) return 16;\n"
+        "    doc.release();\n"
+        "    return 0;\n"
+        "}\n", ret);
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(ret, 0);
+    return true;
+}
+
+TAMARIN_TEST(Stdlib, BitSyncMathOverflowAndExtensions) {
+    auto tempDir = std::filesystem::temp_directory_path() / "tamarin_test_std08_10_12";
+    int ret = -1;
+    bool ok = compileAndRunStdlibSnippet(tempDir, "std08_10_12",
+        "import std.bits as bits;\n"
+        "import std.sync as sync;\n"
+        "import std.math as math;\n"
+        "import std.io as io;\n"
+        "int main() {\n"
+        "    if (bits::next_power_of_two(1073741825) != 1073741824) return 1;\n"
+        "    if (bits::rotl(-2147483647 - 1, 1) != 1) return 2;\n"
+        "    if (bits::rotr(1, 1) != (-2147483647 - 1)) return 3;\n"
+        "    if (sync::next_pow2(1073741825) != 1073741824) return 4;\n"
+        "    if (math::ipow(65536, 1) != 65536) return 5;\n"
+        "    if (math::pi() < 3.1415926 || math::pi() > 3.1415927) return 6;\n"
+        "    if (math::e() < 2.7182818 || math::e() > 2.7182819) return 7;\n"
+        "    if (math::floor(2.9) != 2.0 || math::ceil(2.1) != 3.0 || math::round(2.6) != 3.0) return 8;\n"
+        "    if (math::sin(0.0) != 0.0 || math::cos(0.0) != 1.0) return 9;\n"
+        "    if (math::pow(2.0, 10.0) != 1024.0) return 10;\n"
+        "    if (math::exp(0.0) != 1.0 || math::log(1.0) != 0.0) return 11;\n"
+        "    if (math::sinf(0.0f) != 0.0f || math::cosf(0.0f) != 1.0f) return 12;\n"
+        "    sync::SpinLock sl;\n"
+        "    sl.init();\n"
+        "    if (!sl.try_lock()) return 13;\n"
+        "    if (sl.try_lock()) return 14;\n"
+        "    sl.unlock();\n"
+        "    sync::Channel<int> ch;\n"
+        "    ch.init(4);\n"
+        "    ch.send(11);\n"
+        "    ch.close();\n"
+        "    if (ch.try_send(22)) return 15;\n"
+        "    int cv = 0;\n"
+        "    if (!ch.try_recv(cv) || cv != 11) return 16;\n"
+        "    if (ch.try_recv(cv)) return 17;\n"
+        "    io::println_hex(255u64);\n"
+        "    io::println_f64(3.14159, 2);\n"
+        "    return 0;\n"
+        "}\n", ret);
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(ret, 0);
+    return true;
+}
+
+TAMARIN_TEST(Stdlib, FileNulPaddedSeekBinaryStringAndAlgo) {
+    auto tempDir = std::filesystem::temp_directory_path() / "tamarin_test_std09_11_13";
+    safeRemoveAll(tempDir);
+    std::filesystem::create_directories(tempDir);
+    auto binPath = tempDir / "nul_padded.bin";
+    std::string binPathStr = binPath.string();
+    for (char& c : binPathStr) {
+        if (c == '\\') c = '/';
+    }
+
+    int ret = -1;
+    bool ok = compileAndRunStdlibSnippet(tempDir, "std09_11_13",
+        "import std.file as file;\n"
+        "import std.string as str;\n"
+        "import std.algorithms as algo;\n"
+        "int main() {\n"
+        "    char fpath[512];\n"
+        "    int wn = str::write_cstr(fpath, \"" + binPathStr + "\");\n"
+        "    for (int i = wn; i < 512; ++i) { fpath[i] = 0; }\n"
+        "    file::File f;\n"
+        "    if (f.writeLine(\"closed\") != -1) return 1;\n"
+        "    if (!f.open(fpath, \"wb\")) return 2;\n"
+        "    u8 outBytes[4];\n"
+        "    outBytes[0] = 65u8; outBytes[1] = 0u8; outBytes[2] = 66u8; outBytes[3] = 10u8;\n"
+        "    if (f.write_bytes(outBytes) != 4) return 3;\n"
+        "    if (f.tell() != 4L) return 4;\n"
+        "    f.close();\n"
+        "    if (!f.open(fpath, \"rb\")) return 5;\n"
+        "    if (!f.seek(2L, file::SEEK_SET)) return 6;\n"
+        "    u8 inBytes[4];\n"
+        "    if (f.read_bytes(inBytes, 4) != 2 || inBytes[0] != 66u8 || inBytes[1] != 10u8) return 7;\n"
+        "    if (f.read_bytes(inBytes, 4) != 0 || !f.eof()) return 8;\n"
+        "    f.close();\n"
+        "    file::remove(str::from_cstr(fpath));\n"
+        "    str::String s;\n"
+        "    s.init_from(\"  -2147483648  \");\n"
+        "    s.trim();\n"
+        "    if (!s.equals(\"-2147483648\")) return 9;\n"
+        "    if (s.to_int() != (-2147483647 - 1)) return 10;\n"
+        "    s.init_from(\"abc_def_ghi\");\n"
+        "    if (s.find(\"def\") != 4 || !s.contains(\"ghi\") || s.contains(\"xyz\")) return 11;\n"
+        "    if (len(s.substr(4, 3)) != 3) return 12;\n"
+        "    s.init_from(\"2.5e1\");\n"
+        "    double dv = 0.0;\n"
+        "    if (!s.try_to_float(dv) || dv < 24.9 || dv > 25.1) return 13;\n"
+        "    s.release();\n"
+        "    str::FixedString fs;\n"
+        "    fs.init_from(\"hi\");\n"
+        "    fs.append(\"_buf\");\n"
+        "    if (fs.length() != 6) return 14;\n"
+        "    int arr[4]; arr[0] = 4; arr[1] = 2; arr[2] = 3; arr[3] = 1;\n"
+        "    algo::quicksort<int>(arr, -10, 999);\n"
+        "    if (arr[0] != 1 || arr[1] != 2 || arr[2] != 3 || arr[3] != 4) return 15;\n"
+        "    float nanArr[3];\n"
+        "    nanArr[0] = 2.0f; nanArr[1] = 0.0f / 0.0f; nanArr[2] = 1.0f;\n"
+        "    algo::sort<float>(nanArr);\n"
+        "    return 0;\n"
+        "}\n", ret);
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(ret, 0);
+
+    int trapStrGet = 0;
+    EXPECT_TRUE(compileAndRunStdlibSnippet(tempDir, "std11_trap_str_get",
+        "import std.string as str;\n"
+        "int main() { str::String s; s.init_from(\"hi\"); return (int)s.get(2); }\n", trapStrGet));
+    EXPECT_TRUE(trapStrGet != 0);
+    return true;
+}

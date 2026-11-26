@@ -2,6 +2,46 @@
 // std.string - High-Performance Dynamic UTF-8 String for TAMARIN
 // ============================================================================
 
+// C-string helpers for NUL-padded char[N] buffers
+public int cstr_len(const char buf[]) {
+    int n = (int)len(buf);
+    int i = 0;
+    while (i < n && buf[i] != 0) {
+        i = i + 1;
+    }
+    return i;
+}
+
+public const char[] from_cstr(const char buf[]) {
+    int n = cstr_len(buf);
+    if (n <= 0) {
+        return "";
+    }
+    return buf[0..n];
+}
+
+public const char[] trim_cstr(const char buf[]) {
+    return from_cstr(buf);
+}
+
+public int write_cstr(char dst[], const char src[]) {
+    int cap = (int)len(dst);
+    if (cap <= 0) {
+        return 0;
+    }
+    int slen = cstr_len(src);
+    int maxWrite = cap - 1;
+    int n = slen;
+    if (n > maxWrite) {
+        n = maxWrite;
+    }
+    if (n > 0) {
+        __builtin_memcpy<char>(dst, 0, src, 0, n);
+    }
+    dst[n] = 0;
+    return n;
+}
+
 public struct String {
     char buffer[];
     int len;
@@ -15,41 +55,69 @@ public struct String {
     }
 
     void init_from(const char text[]) {
-        int slen = len(text);
+        int slen = (int)len(text);
         int cap = slen + 8;
         if (cap < 16) { cap = 16; }
+        char newBuf[] = __builtin_alloc<char>(cap);
+        if (slen > 0) {
+            __builtin_memcpy<char>(newBuf, 0, text, 0, slen);
+        }
+        newBuf[slen] = 0;
+        if (this.capacity > 0) {
+            __builtin_free(this.buffer);
+        }
         this.capacity = cap;
         this.len = slen;
-        this.buffer = __builtin_alloc<char>(cap);
-        __builtin_memcpy<char>(this.buffer, 0, text, 0, slen);
-        this.buffer[slen] = 0;
+        this.buffer = newBuf;
     }
 
     ~String() {
-        if (this.capacity > 0) {
-            __builtin_free(this.buffer);
-            this.capacity = 0;
-            this.len = 0;
-        }
+        this.release();
     }
 
     void reserve(int newCap) {
         if (newCap > this.capacity) {
-            this.buffer = __builtin_realloc<char>(this.buffer, newCap);
+            if (this.capacity <= 0) {
+                this.buffer = __builtin_alloc<char>(newCap);
+            } else {
+                this.buffer = __builtin_realloc<char>(this.buffer, newCap);
+            }
             this.capacity = newCap;
         }
     }
 
     void append(const char text[]) {
-        int slen = len(text);
+        int slen = (int)len(text);
+        if (slen <= 0) {
+            if (this.capacity <= 0) {
+                this.init();
+            }
+            return;
+        }
         if (this.len + slen + 1 > this.capacity) {
             int newCap = (this.len + slen + 1) * 2;
             if (newCap < 16) { newCap = 16; }
-            this.reserve(newCap);
+            char newBuf[] = __builtin_alloc<char>(newCap);
+            if (this.len > 0 && this.capacity > 0) {
+                __builtin_memcpy<char>(newBuf, 0, this.buffer, 0, this.len);
+            }
+            __builtin_memcpy<char>(newBuf, this.len, text, 0, slen);
+            if (this.capacity > 0) {
+                __builtin_free(this.buffer);
+            }
+            this.buffer = newBuf;
+            this.capacity = newCap;
+            this.len = this.len + slen;
+            this.buffer[this.len] = 0;
+            return;
         }
-        __builtin_memcpy<char>(this.buffer, this.len, text, 0, slen);
+        __builtin_memmove<char>(this.buffer, this.len, text, 0, slen);
         this.len = this.len + slen;
         this.buffer[this.len] = 0;
+    }
+
+    void push_str(const char text[]) {
+        this.append(text);
     }
 
     void push_char(char c) {
@@ -63,16 +131,112 @@ public struct String {
         this.buffer[this.len] = 0;
     }
 
+    void append_int(int val) {
+        if (val == 0) {
+            this.push_char(48);
+            return;
+        }
+        this.append_i64((long)val);
+    }
+
+    void append_i64(long val) {
+        if (val == 0L) {
+            this.push_char(48);
+            return;
+        }
+        char tmp[32];
+        int n = 0;
+        bool neg = val < 0L;
+        long v = val;
+        if (!neg) {
+            v = -val;
+        }
+        while (v < 0L) {
+            long q = v / 10L;
+            int digit = (int)(-(v - q * 10L));
+            tmp[n] = (char)(48 + digit);
+            n = n + 1;
+            v = q;
+        }
+        if (neg) {
+            this.push_char(45);
+        }
+        int k = n - 1;
+        while (k >= 0) {
+            this.push_char(tmp[k]);
+            k = k - 1;
+        }
+    }
+
+    void append_hex(u64 val) {
+        if (val == 0u64) {
+            this.push_char(48);
+            return;
+        }
+        char tmp[16];
+        int n = 0;
+        u64 v = val;
+        while (v > 0u64) {
+            int nib = (int)(v & 15u64);
+            if (nib < 10) {
+                tmp[n] = (char)(48 + nib);
+            } else {
+                tmp[n] = (char)(87 + nib); // 'a'..'f'
+            }
+            n = n + 1;
+            v = v >> 4u64;
+        }
+        int k = n - 1;
+        while (k >= 0) {
+            this.push_char(tmp[k]);
+            k = k - 1;
+        }
+    }
+
     char get(int idx) {
+        if (idx < 0 || idx >= this.len) {
+            return this.buffer[-1];
+        }
         return this.buffer[idx];
     }
 
     void set(int idx, char c) {
+        if (idx < 0 || idx >= this.len) {
+            this.buffer[-1] = c;
+            return;
+        }
         this.buffer[idx] = c;
     }
 
+    char get_unchecked(int idx) {
+        return __builtin_get_unchecked<char>(this.buffer, idx);
+    }
+
+    void set_unchecked(int idx, char c) {
+        __builtin_set_unchecked<char>(this.buffer, idx, c);
+    }
+
     const char[] view() const {
-        return this.buffer;
+        if (this.len <= 0 || this.capacity <= 0) {
+            return "";
+        }
+        return this.buffer[0..this.len];
+    }
+
+    const char[] substr(int start, int count) const {
+        if (this.len <= 0 || this.capacity <= 0 || count <= 0 || start >= this.len) {
+            return "";
+        }
+        int s = start;
+        if (s < 0) { s = 0; }
+        int endIdx = s + count;
+        if (endIdx < s || endIdx > this.len) {
+            endIdx = this.len;
+        }
+        if (s >= endIdx) {
+            return "";
+        }
+        return this.buffer[s..endIdx];
     }
 
     int length() const {
@@ -95,7 +259,7 @@ public struct String {
     }
 
     bool starts_with(const char prefix[]) {
-        int pLen = len(prefix);
+        int pLen = (int)len(prefix);
         if (pLen > this.len) { return false; }
         for (int i = 0; i < pLen; ++i) {
             if (this.buffer[i] != prefix[i]) { return false; }
@@ -104,7 +268,7 @@ public struct String {
     }
 
     bool ends_with(const char suffix[]) {
-        int sLen = len(suffix);
+        int sLen = (int)len(suffix);
         if (sLen > this.len) { return false; }
         int offset = this.len - sLen;
         for (int i = 0; i < sLen; ++i) {
@@ -114,7 +278,7 @@ public struct String {
     }
 
     bool equals(const char other[]) {
-        int oLen = len(other);
+        int oLen = (int)len(other);
         if (oLen != this.len) { return false; }
         for (int i = 0; i < this.len; ++i) {
             if (this.buffer[i] != other[i]) { return false; }
@@ -122,32 +286,356 @@ public struct String {
         return true;
     }
 
-    int to_int() {
-        int res = 0;
+    int find(const char needle[]) const {
+        int nLen = (int)len(needle);
+        if (nLen == 0) { return 0; }
+        if (nLen > this.len || this.capacity <= 0) { return -1; }
+        int limit = this.len - nLen;
+        for (int i = 0; i <= limit; ++i) {
+            bool ok = true;
+            for (int j = 0; j < nLen; ++j) {
+                if (this.buffer[i + j] != needle[j]) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) { return i; }
+        }
+        return -1;
+    }
+
+    bool contains(const char needle[]) const {
+        return this.find(needle) >= 0;
+    }
+
+    const char[] trim_view() const {
+        if (this.len <= 0 || this.capacity <= 0) { return ""; }
+        int s = 0;
+        while (s < this.len) {
+            char c = this.buffer[s];
+            if (c == 32 || c == 9 || c == 10 || c == 13) {
+                s = s + 1;
+            } else {
+                break;
+            }
+        }
+        int e = this.len;
+        while (e > s) {
+            char c = this.buffer[e - 1];
+            if (c == 32 || c == 9 || c == 10 || c == 13) {
+                e = e - 1;
+            } else {
+                break;
+            }
+        }
+        if (s >= e) { return ""; }
+        return this.buffer[s..e];
+    }
+
+    void trim() {
+        if (this.len <= 0 || this.capacity <= 0) { return; }
+        int s = 0;
+        while (s < this.len) {
+            char c = this.buffer[s];
+            if (c == 32 || c == 9 || c == 10 || c == 13) {
+                s = s + 1;
+            } else {
+                break;
+            }
+        }
+        int e = this.len;
+        while (e > s) {
+            char c = this.buffer[e - 1];
+            if (c == 32 || c == 9 || c == 10 || c == 13) {
+                e = e - 1;
+            } else {
+                break;
+            }
+        }
+        int newLen = e - s;
+        if (s > 0 && newLen > 0) {
+            __builtin_memmove<char>(this.buffer, 0, this.buffer, s, newLen);
+        }
+        this.len = newLen;
+        this.buffer[newLen] = 0;
+    }
+
+    bool try_to_int(int& out) {
+        if (this.len <= 0 || this.capacity <= 0) { return false; }
         int i = 0;
         bool neg = false;
-        if (this.len > 0 && this.buffer[0] == 45 /* '-' */) {
+        if (this.buffer[0] == 45 /* '-' */) {
             neg = true;
             i = 1;
+        } else if (this.buffer[0] == 43 /* '+' */) {
+            i = 1;
         }
+        if (i >= this.len) { return false; }
+        char first = this.buffer[i];
+        if (first < 48 || first > 57) { return false; }
+
+        int acc = 0; // accumulate negatively
+        int minDiv10 = -214748364; // (-2147483648) / 10
+        int maxDigit = neg ? 8 : 7;
         while (i < this.len) {
             char c = this.buffer[i];
-            if (c >= 48 /* '0' */ && c <= 57 /* '9' */) {
-                res = res * 10 + (c - 48);
+            if (c >= 48 && c <= 57) {
+                int d = (int)(c - 48);
+                if (acc < minDiv10 || (acc == minDiv10 && d > maxDigit)) {
+                    return false;
+                }
+                acc = acc * 10 - d;
+                i = i + 1;
+            } else {
+                break;
+            }
+        }
+        if (neg) {
+            out = acc;
+        } else {
+            out = -acc;
+        }
+        return true;
+    }
+
+    int to_int() {
+        if (this.len <= 0 || this.capacity <= 0) { return 0; }
+        int i = 0;
+        bool neg = false;
+        if (this.buffer[0] == 45 /* '-' */) {
+            neg = true;
+            i = 1;
+        } else if (this.buffer[0] == 43 /* '+' */) {
+            i = 1;
+        }
+        int acc = 0;
+        int minDiv10 = -214748364;
+        int maxDigit = neg ? 8 : 7;
+        while (i < this.len) {
+            char c = this.buffer[i];
+            if (c >= 48 && c <= 57) {
+                int d = (int)(c - 48);
+                if (acc < minDiv10 || (acc == minDiv10 && d > maxDigit)) {
+                    return neg ? (-2147483647 - 1) : 2147483647;
+                }
+                acc = acc * 10 - d;
             } else {
                 break;
             }
             i = i + 1;
         }
-        if (neg) { return -res; }
-        return res;
+        if (neg) { return acc; }
+        return -acc;
+    }
+
+    bool try_to_i64(long& out) {
+        if (this.len <= 0 || this.capacity <= 0) { return false; }
+        int i = 0;
+        bool neg = false;
+        if (this.buffer[0] == 45 /* '-' */) {
+            neg = true;
+            i = 1;
+        } else if (this.buffer[0] == 43 /* '+' */) {
+            i = 1;
+        }
+        if (i >= this.len) { return false; }
+        char first = this.buffer[i];
+        if (first < 48 || first > 57) { return false; }
+
+        long acc = 0L;
+        long minDiv10 = -922337203685477580L;
+        long maxDigit = neg ? 8L : 7L;
+        while (i < this.len) {
+            char c = this.buffer[i];
+            if (c >= 48 && c <= 57) {
+                long d = (long)(c - 48);
+                if (acc < minDiv10 || (acc == minDiv10 && d > maxDigit)) {
+                    return false;
+                }
+                acc = acc * 10L - d;
+                i = i + 1;
+            } else {
+                break;
+            }
+        }
+        if (neg) {
+            out = acc;
+        } else {
+            out = -acc;
+        }
+        return true;
+    }
+
+    long to_i64() {
+        long out = 0L;
+        if (this.try_to_i64(out)) { return out; }
+        return 0L;
+    }
+
+    bool try_to_float(double& out) {
+        if (this.len <= 0 || this.capacity <= 0) { return false; }
+        int i = 0;
+        bool neg = false;
+        if (this.buffer[0] == 45 /* '-' */) {
+            neg = true;
+            i = 1;
+        } else if (this.buffer[0] == 43 /* '+' */) {
+            i = 1;
+        }
+        double val = 0.0;
+        bool hasDigits = false;
+        while (i < this.len && this.buffer[i] >= 48 && this.buffer[i] <= 57) {
+            val = val * 10.0 + (double)(this.buffer[i] - 48);
+            hasDigits = true;
+            i = i + 1;
+        }
+        if (i < this.len && this.buffer[i] == 46 /* '.' */) {
+            i = i + 1;
+            double scale = 0.1;
+            while (i < this.len && this.buffer[i] >= 48 && this.buffer[i] <= 57) {
+                val = val + (double)(this.buffer[i] - 48) * scale;
+                scale = scale * 0.1;
+                hasDigits = true;
+                i = i + 1;
+            }
+        }
+        if (!hasDigits) { return false; }
+        if (i < this.len && (this.buffer[i] == 101 || this.buffer[i] == 69)) {
+            int savePos = i;
+            i = i + 1;
+            bool expNeg = false;
+            if (i < this.len && this.buffer[i] == 45) {
+                expNeg = true;
+                i = i + 1;
+            } else if (i < this.len && this.buffer[i] == 43) {
+                i = i + 1;
+            }
+            if (i >= this.len || this.buffer[i] < 48 || this.buffer[i] > 57) {
+                i = savePos;
+            } else {
+                int expVal = 0;
+                while (i < this.len && this.buffer[i] >= 48 && this.buffer[i] <= 57) {
+                    if (expVal < 10000) {
+                        expVal = expVal * 10 + (int)(this.buffer[i] - 48);
+                    }
+                    i = i + 1;
+                }
+                if (val != 0.0) {
+                    if (!expNeg && expVal > 308) { return false; }
+                    if (expNeg && expVal > 350) {
+                        val = 0.0;
+                    } else {
+                        double p10 = 1.0;
+                        double b10 = 10.0;
+                        int ev = expVal;
+                        while (ev > 0) {
+                            if ((ev & 1) != 0) { p10 = p10 * b10; }
+                            ev = ev >> 1;
+                            if (ev > 0) { b10 = b10 * b10; }
+                        }
+                        if (expNeg) { val = val / p10; }
+                        else { val = val * p10; }
+                    }
+                }
+            }
+        }
+        if (val != val || val > 1.7976931348623157e308 || val < -1.7976931348623157e308) {
+            return false;
+        }
+        out = neg ? -val : val;
+        return true;
+    }
+
+    double to_float() {
+        double out = 0.0;
+        if (this.try_to_float(out)) { return out; }
+        return 0.0;
     }
 
     void release() {
         if (this.capacity > 0) {
             __builtin_free(this.buffer);
+            this.buffer = __builtin_alloc<char>(0);
             this.capacity = 0;
             this.len = 0;
         }
+    }
+};
+
+// Fixed-capacity stack C-string buffer (256 bytes, always NUL-terminated)
+public struct FixedString {
+    u8 data[256];
+    int len;
+
+    void init() {
+        this.len = 0;
+        this.data[0] = 0u8;
+    }
+
+    void init_from(const char text[]) {
+        int n = cstr_len(text);
+        if (n > 255) { n = 255; }
+        for (int i = 0; i < n; ++i) {
+            this.data[i] = (u8)text[i];
+        }
+        this.len = n;
+        this.data[n] = 0u8;
+    }
+
+    void clear() {
+        this.len = 0;
+        this.data[0] = 0u8;
+    }
+
+    bool push_char(char c) {
+        if (this.len >= 255) { return false; }
+        this.data[this.len] = (u8)c;
+        this.len = this.len + 1;
+        this.data[this.len] = 0u8;
+        return true;
+    }
+
+    bool append(const char text[]) {
+        int slen = cstr_len(text);
+        int avail = 255 - this.len;
+        bool truncated = false;
+        if (slen > avail) {
+            slen = avail;
+            truncated = true;
+        }
+        for (int i = 0; i < slen; ++i) {
+            this.data[this.len + i] = (u8)text[i];
+        }
+        this.len = this.len + slen;
+        this.data[this.len] = 0u8;
+        return !truncated;
+    }
+
+    int length() const { return this.len; }
+    int cap() const { return 255; }
+    bool is_empty() const { return this.len == 0; }
+
+    *const u8 as_cstr() {
+        this.data[this.len] = 0u8;
+        return (*const u8)&this.data[0];
+    }
+
+    const u8[] bytes() const {
+        return this.data[0..this.len];
+    }
+
+    char get(int idx) const {
+        if (idx < 0 || idx >= this.len) {
+            return (char)this.data[-1];
+        }
+        return (char)this.data[idx];
+    }
+
+    void set(int idx, char c) {
+        if (idx < 0 || idx >= this.len) {
+            this.data[-1] = 0u8;
+            return;
+        }
+        this.data[idx] = (u8)c;
     }
 };

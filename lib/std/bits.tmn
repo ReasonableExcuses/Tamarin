@@ -36,19 +36,24 @@ public bool is_power_of_two(int x) {
 
 public int next_power_of_two(int x) {
     if (x <= 1) { return 1; }
+    if (x > 1073741824) { return 1073741824; } // Max signed 32-bit power of two (2^30)
     return 1 << (32 - __builtin_clz(x - 1));
 }
 
 public int rotl(int x, int r) {
     int shift = r & 31;
     if (shift == 0) { return x; }
-    return (x << shift) | ((x >> (32 - shift)) & ((1 << shift) - 1));
+    u32 ux = (u32)x;
+    u32 res = (ux << (u32)shift) | (ux >> (u32)(32 - shift));
+    return (int)res;
 }
 
 public int rotr(int x, int r) {
     int shift = r & 31;
     if (shift == 0) { return x; }
-    return ((x >> shift) & ((1 << (32 - shift)) - 1)) | (x << (32 - shift));
+    u32 ux = (u32)x;
+    u32 res = (ux >> (u32)shift) | (ux << (u32)(32 - shift));
+    return (int)res;
 }
 
 public int hash_code(int x) {

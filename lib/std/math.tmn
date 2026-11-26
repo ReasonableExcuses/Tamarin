@@ -2,6 +2,34 @@
 // std.math - Common Mathematical Functions for TAMARIN
 // ============================================================================
 
+public const double PI   = 3.14159265358979323846;
+public const double E    = 2.71828182845904523536;
+public const float  PI_F = 3.14159265f;
+public const float  E_F  = 2.71828183f;
+
+public double pi()   { return 3.14159265358979323846; }
+public double e()    { return 2.71828182845904523536; }
+public float  pi_f() { return 3.14159265f; }
+public float  e_f()  { return 2.71828183f; }
+
+extern "C" {
+    public double sin(double x);
+    public double cos(double x);
+    public double tan(double x);
+    public double asin(double x);
+    public double acos(double x);
+    public double atan(double x);
+    public double atan2(double y, double x);
+    public double pow(double base, double exp);
+    public double exp(double x);
+    public double log(double x);
+    public double log10(double x);
+    public double floor(double x);
+    public double ceil(double x);
+    public double round(double x);
+    public double trunc(double x);
+}
+
 public int abs(int x) {
     if (x == -2147483647 - 1) {
         return 2147483647;
@@ -14,6 +42,13 @@ public int abs(int x) {
 
 public float fabs(float x) {
     if (x < 0.0f || (x == 0.0f && (1.0f / x) < 0.0f)) {
+        return -x;
+    }
+    return x;
+}
+
+public double fabsd(double x) {
+    if (x < 0.0 || (x == 0.0 && (1.0 / x) < 0.0)) {
         return -x;
     }
     return x;
@@ -59,6 +94,20 @@ public float fmax(float a, float b) {
     return b;
 }
 
+public double fmin_d(double a, double b) {
+    if (a != a) { return b; }
+    if (b != b) { return a; }
+    if (a < b) { return a; }
+    return b;
+}
+
+public double fmax_d(double a, double b) {
+    if (a != a) { return b; }
+    if (b != b) { return a; }
+    if (a > b) { return a; }
+    return b;
+}
+
 public int clamp(int val, int low, int high) {
     if (low > high) {
         int tmp = low;
@@ -89,6 +138,17 @@ public float fclamp(float val, float low, float high) {
     return val;
 }
 
+public double dclamp(double val, double low, double high) {
+    if (low > high) {
+        double tmp = low;
+        low = high;
+        high = tmp;
+    }
+    if (val < low) { return low; }
+    if (val > high) { return high; }
+    return val;
+}
+
 public int ipow(int base, int exp) {
     if (exp < 0) {
         if (base == 1) {
@@ -110,8 +170,10 @@ public int ipow(int base, int exp) {
         if ((exp & 1) != 0) {
             res *= base;
         }
-        base *= base;
         exp = exp >> 1;
+        if (exp > 0) {
+            base *= base;
+        }
     }
     return res;
 }
@@ -124,3 +186,18 @@ public double sqrt(double x) {
     return __builtin_sqrt(x);
 }
 
+public float sinf(float x) { return (float)sin((double)x); }
+public float cosf(float x) { return (float)cos((double)x); }
+public float tanf(float x) { return (float)tan((double)x); }
+public float asinf(float x) { return (float)asin((double)x); }
+public float acosf(float x) { return (float)acos((double)x); }
+public float atanf(float x) { return (float)atan((double)x); }
+public float atan2f(float y, float x) { return (float)atan2((double)y, (double)x); }
+public float powf(float base, float e) { return (float)pow((double)base, (double)e); }
+public float expf(float x) { return (float)exp((double)x); }
+public float logf(float x) { return (float)log((double)x); }
+public float log10f(float x) { return (float)log10((double)x); }
+public float floorf(float x) { return (float)floor((double)x); }
+public float ceilf(float x) { return (float)ceil((double)x); }
+public float roundf(float x) { return (float)round((double)x); }
+public float truncf(float x) { return (float)trunc((double)x); }

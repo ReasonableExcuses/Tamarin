@@ -21,24 +21,30 @@ public struct Vec<T> {
     }
 
     ~Vec() {
-        if (this.capacity > 0) {
-            __builtin_free(this.buffer);
-            this.capacity = 0;
-            this.length = 0;
-        }
+        this.release();
     }
 
     void reserve(int newCap) {
         if (newCap > this.capacity) {
-            this.buffer = __builtin_realloc<T>(this.buffer, newCap);
+            if (this.capacity <= 0) {
+                this.buffer = __builtin_alloc<T>(newCap);
+            } else {
+                this.buffer = __builtin_realloc<T>(this.buffer, newCap);
+            }
             this.capacity = newCap;
         }
     }
 
     void push(T val) {
         if (this.length >= this.capacity) {
-            int newCap = this.capacity * 2;
-            if (newCap < 4) { newCap = 4; }
+            int newCap = 4;
+            if (this.capacity > 0) {
+                if (this.capacity > 1073741823) {
+                    newCap = 2147483647;
+                } else {
+                    newCap = this.capacity * 2;
+                }
+            }
             this.reserve(newCap);
         }
         __builtin_set_unchecked<T>(this.buffer, this.length, val);
@@ -51,24 +57,57 @@ public struct Vec<T> {
     }
 
     T pop() {
+        if (this.length <= 0) {
+            return this.buffer[-1];
+        }
         this.length = this.length - 1;
         return __builtin_get_unchecked<T>(this.buffer, this.length);
     }
 
+    bool try_pop(T& out) {
+        if (this.length <= 0) {
+            return false;
+        }
+        this.length = this.length - 1;
+        out = __builtin_get_unchecked<T>(this.buffer, this.length);
+        return true;
+    }
+
     T get(int idx) {
+        if (idx < 0 || idx >= this.length) {
+            return this.buffer[-1];
+        }
         return __builtin_get_unchecked<T>(this.buffer, idx);
     }
 
     void set(int idx, T val) {
+        if (idx < 0 || idx >= this.length) {
+            this.buffer[-1] = val;
+            return;
+        }
+        __builtin_set_unchecked<T>(this.buffer, idx, val);
+    }
+
+    T get_unchecked(int idx) {
+        return __builtin_get_unchecked<T>(this.buffer, idx);
+    }
+
+    void set_unchecked(int idx, T val) {
         __builtin_set_unchecked<T>(this.buffer, idx, val);
     }
 
     T at(int idx) {
+        if (idx < 0 || idx >= this.length) {
+            return this.buffer[-1];
+        }
         return this.buffer[idx];
     }
 
     T peek() {
-        return this.buffer[this.length - 1];
+        if (this.length <= 0) {
+            return this.buffer[-1];
+        }
+        return __builtin_get_unchecked<T>(this.buffer, this.length - 1);
     }
 
     int size() const {
@@ -88,12 +127,13 @@ public struct Vec<T> {
     }
 
     T[] as_slice() {
-        return this.buffer;
+        return this.buffer[0..this.length];
     }
 
     void release() {
         if (this.capacity > 0) {
             __builtin_free(this.buffer);
+            this.buffer = __builtin_alloc<T>(0);
             this.capacity = 0;
             this.length = 0;
         }

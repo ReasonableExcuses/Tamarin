@@ -38,12 +38,103 @@ public void printNewline() {
     __builtin_println();
 }
 
+public void print_i64(long val) {
+    __builtin_print(val);
+}
+
+public void println_i64(long val) {
+    __builtin_println(val);
+}
+
+public void print_hex(u64 val) {
+    char buf[18];
+    buf[0] = 48;  // '0'
+    buf[1] = 120; // 'x'
+    if (val == 0u64) {
+        buf[2] = 48;
+        __builtin_print(buf[0..3]);
+        return;
+    }
+    char rev[16];
+    int n = 0;
+    u64 v = val;
+    while (v > 0u64) {
+        int nib = (int)(v & 15u64);
+        if (nib < 10) {
+            rev[n] = (char)(48 + nib);
+        } else {
+            rev[n] = (char)(87 + nib);
+        }
+        n = n + 1;
+        v = v >> 4u64;
+    }
+    for (int i = 0; i < n; ++i) {
+        buf[2 + i] = rev[n - 1 - i];
+    }
+    __builtin_print(buf[0..(2 + n)]);
+}
+
+public void println_hex(u64 val) {
+    print_hex(val);
+    __builtin_println();
+}
+
+public void print_f64(double val, int decimals) {
+    if (val != val) {
+        __builtin_print("NaN");
+        return;
+    }
+    if (val < 0.0) {
+        __builtin_print("-");
+        val = -val;
+    }
+    if (decimals < 0) { decimals = 0; }
+    if (decimals > 12) { decimals = 12; }
+    long intPart = (long)val;
+    double fracPart = val - (double)intPart;
+    __builtin_print(intPart);
+    if (decimals > 0) {
+        __builtin_print(".");
+        char fracBuf[12];
+        for (int i = 0; i < decimals; ++i) {
+            fracPart = fracPart * 10.0;
+            int d = (int)fracPart;
+            if (d < 0) { d = 0; }
+            if (d > 9) { d = 9; }
+            fracBuf[i] = (char)(48 + d);
+            fracPart = fracPart - (double)d;
+        }
+        __builtin_print(fracBuf[0..decimals]);
+    }
+}
+
+public void println_f64(double val, int decimals) {
+    print_f64(val, decimals);
+    __builtin_println();
+}
+
+public void print_cstr(const char buf[]) {
+    int n = (int)len(buf);
+    int i = 0;
+    while (i < n && buf[i] != 0) {
+        i = i + 1;
+    }
+    if (i > 0) {
+        __builtin_print(buf[0..i]);
+    }
+}
+
+public void println_cstr(const char buf[]) {
+    print_cstr(buf);
+    __builtin_println();
+}
+
 public int readLine(char buffer[], int maxBytes) {
     return __builtin_get_input(buffer, maxBytes);
 }
 
-public const char[] getInput() {
-    return __builtin_get_input();
+public int getInput(char buffer[], int maxBytes) {
+    return __builtin_get_input(buffer, maxBytes);
 }
 
 public long openFile(const char path[], const char mode[]) {
@@ -73,4 +164,3 @@ public bool fileExists(const char path[]) {
 public int removeFile(const char path[]) {
     return __builtin_file_remove(path);
 }
-

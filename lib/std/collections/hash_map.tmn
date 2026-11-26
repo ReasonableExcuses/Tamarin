@@ -26,13 +26,20 @@ public struct HashMap<K, V> {
     }
 
     void init_with_capacity(int minCap) {
+        if (minCap < 16) { minCap = 16; }
+        if (minCap > 1073741824) { minCap = 1073741824; }
         int cap = 16;
         while (cap < minCap) {
             cap = cap * 2;
         }
+        if (this.capacity > 0) {
+            __builtin_free(this.ctrl);
+            __builtin_free(this.keys);
+            __builtin_free(this.values);
+        }
         this.capacity = cap;
         this.count = 0;
-        this.growth_left = (cap * 7) / 8;
+        this.growth_left = (cap / 8) * 7;
         this.ctrl = __builtin_alloc<char>(cap + 16);
         for (int i = 0; i < cap + 16; ++i) {
             this.ctrl[i] = 128; // EMPTY (0x80)
@@ -50,6 +57,9 @@ public struct HashMap<K, V> {
             __builtin_free(this.ctrl);
             __builtin_free(this.keys);
             __builtin_free(this.values);
+            this.ctrl = __builtin_alloc<char>(0);
+            this.keys = __builtin_alloc<K>(0);
+            this.values = __builtin_alloc<V>(0);
             this.capacity = 0;
             this.count = 0;
             this.growth_left = 0;
@@ -69,16 +79,18 @@ public struct HashMap<K, V> {
     }
 
     void clear() {
+        if (this.capacity <= 0) { return; }
         for (int i = 0; i < this.capacity + 16; ++i) {
             this.ctrl[i] = 128;
         }
         this.count = 0;
-        this.growth_left = (this.capacity * 7) / 8;
+        this.growth_left = (this.capacity / 8) * 7;
     }
 
     int find_index(K key, int h) {
+        if (this.capacity <= 0) { return -1; }
         int hTag = h & 127;
-        int grp = ((h >> 7) & 33554431) & (this.capacity - 1);
+        int grp = (h >> 7) & (this.capacity - 1);
         int stride = 0;
         int checked = 0;
         while (checked < this.capacity) {
@@ -102,9 +114,10 @@ public struct HashMap<K, V> {
     }
 
     int find_insert_slot(int h) {
-        int grp = ((h >> 7) & 33554431) & (this.capacity - 1);
+        int grp = (h >> 7) & (this.capacity - 1);
         int stride = 0;
-        while (true) {
+        int checked = 0;
+        while (checked < this.capacity) {
             for (int i = 0; i < 16; ++i) {
                 char c = this.ctrl[grp + i];
                 if (c >= 128) { // EMPTY (128) or DELETED (254)
@@ -113,6 +126,7 @@ public struct HashMap<K, V> {
             }
             stride = stride + 16;
             grp = (grp + stride) & (this.capacity - 1);
+            checked = checked + 16;
         }
         return 0;
     }
@@ -125,6 +139,8 @@ public struct HashMap<K, V> {
     }
 
     void rehash(int newCap) {
+        if (newCap < 16) { newCap = 16; }
+        if (newCap > 1073741824) { newCap = 1073741824; }
         char oldCtrl[] = this.ctrl;
         K oldKeys[] = this.keys;
         V oldVals[] = this.values;
@@ -143,7 +159,7 @@ public struct HashMap<K, V> {
                 K k = oldKeys[i];
                 V v = oldVals[i];
                 int h = __builtin_hash(k);
-                int grp = ((h >> 7) & 33554431) & (newCap - 1);
+                int grp = (h >> 7) & (newCap - 1);
                 int stride = 0;
                 int slot = -1;
                 while (slot < 0) {
@@ -153,8 +169,10 @@ public struct HashMap<K, V> {
                             break;
                         }
                     }
-                    stride = stride + 16;
-                    grp = (grp + stride) & (newCap - 1);
+                    if (slot < 0) {
+                        stride = stride + 16;
+                        grp = (grp + stride) & (newCap - 1);
+                    }
                 }
                 newKeys[slot] = k;
                 newVals[slot] = v;
@@ -166,18 +184,23 @@ public struct HashMap<K, V> {
             }
         }
 
-        __builtin_free(oldCtrl);
-        __builtin_free(oldKeys);
-        __builtin_free(oldVals);
+        if (oldCap > 0) {
+            __builtin_free(oldCtrl);
+            __builtin_free(oldKeys);
+            __builtin_free(oldVals);
+        }
 
         this.ctrl = newCtrl;
         this.keys = newKeys;
         this.values = newVals;
         this.capacity = newCap;
-        this.growth_left = (newCap * 7) / 8 - this.count;
+        this.growth_left = (newCap / 8) * 7 - this.count;
     }
 
     bool insert(K key, V val) {
+        if (this.capacity <= 0) {
+            this.init();
+        }
         int h = __builtin_hash(key);
         int existing = this.find_index(key, h);
         if (existing >= 0) {
@@ -185,33 +208,56 @@ public struct HashMap<K, V> {
             return false;
         }
         if (this.growth_left <= 0) {
-            this.rehash(this.capacity * 2);
+            if (this.count <= (this.capacity / 16) * 7 || this.capacity >= 1073741824) {
+                this.rehash(this.capacity);
+            } else {
+                this.rehash(this.capacity * 2);
+            }
         }
         int slot = this.find_insert_slot(h);
+        bool wasEmpty = (this.ctrl[slot] == 128);
         this.keys[slot] = key;
         this.values[slot] = val;
         int hTag = h & 127;
         this.set_ctrl(slot, hTag);
         this.count = this.count + 1;
-        this.growth_left = this.growth_left - 1;
+        if (wasEmpty) {
+            this.growth_left = this.growth_left - 1;
+        }
         return true;
     }
 
     bool contains(K key) {
+        if (this.capacity <= 0) { return false; }
         int h = __builtin_hash(key);
         return this.find_index(key, h) >= 0;
     }
 
+    bool try_get(K key, V& out) {
+        if (this.capacity <= 0) { return false; }
+        int h = __builtin_hash(key);
+        int idx = this.find_index(key, h);
+        if (idx >= 0) {
+            out = this.values[idx];
+            return true;
+        }
+        return false;
+    }
+
     V get(K key) {
+        if (this.capacity <= 0) {
+            return this.values[-1];
+        }
         int h = __builtin_hash(key);
         int idx = this.find_index(key, h);
         if (idx >= 0) {
             return this.values[idx];
         }
-        return this.values[0];
+        return this.values[-1];
     }
 
     V get_or(K key, V fallback) {
+        if (this.capacity <= 0) { return fallback; }
         int h = __builtin_hash(key);
         int idx = this.find_index(key, h);
         if (idx >= 0) {
@@ -221,6 +267,7 @@ public struct HashMap<K, V> {
     }
 
     bool remove(K key) {
+        if (this.capacity <= 0) { return false; }
         int h = __builtin_hash(key);
         int idx = this.find_index(key, h);
         if (idx >= 0) {
@@ -232,7 +279,7 @@ public struct HashMap<K, V> {
     }
 
     bool is_slot_full(int slot) const {
-        if (slot < 0 || slot >= this.capacity) { return false; }
+        if (this.capacity <= 0 || slot < 0 || slot >= this.capacity) { return false; }
         return this.ctrl[slot] < 128;
     }
 };

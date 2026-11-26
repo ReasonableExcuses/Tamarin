@@ -29,6 +29,15 @@ public:
     bool compare_exchange(T expected, T desired) {
         return __builtin_atomic_cmpxchg<T>(this.value, expected, desired);
     }
+
+    bool compare_exchange_ref(T& expected, T desired) {
+        T expCopy = expected;
+        if (__builtin_atomic_cmpxchg<T>(this.value, expCopy, desired)) {
+            return true;
+        }
+        expected = __builtin_atomic_load<T>(this.value);
+        return false;
+    }
 };
 
 public T atomic_load<T>(const T& target) {
@@ -59,9 +68,15 @@ public:
         this.state = 0;
     }
 
+    bool try_lock() {
+        return __builtin_atomic_cmpxchg<int>(this.state, 0, 1);
+    }
+
     void lock() {
         while (!__builtin_atomic_cmpxchg<int>(this.state, 0, 1)) {
-            // spin wait
+            while (__builtin_atomic_load<int>(this.state) != 0) {
+                // test-and-test-and-set backoff
+            }
         }
     }
 
@@ -72,6 +87,7 @@ public:
 
 public int next_pow2(int n) {
     if (n <= 2) return 2;
+    if (n >= 1073741824) return 1073741824;
     int v = n - 1;
     v = v | (v >> 1);
     v = v | (v >> 2);
@@ -90,13 +106,19 @@ public:
     long sequence[];
     long mask;
     int capacity;
+    int closed;
     long enqueue_pos;
     long dequeue_pos;
 
     void init(int cap) {
+        if (this.capacity > 0) {
+            this.release();
+        }
         int realCap = cap;
         if (realCap <= 2) {
             realCap = 2;
+        } else if (realCap >= 1073741824) {
+            realCap = 1073741824;
         } else {
             int v = realCap - 1;
             v = v | (v >> 1);
@@ -107,6 +129,7 @@ public:
             realCap = v + 1;
         }
         this.capacity = realCap;
+        this.closed = 0;
         this.mask = (long)(realCap - 1);
         this.buffer = __builtin_alloc<T>(realCap);
         this.sequence = __builtin_alloc<long>(realCap);
@@ -117,17 +140,36 @@ public:
         this.dequeue_pos = 0;
     }
 
+    ~Channel() {
+        this.release();
+    }
+
     void release() {
         if (this.capacity > 0) {
             __builtin_free(this.buffer);
             __builtin_free(this.sequence);
             this.capacity = 0;
+            this.closed = 1;
         }
     }
 
+    void close() {
+        __builtin_atomic_store<int>(this.closed, 1);
+    }
+
+    bool is_closed() {
+        return __builtin_atomic_load<int>(this.closed) != 0;
+    }
+
     bool try_send(T val) {
+        if (this.capacity <= 0 || __builtin_atomic_load<int>(this.closed) != 0) {
+            return false;
+        }
         long pos = __builtin_atomic_load<long>(this.enqueue_pos);
         while (true) {
+            if (__builtin_atomic_load<int>(this.closed) != 0) {
+                return false;
+            }
             long idx = pos & this.mask;
             long seq = __builtin_atomic_load<long>(this.sequence[idx]);
             long dif = seq - pos;
@@ -149,11 +191,16 @@ public:
 
     void send(T val) {
         while (!this.try_send(val)) {
-            // spin wait
+            if (__builtin_atomic_load<int>(this.closed) != 0 || this.capacity <= 0) {
+                return;
+            }
         }
     }
 
     bool try_recv(T& outVal) {
+        if (this.capacity <= 0) {
+            return false;
+        }
         long pos = __builtin_atomic_load<long>(this.dequeue_pos);
         while (true) {
             long idx = pos & this.mask;
@@ -186,6 +233,10 @@ public:
                     T item = __builtin_get_unchecked<T>(this.buffer, idx);
                     __builtin_atomic_store<long>(this.sequence[idx], pos + this.mask + 1);
                     return item;
+                }
+            } else if (dif < 0) {
+                if (__builtin_atomic_load<int>(this.closed) != 0) {
+                    return __builtin_get_unchecked<T>(this.buffer, 0);
                 }
             }
         }
