@@ -3,20 +3,57 @@
 // ============================================================================
 #include "tamarin/runtime/concurrency.h"
 
-#include <vector>
-#include <thread>
-#include <atomic>
-#include <mutex>
-#include <condition_variable>
-#include <deque>
 #include <algorithm>
-#include <functional>
-#include <memory>
-#include <cstring>
+#include <atomic>
+#include <climits>
+#include <condition_variable>
+#include <cstdint>
 #include <cstdlib>
-#include <chrono>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <thread>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace tamarin::runtime {
+
+static inline void* alignedAlloc64(size_t size) {
+    if (size == 0 || size > SIZE_MAX - 63) return nullptr;
+    size_t alignedSize = (size + 63) & ~static_cast<size_t>(63);
+#ifdef _WIN32
+    return _aligned_malloc(alignedSize, 64);
+#else
+    return std::aligned_alloc(64, alignedSize);
+#endif
+}
+
+static inline void alignedFree64(void* ptr) {
+    if (!ptr) return;
+#ifdef _WIN32
+    _aligned_free(ptr);
+#else
+    std::free(ptr);
+#endif
+}
+
+struct TamarinAsyncTask;
+
+struct TaskPoolState {
+    std::mutex mtx;
+    std::vector<TamarinAsyncTask*> remoteFree;
+    std::atomic<bool> ownerAlive{true};
+    std::atomic<bool> hasRemoteFree{false};
+    std::atomic<size_t> stateRefs{1}; // 1 for owning ThreadTaskPool + 1 per TamarinAsyncTask
+};
 
 struct TamarinAsyncTask {
     tamarin_async_fn fn = nullptr;
@@ -25,9 +62,10 @@ struct TamarinAsyncTask {
     std::atomic<int32_t> refCount{0};
     std::mutex mtx;
     std::condition_variable cv;
+    TaskPoolState* ownerState = nullptr;
 
-    uint8_t inlineCtx[128];
-    uint8_t inlineResult[128];
+    alignas(64) uint8_t inlineCtx[128];
+    alignas(64) uint8_t inlineResult[128];
     void* ctxPtr = inlineCtx;
     void* resultPtr = inlineResult;
     int64_t ctxSize = 0;
@@ -37,15 +75,17 @@ struct TamarinAsyncTask {
 
     inline void reset() {
         if (heapCtx) {
-            std::free(ctxPtr);
+            alignedFree64(ctxPtr);
             ctxPtr = inlineCtx;
             heapCtx = false;
         }
         if (heapResult) {
-            std::free(resultPtr);
+            alignedFree64(resultPtr);
             resultPtr = inlineResult;
             heapResult = false;
         }
+        ctxSize = 0;
+        resultSize = 0;
         fn = nullptr;
         ready.store(false, std::memory_order_relaxed);
         started.store(false, std::memory_order_relaxed);
@@ -53,64 +93,142 @@ struct TamarinAsyncTask {
     }
 };
 
+struct ThreadTaskPool;
+static thread_local ThreadTaskPool* t_asyncTaskPoolPtr = nullptr;
+static thread_local bool t_asyncPoolDestroyed = false;
+
 struct ThreadTaskPool {
     static constexpr size_t MAX_CACHED = 512;
-    TamarinAsyncTask* pool[MAX_CACHED];
+    TamarinAsyncTask* pool[MAX_CACHED]{};
     size_t count = 0;
-    std::vector<TamarinAsyncTask*> allAllocated;
+    TaskPoolState* state = nullptr;
 
     ThreadTaskPool() {
+        state = new TaskPoolState();
         for (size_t i = 0; i < 64; ++i) {
             auto* t = new TamarinAsyncTask();
+            t->ownerState = state;
+            state->stateRefs.fetch_add(1, std::memory_order_relaxed);
             pool[count++] = t;
-            allAllocated.push_back(t);
         }
+        t_asyncTaskPoolPtr = this;
     }
 
     ~ThreadTaskPool() {
-        for (auto* t : allAllocated) {
-            if (t) {
-                t->reset();
-                delete t;
+        t_asyncPoolDestroyed = true;
+        t_asyncTaskPoolPtr = nullptr;
+
+        size_t deleted = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (pool[i]) {
+                pool[i]->reset();
+                delete pool[i];
+                pool[i] = nullptr;
+                ++deleted;
             }
         }
-        allAllocated.clear();
         count = 0;
+
+        if (state) {
+            std::vector<TamarinAsyncTask*> toDelete;
+            {
+                std::lock_guard<std::mutex> lk(state->mtx);
+                state->ownerAlive.store(false, std::memory_order_release);
+                state->hasRemoteFree.store(false, std::memory_order_release);
+                toDelete.swap(state->remoteFree);
+            }
+            for (auto* t : toDelete) {
+                if (t) {
+                    t->reset();
+                    delete t;
+                    ++deleted;
+                }
+            }
+            const size_t drop = 1 + deleted;
+            if (state->stateRefs.fetch_sub(drop, std::memory_order_acq_rel) == drop) {
+                delete state;
+            }
+            state = nullptr;
+        }
     }
 
     inline TamarinAsyncTask* acquire() {
-        if (count > 0) {
-            return pool[--count];
-        }
-        // Check if any previously allocated tasks were unawaited and finished
-        for (auto* t : allAllocated) {
-            if (t && t->ready.load(std::memory_order_acquire) && t->refCount.load(std::memory_order_relaxed) > 0) {
-                // Reclaim unawaited completed task
-                t->reset();
-                return t;
+        if (!t_asyncPoolDestroyed) {
+            if (count > 0) {
+                return pool[--count];
+            }
+            if (state && state->hasRemoteFree.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> lk(state->mtx);
+                while (!state->remoteFree.empty() && count < MAX_CACHED) {
+                    pool[count++] = state->remoteFree.back();
+                    state->remoteFree.pop_back();
+                }
+                if (state->remoteFree.empty()) {
+                    state->hasRemoteFree.store(false, std::memory_order_release);
+                }
+                if (count > 0) {
+                    return pool[--count];
+                }
             }
         }
-        auto* t = new TamarinAsyncTask();
-        allAllocated.push_back(t);
-        return t;
-    }
 
-    inline void release(TamarinAsyncTask* t) {
-        if (!t) return;
-        t->reset();
-        if (count < MAX_CACHED) {
-            pool[count++] = t;
+        auto* t = new (std::nothrow) TamarinAsyncTask();
+        if (!t) return nullptr;
+        if (!t_asyncPoolDestroyed && state) {
+            t->ownerState = state;
+            state->stateRefs.fetch_add(1, std::memory_order_relaxed);
         } else {
-            auto it = std::find(allAllocated.begin(), allAllocated.end(), t);
-            if (it != allAllocated.end()) {
-                allAllocated.erase(it);
-            }
-            delete t;
+            t->ownerState = nullptr;
         }
+        return t;
     }
 };
 
 static thread_local ThreadTaskPool t_asyncTaskPool;
+
+static inline TamarinAsyncTask* acquireAsyncTask() {
+    if (!t_asyncPoolDestroyed) {
+        return t_asyncTaskPool.acquire();
+    }
+    return new (std::nothrow) TamarinAsyncTask();
+}
+
+static inline void releaseAsyncTask(TamarinAsyncTask* t) {
+    if (!t) return;
+    t->reset();
+
+    if (!t_asyncPoolDestroyed && t_asyncTaskPoolPtr && t->ownerState == t_asyncTaskPoolPtr->state) {
+        if (t_asyncTaskPoolPtr->count < ThreadTaskPool::MAX_CACHED) {
+            t_asyncTaskPoolPtr->pool[t_asyncTaskPoolPtr->count++] = t;
+            return;
+        }
+        TaskPoolState* st = t->ownerState;
+        delete t;
+        if (st && st->stateRefs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            delete st;
+        }
+        return;
+    }
+
+    TaskPoolState* st = t->ownerState;
+    if (st) {
+        {
+            std::lock_guard<std::mutex> lk(st->mtx);
+            if (st->ownerAlive.load(std::memory_order_acquire) &&
+                st->remoteFree.size() < ThreadTaskPool::MAX_CACHED) {
+                st->remoteFree.push_back(t);
+                st->hasRemoteFree.store(true, std::memory_order_release);
+                return;
+            }
+        }
+        delete t;
+        if (st->stateRefs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            delete st;
+        }
+    } else {
+        delete t;
+    }
+}
 
 struct TaskItem {
     tamarin_task_fn fn = nullptr;
@@ -121,60 +239,34 @@ struct TaskItem {
 struct ParallelJob {
     int64_t start = 0;
     int64_t end = 0;
-    int64_t grain = 1;
+    uint64_t total = 0;
+    uint64_t grain = 1;
     tamarin_parallel_worker_fn worker = nullptr;
     void* ctx = nullptr;
-    std::atomic<int64_t> nextIndex{0};
-    std::atomic<int64_t> activeWorkers{0};
-    std::mutex mtx;
+    alignas(64) std::atomic<uint64_t> nextOffset{0};
+    alignas(64) std::atomic<int64_t> activeWorkers{0};
+    alignas(64) std::mutex mtx;
     std::condition_variable cv;
+    bool completed = false;
 };
 
 struct TaskScope {
     std::atomic<int32_t> pendingTasks{0};
+    std::atomic<bool> anySpawned{false};
     std::mutex mtx;
     std::condition_variable cv;
+    bool completed = false;
 };
 
 class ThreadPool {
 public:
-    ThreadPool() : stop_(false) {
+    ThreadPool() {
         unsigned int hw = std::thread::hardware_concurrency();
-        size_t numThreads = (hw > 0) ? hw : 4;
-        numWorkers_ = numThreads;
-
-        workers_.reserve(numThreads);
-        for (size_t i = 0; i < numThreads; ++i) {
-            workers_.emplace_back([this]() {
-                workerLoop();
-            });
-        }
+        numWorkers_ = (hw > 0) ? static_cast<size_t>(hw) : 4;
     }
 
     ~ThreadPool() {
-        {
-            std::unique_lock<std::mutex> lock(queueMutex_);
-            stop_ = true;
-        }
-        cvTask_.notify_all();
-        for (auto& t : workers_) {
-            if (t.joinable()) {
-                t.join();
-            }
-        }
-        // Drain any remaining in-flight tasks in asyncQueue_
-        std::unique_lock<std::mutex> lock(queueMutex_);
-        while (!asyncQueue_.empty()) {
-            auto* aTask = asyncQueue_.front();
-            asyncQueue_.pop_front();
-            if (aTask) {
-                if (aTask->refCount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    t_asyncTaskPool.release(aTask);
-                }
-            }
-        }
-        tasksQueue_.clear();
-        parallelQueue_.clear();
+        shutdown(isRunningInWindowsDll());
     }
 
     static ThreadPool& instance() {
@@ -186,18 +278,111 @@ public:
         return numWorkers_;
     }
 
-    void parallelFor(int64_t start, int64_t end, int64_t grainSize,
-                     tamarin_parallel_worker_fn worker, void* ctx) {
-        if (start >= end) return;
-        int64_t total = end - start;
+    void shutdown(bool avoidJoinOnWindowsDll = false) {
+        std::vector<std::thread> toJoin;
+        std::deque<TamarinAsyncTask*> remainingAsync;
+        {
+            std::unique_lock<std::mutex> lock(queueMutex_, std::defer_lock);
+            if (avoidJoinOnWindowsDll) {
+                if (!lock.try_lock()) {
+                    stop_.store(true, std::memory_order_release);
+                    cvTask_.notify_all();
+                    for (auto& t : workers_) {
+                        if (t.joinable()) {
+                            t.detach();
+                        }
+                    }
+                    workers_.clear();
+                    return;
+                }
+            } else {
+                lock.lock();
+            }
 
-        // Auto grain size if not specified or too small
-        if (grainSize <= 0) {
-            grainSize = std::max<int64_t>(1, total / (numWorkers_ * 4));
+            if (workers_.empty() && asyncQueue_.empty() && tasksQueue_.empty() && parallelQueue_.empty()) {
+                stop_.store(true, std::memory_order_release);
+                return;
+            }
+
+            stop_.store(true, std::memory_order_release);
+            toJoin.swap(workers_);
+            remainingAsync.swap(asyncQueue_);
+            tasksQueue_.clear();
+            parallelQueue_.clear();
         }
 
-        // If total is small or single thread available, run inline
-        if (total <= grainSize || numWorkers_ <= 1) {
+        cvTask_.notify_all();
+
+#ifdef _WIN32
+        if (avoidJoinOnWindowsDll) {
+            bool anyStillActive = false;
+            for (auto& t : toJoin) {
+                if (!t.joinable()) continue;
+                DWORD exitCode = 0;
+                if (GetExitCodeThread(t.native_handle(), &exitCode) && exitCode != STILL_ACTIVE) {
+                    t.join();
+                } else {
+                    anyStillActive = true;
+                }
+            }
+            if (anyStillActive) {
+                // Give live workers a short window to leave DLL workerLoop code
+                // before DllMain(DLL_PROCESS_DETACH) finishes unloading the DLL.
+                for (int i = 0; i < 50 && activeWorkerLoops_.load(std::memory_order_acquire) > 0; ++i) {
+                    Sleep(1);
+                }
+                if (activeWorkerLoops_.load(std::memory_order_acquire) == 0) {
+                    Sleep(1);
+                }
+                for (auto& t : toJoin) {
+                    if (!t.joinable()) continue;
+                    DWORD exitCode = 0;
+                    if (GetExitCodeThread(t.native_handle(), &exitCode) && exitCode != STILL_ACTIVE) {
+                        t.join();
+                    } else {
+                        // Never join a live thread under the Windows OS loader lock.
+                        t.detach();
+                    }
+                }
+            }
+        } else
+#endif
+        {
+            for (auto& t : toJoin) {
+                if (t.joinable()) {
+                    t.join();
+                }
+            }
+        }
+
+        for (auto* aTask : remainingAsync) {
+            if (aTask) {
+                if (aTask->refCount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    releaseAsyncTask(aTask);
+                }
+            }
+        }
+    }
+
+    void parallelFor(int64_t start, int64_t end, int64_t grainSize,
+                     tamarin_parallel_worker_fn worker, void* ctx) {
+        if (!worker || start >= end) return;
+        const uint64_t total = static_cast<uint64_t>(end) - static_cast<uint64_t>(start);
+
+        uint64_t effGrain = 1;
+        if (grainSize <= 0) {
+            const uint64_t nw = static_cast<uint64_t>(std::max<size_t>(1, numWorkers_));
+            if (total >= nw * 4) {
+                effGrain = total / (nw * 4);
+            } else {
+                effGrain = std::max<uint64_t>(1, total / nw);
+            }
+        } else {
+            effGrain = static_cast<uint64_t>(grainSize);
+        }
+
+        // If total fits in a single grain or single thread available, run inline
+        if (total <= effGrain || numWorkers_ <= 1) {
             worker(start, end, ctx);
             return;
         }
@@ -205,54 +390,65 @@ public:
         ParallelJob job;
         job.start = start;
         job.end = end;
-        job.grain = grainSize;
+        job.total = total;
+        job.grain = effGrain;
         job.worker = worker;
         job.ctx = ctx;
-        job.nextIndex.store(start, std::memory_order_relaxed);
+        job.nextOffset.store(0, std::memory_order_relaxed);
 
-        int64_t numChunks = (total + grainSize - 1) / grainSize;
-        size_t tasksToSpawn = std::min(static_cast<size_t>(numChunks), numWorkers_);
+        const uint64_t numChunks = (total / effGrain) + ((total % effGrain) != 0 ? 1ULL : 0ULL);
+        const size_t tasksToSpawn = static_cast<size_t>(
+            std::min<uint64_t>(numChunks, static_cast<uint64_t>(numWorkers_)));
         job.activeWorkers.store(static_cast<int64_t>(tasksToSpawn), std::memory_order_release);
 
-        auto runWorkerChunks = [](ParallelJob* j) {
-            while (true) {
-                int64_t cStart = j->nextIndex.fetch_add(j->grain, std::memory_order_relaxed);
-                if (cStart >= j->end) break;
-                int64_t cEnd = std::min(cStart + j->grain, j->end);
-                j->worker(cStart, cEnd, j->ctx);
-            }
-            std::unique_lock<std::mutex> lk(j->mtx);
-            if (j->activeWorkers.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                j->cv.notify_all();
-            }
-        };
-
         if (tasksToSpawn > 1) {
+            const size_t queuedWorkers = tasksToSpawn - 1;
             {
                 std::unique_lock<std::mutex> lock(queueMutex_);
-                for (size_t i = 1; i < tasksToSpawn; ++i) {
+                ensureWorkersLocked();
+                for (size_t i = 0; i < queuedWorkers; ++i) {
                     parallelQueue_.push_back(&job);
                 }
             }
-            cvTask_.notify_all();
+            if (queuedWorkers >= numWorkers_) {
+                cvTask_.notify_all();
+            } else {
+                for (size_t i = 0; i < queuedWorkers; ++i) {
+                    cvTask_.notify_one();
+                }
+            }
         }
 
         // Calling thread participates directly
-        runWorkerChunks(&job);
+        runParallelJob(&job);
 
-        // Wait for background workers to finish
-        std::unique_lock<std::mutex> lk(job.mtx);
-        job.cv.wait(lk, [&]() {
-            return job.activeWorkers.load(std::memory_order_acquire) == 0;
-        });
+        // Help drain pending work (preventing nested parallelFor/TaskScope deadlocks)
+        while (true) {
+            {
+                std::unique_lock<std::mutex> lk(job.mtx);
+                if (job.completed) break;
+            }
+            if (executeOnePendingTask()) {
+                continue;
+            }
+            std::unique_lock<std::mutex> lk(job.mtx);
+            if (!job.completed) {
+                job.cv.wait(lk, [&]() { return job.completed; });
+                break;
+            }
+        }
     }
 
     void spawn(TaskScope* scope, tamarin_task_fn fn, void* ctx) {
         if (scope) {
+            std::lock_guard<std::mutex> lk(scope->mtx);
             scope->pendingTasks.fetch_add(1, std::memory_order_release);
+            scope->completed = false;
+            scope->anySpawned.store(true, std::memory_order_release);
         }
         {
             std::unique_lock<std::mutex> lock(queueMutex_);
+            ensureWorkersLocked();
             tasksQueue_.push_back(TaskItem{fn, ctx, scope});
         }
         cvTask_.notify_one();
@@ -262,6 +458,7 @@ public:
         if (!task) return;
         {
             std::unique_lock<std::mutex> lock(queueMutex_);
+            ensureWorkersLocked();
             asyncQueue_.push_back(task);
         }
         cvTask_.notify_one();
@@ -293,43 +490,15 @@ public:
         }
 
         if (hasPJob && pJob) {
-            while (true) {
-                int64_t cStart = pJob->nextIndex.fetch_add(pJob->grain, std::memory_order_relaxed);
-                if (cStart >= pJob->end) break;
-                int64_t cEnd = std::min(cStart + pJob->grain, pJob->end);
-                pJob->worker(cStart, cEnd, pJob->ctx);
-            }
-            std::unique_lock<std::mutex> lk(pJob->mtx);
-            if (pJob->activeWorkers.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                pJob->cv.notify_all();
-            }
+            runParallelJob(pJob);
             return true;
         }
         if (hasTItem) {
-            tItem.fn(tItem.ctx);
-            if (tItem.scope) {
-                std::unique_lock<std::mutex> lk(tItem.scope->mtx);
-                if (tItem.scope->pendingTasks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    tItem.scope->cv.notify_all();
-                }
-            }
+            runTaskItem(tItem);
             return true;
         }
         if (hasATask) {
-            bool expected = false;
-            if (aTask->started.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-                if (aTask->fn) {
-                    aTask->fn(aTask->ctxPtr, aTask->resultPtr);
-                }
-                aTask->ready.store(true, std::memory_order_release);
-                {
-                    std::unique_lock<std::mutex> lk(aTask->mtx);
-                    aTask->cv.notify_all();
-                }
-            }
-            if (aTask->refCount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                t_asyncTaskPool.release(aTask);
-            }
+            runAsyncTaskItem(aTask);
             return true;
         }
 
@@ -338,41 +507,115 @@ public:
 
     void waitScope(TaskScope* scope) {
         if (!scope) return;
+        if (!scope->anySpawned.load(std::memory_order_acquire)) return;
 
-        // Calling thread actively helps execute tasks while waiting
-        while (scope->pendingTasks.load(std::memory_order_acquire) > 0) {
-            TaskItem item;
-            bool found = false;
+        // Calling thread actively helps execute tasks across all queues while waiting
+        while (true) {
             {
-                std::unique_lock<std::mutex> lock(queueMutex_);
-                if (!tasksQueue_.empty()) {
-                    item = tasksQueue_.front();
-                    tasksQueue_.pop_front();
-                    found = true;
+                std::unique_lock<std::mutex> lk(scope->mtx);
+                if (scope->completed) {
+                    scope->anySpawned.store(false, std::memory_order_relaxed);
+                    scope->completed = false;
+                    return;
                 }
             }
-            if (found) {
-                item.fn(item.ctx);
-                if (item.scope) {
-                    std::unique_lock<std::mutex> lk(item.scope->mtx);
-                    if (item.scope->pendingTasks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                        item.scope->cv.notify_all();
-                    }
-                }
-            } else {
-                std::unique_lock<std::mutex> lk(scope->mtx);
-                if (scope->pendingTasks.load(std::memory_order_acquire) > 0) {
-                    scope->cv.wait(lk, [&]() {
-                        return scope->pendingTasks.load(std::memory_order_acquire) == 0;
-                    });
-                }
-                break;
+            if (executeOnePendingTask()) {
+                continue;
+            }
+            std::unique_lock<std::mutex> lk(scope->mtx);
+            if (!scope->completed) {
+                scope->cv.wait(lk, [&]() { return scope->completed; });
+            }
+            if (scope->completed) {
+                scope->anySpawned.store(false, std::memory_order_relaxed);
+                scope->completed = false;
+                return;
             }
         }
     }
 
 private:
+    static bool isRunningInWindowsDll() {
+#ifdef _WIN32
+        HMODULE selfMod = nullptr;
+        if (GetModuleHandleExA(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCSTR>(&ThreadPool::isRunningInWindowsDll),
+                &selfMod)) {
+            HMODULE exeMod = GetModuleHandleA(nullptr);
+            return selfMod != nullptr && selfMod != exeMod;
+        }
+#endif
+        return false;
+    }
+
+    static void runParallelJob(ParallelJob* j) {
+        uint64_t off = j->nextOffset.load(std::memory_order_relaxed);
+        while (off < j->total) {
+            uint64_t rem = j->total - off;
+            uint64_t chunkLen = std::min(j->grain, rem);
+            uint64_t next = off + chunkLen;
+            if (j->nextOffset.compare_exchange_weak(off, next,
+                    std::memory_order_relaxed, std::memory_order_relaxed)) {
+                int64_t cStart = static_cast<int64_t>(static_cast<uint64_t>(j->start) + off);
+                int64_t cEnd = static_cast<int64_t>(static_cast<uint64_t>(cStart) + chunkLen);
+                j->worker(cStart, cEnd, j->ctx);
+                off = j->nextOffset.load(std::memory_order_relaxed);
+            }
+        }
+        if (j->activeWorkers.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            std::lock_guard<std::mutex> lk(j->mtx);
+            j->completed = true;
+            j->cv.notify_all();
+        }
+    }
+
+    static void runTaskItem(const TaskItem& item) {
+        if (item.fn) {
+            item.fn(item.ctx);
+        }
+        if (item.scope) {
+            if (item.scope->pendingTasks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard<std::mutex> lk(item.scope->mtx);
+                if (item.scope->pendingTasks.load(std::memory_order_acquire) == 0) {
+                    item.scope->completed = true;
+                    item.scope->cv.notify_all();
+                }
+            }
+        }
+    }
+
+    static void runAsyncTaskItem(TamarinAsyncTask* aTask) {
+        if (!aTask) return;
+        bool expected = false;
+        if (aTask->started.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            if (aTask->fn) {
+                aTask->fn(aTask->ctxPtr, aTask->resultPtr);
+            }
+            {
+                std::lock_guard<std::mutex> lk(aTask->mtx);
+                aTask->ready.store(true, std::memory_order_release);
+                aTask->cv.notify_all();
+            }
+        }
+        if (aTask->refCount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            releaseAsyncTask(aTask);
+        }
+    }
+
+    void ensureWorkersLocked() {
+        if (!workers_.empty()) return;
+        stop_.store(false, std::memory_order_relaxed);
+        workers_.reserve(numWorkers_);
+        for (size_t i = 0; i < numWorkers_; ++i) {
+            workers_.emplace_back([this]() {
+                workerLoop();
+            });
+        }
+    }
+
     void workerLoop() {
+        activeWorkerLoops_.fetch_add(1, std::memory_order_relaxed);
         while (true) {
             ParallelJob* pJob = nullptr;
             TaskItem tItem;
@@ -384,11 +627,17 @@ private:
             {
                 std::unique_lock<std::mutex> lock(queueMutex_);
                 cvTask_.wait(lock, [this]() {
-                    return stop_ || !parallelQueue_.empty() || !tasksQueue_.empty() || !asyncQueue_.empty();
+                    return stop_.load(std::memory_order_acquire) ||
+                           !parallelQueue_.empty() ||
+                           !tasksQueue_.empty() ||
+                           !asyncQueue_.empty();
                 });
 
-                if (stop_ && parallelQueue_.empty() && tasksQueue_.empty() && asyncQueue_.empty()) {
-                    return;
+                if (stop_.load(std::memory_order_acquire) &&
+                    parallelQueue_.empty() &&
+                    tasksQueue_.empty() &&
+                    asyncQueue_.empty()) {
+                    break;
                 }
 
                 if (!parallelQueue_.empty()) {
@@ -407,41 +656,14 @@ private:
             }
 
             if (hasPJob && pJob) {
-                while (true) {
-                    int64_t cStart = pJob->nextIndex.fetch_add(pJob->grain, std::memory_order_relaxed);
-                    if (cStart >= pJob->end) break;
-                    int64_t cEnd = std::min(cStart + pJob->grain, pJob->end);
-                    pJob->worker(cStart, cEnd, pJob->ctx);
-                }
-                std::unique_lock<std::mutex> lk(pJob->mtx);
-                if (pJob->activeWorkers.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    pJob->cv.notify_all();
-                }
+                runParallelJob(pJob);
             } else if (hasTItem) {
-                tItem.fn(tItem.ctx);
-                if (tItem.scope) {
-                    std::unique_lock<std::mutex> lk(tItem.scope->mtx);
-                    if (tItem.scope->pendingTasks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                        tItem.scope->cv.notify_all();
-                    }
-                }
+                runTaskItem(tItem);
             } else if (hasATask) {
-                bool expected = false;
-                if (aTask->started.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-                    if (aTask->fn) {
-                        aTask->fn(aTask->ctxPtr, aTask->resultPtr);
-                    }
-                    aTask->ready.store(true, std::memory_order_release);
-                    {
-                        std::unique_lock<std::mutex> lk(aTask->mtx);
-                        aTask->cv.notify_all();
-                    }
-                }
-                if (aTask->refCount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    t_asyncTaskPool.release(aTask);
-                }
+                runAsyncTaskItem(aTask);
             }
         }
+        activeWorkerLoops_.fetch_sub(1, std::memory_order_release);
     }
 
     size_t numWorkers_ = 0;
@@ -451,7 +673,8 @@ private:
     std::deque<TamarinAsyncTask*> asyncQueue_;
     std::mutex queueMutex_;
     std::condition_variable cvTask_;
-    bool stop_ = false;
+    std::atomic<bool> stop_{false};
+    std::atomic<size_t> activeWorkerLoops_{0};
 };
 
 } // namespace tamarin::runtime
@@ -482,8 +705,9 @@ void tamarin_task_scope_end(void* scope_handle) {
 }
 
 void* tamarin_async_task_create(tamarin_async_fn fn, const void* ctx_data, int64_t ctx_size, int64_t result_size) {
-    if (!fn) return nullptr;
-    auto* task = tamarin::runtime::t_asyncTaskPool.acquire();
+    if (!fn || ctx_size < 0 || result_size < 0) return nullptr;
+    auto* task = tamarin::runtime::acquireAsyncTask();
+    if (!task) return nullptr;
     task->fn = fn;
     task->ctxSize = ctx_size;
     task->resultSize = result_size;
@@ -493,22 +717,28 @@ void* tamarin_async_task_create(tamarin_async_fn fn, const void* ctx_data, int64
 
     if (ctx_size > 0) {
         if (ctx_size > 128) {
-            task->ctxPtr = std::malloc(static_cast<size_t>(ctx_size));
+            void* mem = tamarin::runtime::alignedAlloc64(static_cast<size_t>(ctx_size));
+            if (!mem) {
+                tamarin::runtime::releaseAsyncTask(task);
+                return nullptr;
+            }
+            task->ctxPtr = mem;
             task->heapCtx = true;
         }
         if (ctx_data) {
-            if (ctx_size == 4) {
-                *reinterpret_cast<uint32_t*>(task->ctxPtr) = *reinterpret_cast<const uint32_t*>(ctx_data);
-            } else if (ctx_size == 8) {
-                *reinterpret_cast<uint64_t*>(task->ctxPtr) = *reinterpret_cast<const uint64_t*>(ctx_data);
-            } else {
-                std::memcpy(task->ctxPtr, ctx_data, static_cast<size_t>(ctx_size));
-            }
+            std::memcpy(task->ctxPtr, ctx_data, static_cast<size_t>(ctx_size));
+        } else {
+            std::memset(task->ctxPtr, 0, static_cast<size_t>(ctx_size));
         }
     }
 
     if (result_size > 128) {
-        task->resultPtr = std::malloc(static_cast<size_t>(result_size));
+        void* mem = tamarin::runtime::alignedAlloc64(static_cast<size_t>(result_size));
+        if (!mem) {
+            tamarin::runtime::releaseAsyncTask(task);
+            return nullptr;
+        }
+        task->resultPtr = mem;
         task->heapResult = true;
     }
 
@@ -534,18 +764,22 @@ void* tamarin_async_task_await(void* task_handle) {
         if (task->fn) {
             task->fn(task->ctxPtr, task->resultPtr);
         }
-        task->ready.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(task->mtx);
+            task->ready.store(true, std::memory_order_release);
+            task->cv.notify_all();
+        }
         return task->resultPtr;
     }
 
-    // Task is running on a worker thread: help execute other pending work while awaiting
+    // Task is running on a worker thread: help execute pending work, then sleep on CV
     while (!task->ready.load(std::memory_order_acquire)) {
         if (tamarin::runtime::ThreadPool::instance().executeOnePendingTask()) {
             continue;
         }
         std::unique_lock<std::mutex> lk(task->mtx);
         if (!task->ready.load(std::memory_order_acquire)) {
-            task->cv.wait_for(lk, std::chrono::microseconds(10), [&]() {
+            task->cv.wait(lk, [&]() {
                 return task->ready.load(std::memory_order_acquire);
             });
         }
@@ -560,11 +794,17 @@ int32_t tamarin_async_task_is_ready(void* task_handle) {
     return task->ready.load(std::memory_order_acquire) ? 1 : 0;
 }
 
+void tamarin_async_task_retain(void* task_handle) {
+    if (!task_handle) return;
+    auto* task = static_cast<tamarin::runtime::TamarinAsyncTask*>(task_handle);
+    task->refCount.fetch_add(1, std::memory_order_relaxed);
+}
+
 void tamarin_async_task_free(void* task_handle) {
     if (!task_handle) return;
     auto* task = static_cast<tamarin::runtime::TamarinAsyncTask*>(task_handle);
     if (task->refCount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        tamarin::runtime::t_asyncTaskPool.release(task);
+        tamarin::runtime::releaseAsyncTask(task);
     }
 }
 
@@ -574,6 +814,10 @@ void tamarin_yield(void) {
 
 int32_t tamarin_concurrency_get_num_threads(void) {
     return static_cast<int32_t>(tamarin::runtime::ThreadPool::instance().numWorkers());
+}
+
+void tamarin_concurrency_shutdown(void) {
+    tamarin::runtime::ThreadPool::instance().shutdown(false);
 }
 
 } // extern "C"

@@ -48,11 +48,17 @@ int32_t tamarin_async_task_is_ready(void* task_handle);
 /// Frees/recycles an asynchronous task handle back to the thread-local pool.
 void tamarin_async_task_free(void* task_handle);
 
+/// Increments the reference count of an asynchronous task handle.
+void tamarin_async_task_retain(void* task_handle);
+
 /// Relinquishes execution slice to another ready thread or fiber.
 void tamarin_yield(void);
 
 /// Returns the number of worker threads active in the runtime thread pool.
 int32_t tamarin_concurrency_get_num_threads(void);
+
+/// Explicitly shuts down the runtime thread pool and joins worker threads.
+void tamarin_concurrency_shutdown(void);
 
 #ifdef __cplusplus
 }

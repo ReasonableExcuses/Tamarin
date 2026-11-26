@@ -59,8 +59,8 @@ public:
     size_t allocationGranularity() const override { return allocGranularity_; }
     size_t getResidentWorkingSet() const override;
 
-    void setPageSize(size_t ps) { pageSize_ = ps; }
-    void setAllocationGranularity(size_t ag) { allocGranularity_ = ag; }
+    void setPageSize(size_t ps);
+    void setAllocationGranularity(size_t ag);
 
 private:
     size_t pageSize_{4096};
@@ -82,8 +82,8 @@ public:
     size_t allocationGranularity() const override { return allocGranularity_; }
     size_t getResidentWorkingSet() const override;
 
-    void setPageSize(size_t ps) { pageSize_ = ps; }
-    void setAllocationGranularity(size_t ag) { allocGranularity_ = ag; }
+    void setPageSize(size_t ps);
+    void setAllocationGranularity(size_t ag);
 
 private:
     size_t pageSize_{4096};
@@ -95,8 +95,7 @@ private:
 class FallbackPageProvider final : public MemoryPageProvider {
 public:
     FallbackPageProvider() = default;
-    FallbackPageProvider(size_t customPageSize, size_t customAllocGran)
-        : pageSize_(customPageSize), allocGranularity_(customAllocGran) {}
+    FallbackPageProvider(size_t customPageSize, size_t customAllocGran);
 
     void* reserve(size_t size) override;
     bool commit(void* base, size_t offset, size_t size) override;
@@ -107,8 +106,8 @@ public:
     size_t allocationGranularity() const override { return allocGranularity_; }
     size_t getResidentWorkingSet() const override { return 0; }
 
-    void setPageSize(size_t ps) { pageSize_ = ps; }
-    void setAllocationGranularity(size_t ag) { allocGranularity_ = ag; }
+    void setPageSize(size_t ps);
+    void setAllocationGranularity(size_t ag);
 
 private:
     size_t pageSize_{4096};
