@@ -32,6 +32,7 @@ struct DriverOptions {
     bool emitLLVM = false;
     bool emitOptimizedLLVM = false;
     bool emitAsm  = false;
+    bool dumpAST  = false;
     bool memoryStats = false;
     bool emitMemoryReport = false;
     bool verbose  = false;

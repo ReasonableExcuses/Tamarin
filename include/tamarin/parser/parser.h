@@ -8,9 +8,18 @@
 #include "tamarin/diagnostics/diagnostic_engine.h"
 #include "tamarin/target/target_triple.h"
 
+#include <functional>
+#include <string_view>
 #include <unordered_set>
 
 namespace tamarin::parser {
+
+struct TransparentStringHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept {
+        return std::hash<std::string_view>{}(sv);
+    }
+};
 
 struct LoopAttributes {
     int unrollCount = 0;
@@ -73,6 +82,8 @@ private:
     bool isTypeName();
     bool isTypeNameKind(lexer::TokenKind k) const;
     bool isGenericCallLookahead();
+    bool isCastAhead();
+    void skipBalancedBraces();
 
     // ── Statements ────────────────────────────────────────────────────
     ast::StmtPtr parseStmt();
@@ -121,19 +132,24 @@ private:
 
     // ── Conditional Compilation ────────────────────────────────────────
     std::shared_ptr<ast::CfgExpr> parseCfgExpr();
-    std::shared_ptr<ast::CfgExpr> parseCfgItem();
+    std::shared_ptr<ast::CfgExpr> parseCfgItem(int depth = 0);
 
     // ── State ─────────────────────────────────────────────────────────
     lexer::Lexer& lex_;
     DiagnosticEngine& diag_;
     lexer::Token current_;
+    SourceLocation lastTokenLoc_{};
     bool hadError_ = false;
-    std::unordered_set<std::string> knownTypes_;
+    std::unordered_set<std::string, TransparentStringHash, std::equal_to<>> knownTypes_;
     target::TargetTriple targetTriple_ = target::TargetTriple::getHost();
     int exprDepth_ = 0;
     int stmtDepth_ = 0;
+    int typeDepth_ = 0;
+    int ternaryThenDepth_ = 0;
     static constexpr int MAX_EXPR_DEPTH = 256;
     static constexpr int MAX_STMT_DEPTH = 256;
+    static constexpr int MAX_TYPE_DEPTH = 256;
+    static constexpr int MAX_CFG_DEPTH  = 64;
 };
 
 } // namespace tamarin::parser

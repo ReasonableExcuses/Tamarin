@@ -6,6 +6,7 @@
 #include "tamarin/source/source_location.h"
 
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -89,7 +90,7 @@ public:
     [[nodiscard]] std::size_t fileCount() const noexcept { return files_.size(); }
 
 private:
-    std::vector<SourceFile> files_;
+    std::deque<SourceFile> files_;
 };
 
 } // namespace tamarin

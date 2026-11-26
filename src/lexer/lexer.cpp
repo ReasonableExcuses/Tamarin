@@ -76,7 +76,9 @@ Lexer::Lexer(const SourceManager& sm, SourceFileId fileId, DiagnosticEngine& dia
         static_cast<unsigned char>(source_[0]) == 0xEF &&
         static_cast<unsigned char>(source_[1]) == 0xBB &&
         static_cast<unsigned char>(source_[2]) == 0xBF) {
-        pos_ = 3;
+        advance();
+        advance();
+        advance();
     }
 }
 
@@ -182,9 +184,63 @@ Token Lexer::scanIdentifierOrKeyword() {
 
 // ── Numbers ─────────────────────────────────────────────────────────────────
 
+static bool isIdentCont(char c) noexcept {
+    return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+}
+
+void Lexer::consumeIdentTail() {
+    while (!isAtEnd() && isIdentCont(current())) {
+        advance();
+    }
+}
+
 Token Lexer::scanNumber() {
     uint32_t start = pos_;
     bool isFloat = false;
+
+    auto parseIntChecked = [&](std::string_view digits, int base, int64_t& outVal) -> bool {
+        auto [ptr, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), outVal, base);
+        if (ec == std::errc() && ptr == digits.data() + digits.size()) {
+            return true;
+        }
+        uint64_t uval = 0;
+        auto [uptr, uec] = std::from_chars(digits.data(), digits.data() + digits.size(), uval, base);
+        if (uec == std::errc() && uptr == digits.data() + digits.size()) {
+            outVal = static_cast<int64_t>(uval);
+            return true;
+        }
+        return false;
+    };
+
+    auto scanFloatSuffixAndValidate = [&](std::string_view numberSlice) -> Token {
+        if (pos_ + 2 < source_.size() &&
+            (source_.substr(pos_, 3) == "f32" || source_.substr(pos_, 3) == "f64")) {
+            char after = (pos_ + 3 < source_.size()) ? source_[pos_ + 3] : '\0';
+            if (isIdentCont(after)) {
+                consumeIdentTail();
+                diag_.report(locationAt(start), Severity::Error, "invalid suffix on floating-point literal");
+                return makeToken(TokenKind::Invalid, start);
+            }
+            advance(); advance(); advance();
+        } else if (current() == 'f' || current() == 'd' || current() == 'F' || current() == 'D') {
+            if (isIdentCont(peekChar())) {
+                consumeIdentTail();
+                diag_.report(locationAt(start), Severity::Error, "invalid suffix on floating-point literal");
+                return makeToken(TokenKind::Invalid, start);
+            }
+            advance();
+        } else if (!isAtEnd() && isIdentCont(current())) {
+            consumeIdentTail();
+            diag_.report(locationAt(start), Severity::Error, "invalid suffix on floating-point literal");
+            return makeToken(TokenKind::Invalid, start);
+        }
+        std::string clean;
+        for (char c : numberSlice) {
+            if (c != '_') clean += c;
+        }
+        double val = std::strtod(clean.c_str(), nullptr);
+        return makeToken(TokenKind::FloatLiteral, start, val);
+    };
 
     // Hex: 0x...
     if (current() == '0' && (peekChar() == 'x' || peekChar() == 'X')) {
@@ -193,36 +249,42 @@ Token Lexer::scanNumber() {
                               current() == '_')) {
             advance();
         }
+        bool hasHexDot = false;
         // Check for hex float (e.g., 0x1.0p5)
         if (current() == '.' && std::isxdigit(static_cast<unsigned char>(peekChar()))) {
             isFloat = true;
+            hasHexDot = true;
             advance();
             while (!isAtEnd() && (std::isxdigit(static_cast<unsigned char>(current())) ||
                                   current() == '_')) {
                 advance();
             }
         }
+        bool hasHexExp = false;
         if (current() == 'p' || current() == 'P') {
             isFloat = true;
+            hasHexExp = true;
             advance();
             if (current() == '+' || current() == '-') advance();
-            while (!isAtEnd() && std::isdigit(static_cast<unsigned char>(current()))) advance();
-        }
-        if (isFloat) {
-            // Parse hex float
-            std::string clean;
-            for (auto c : source_.substr(start, pos_ - start)) {
-                if (c != '_') clean += c;
-            }
-            double val = std::strtod(clean.c_str(), nullptr);
-            // Check for float suffix
-            if (pos_ + 2 < source_.size() && (source_.substr(pos_, 3) == "f32" || source_.substr(pos_, 3) == "f64")) {
-                pos_ += 3;
-            } else if ((current() == 'f' || current() == 'd' || current() == 'F' || current() == 'D') &&
-                       !std::isalnum(static_cast<unsigned char>(peekChar()))) {
+            bool hasExpDigit = false;
+            while (!isAtEnd() && (std::isdigit(static_cast<unsigned char>(current())) || current() == '_')) {
+                if (std::isdigit(static_cast<unsigned char>(current()))) hasExpDigit = true;
                 advance();
             }
-            return makeToken(TokenKind::FloatLiteral, start, val);
+            if (!hasExpDigit) {
+                consumeIdentTail();
+                diag_.report(locationAt(start), Severity::Error, "hexadecimal floating-point exponent has no digits");
+                return makeToken(TokenKind::Invalid, start);
+            }
+        }
+        if (hasHexDot && !hasHexExp) {
+            consumeIdentTail();
+            diag_.report(locationAt(start), Severity::Error, "hexadecimal floating-point literal requires an exponent ('p' or 'P')");
+            return makeToken(TokenKind::Invalid, start);
+        }
+        if (isFloat) {
+            auto numSlice = source_.substr(start, pos_ - start);
+            return scanFloatSuffixAndValidate(numSlice);
         }
         // Parse hex int — strip underscores
         std::string clean;
@@ -230,19 +292,22 @@ Token Lexer::scanNumber() {
             if (c != '_') clean += c;
         }
         if (clean.empty()) {
+            consumeIdentTail();
             diag_.report(locationAt(start), Severity::Error, "invalid hex literal: expected hex digits after '0x'");
             return makeToken(TokenKind::Invalid, start);
         }
         int64_t val = 0;
-        auto [ptr, ec] = std::from_chars(clean.data(), clean.data() + clean.size(), val, 16);
-        if (ec != std::errc()) {
-            // Try unsigned
-            uint64_t uval = 0;
-            std::from_chars(clean.data(), clean.data() + clean.size(), uval, 16);
-            val = static_cast<int64_t>(uval);
-        }
-        // Skip integer suffix
+        bool overflow = !parseIntChecked(clean, 16, val);
         skipIntegerSuffix();
+        if (!isAtEnd() && isIdentCont(current())) {
+            consumeIdentTail();
+            diag_.report(locationAt(start), Severity::Error, "invalid digit or suffix in hex literal");
+            return makeToken(TokenKind::Invalid, start);
+        }
+        if (overflow) {
+            diag_.report(locationAt(start), Severity::Error, "integer literal is too large for 64-bit integer");
+            return makeToken(TokenKind::Invalid, start);
+        }
         return makeToken(TokenKind::IntLiteral, start, val);
     }
 
@@ -257,17 +322,22 @@ Token Lexer::scanNumber() {
             if (c != '_') clean += c;
         }
         if (clean.empty()) {
+            consumeIdentTail();
             diag_.report(locationAt(start), Severity::Error, "invalid binary literal: expected binary digits after '0b'");
             return makeToken(TokenKind::Invalid, start);
         }
         int64_t val = 0;
-        auto [ptr, ec] = std::from_chars(clean.data(), clean.data() + clean.size(), val, 2);
-        if (ec != std::errc()) {
-            uint64_t uval = 0;
-            std::from_chars(clean.data(), clean.data() + clean.size(), uval, 2);
-            val = static_cast<int64_t>(uval);
-        }
+        bool overflow = !parseIntChecked(clean, 2, val);
         skipIntegerSuffix();
+        if (!isAtEnd() && isIdentCont(current())) {
+            consumeIdentTail();
+            diag_.report(locationAt(start), Severity::Error, "invalid digit or suffix in binary literal");
+            return makeToken(TokenKind::Invalid, start);
+        }
+        if (overflow) {
+            diag_.report(locationAt(start), Severity::Error, "integer literal is too large for 64-bit integer");
+            return makeToken(TokenKind::Invalid, start);
+        }
         return makeToken(TokenKind::IntLiteral, start, val);
     }
 
@@ -292,47 +362,34 @@ Token Lexer::scanNumber() {
         isFloat = true;
         advance();
         if (current() == '+' || current() == '-') advance();
+        bool hasExpDigit = false;
         while (!isAtEnd() && (std::isdigit(static_cast<unsigned char>(current())) ||
                               current() == '_')) {
+            if (std::isdigit(static_cast<unsigned char>(current()))) hasExpDigit = true;
             advance();
+        }
+        if (!hasExpDigit) {
+            consumeIdentTail();
+            diag_.report(locationAt(start), Severity::Error, "floating-point exponent has no digits");
+            return makeToken(TokenKind::Invalid, start);
         }
     }
 
     // Float suffix
     if (isFloat) {
-        if (pos_ + 2 < source_.size() && (source_.substr(pos_, 3) == "f32" || source_.substr(pos_, 3) == "f64")) {
-            pos_ += 3;
-        } else if ((current() == 'f' || current() == 'd' || current() == 'F' || current() == 'D') &&
-                   !std::isalnum(static_cast<unsigned char>(peekChar()))) {
-            advance();
-        }
-        std::string clean;
-        for (auto c : source_.substr(start, pos_ - start)) {
-            if (c != '_') clean += c;
-        }
-        double val = std::strtod(clean.c_str(), nullptr);
-        return makeToken(TokenKind::FloatLiteral, start, val);
+        auto numSlice = source_.substr(start, pos_ - start);
+        return scanFloatSuffixAndValidate(numSlice);
     }
 
     // Check for float suffix directly on integer digits (e.g. 10f, 10d, 10f32, 10f64)
     if (pos_ + 2 < source_.size() && (source_.substr(pos_, 3) == "f32" || source_.substr(pos_, 3) == "f64")) {
-        std::string clean;
-        for (auto c : source_.substr(start, pos_ - start)) {
-            if (c != '_') clean += c;
-        }
-        pos_ += 3;
-        double val = std::strtod(clean.c_str(), nullptr);
-        return makeToken(TokenKind::FloatLiteral, start, val);
+        auto numSlice = source_.substr(start, pos_ - start);
+        return scanFloatSuffixAndValidate(numSlice);
     }
     if ((current() == 'f' || current() == 'd' || current() == 'F' || current() == 'D') &&
-        !std::isalnum(static_cast<unsigned char>(peekChar()))) {
-        std::string clean;
-        for (auto c : source_.substr(start, pos_ - start)) {
-            if (c != '_') clean += c;
-        }
-        advance();
-        double val = std::strtod(clean.c_str(), nullptr);
-        return makeToken(TokenKind::FloatLiteral, start, val);
+        !isIdentCont(peekChar())) {
+        auto numSlice = source_.substr(start, pos_ - start);
+        return scanFloatSuffixAndValidate(numSlice);
     }
 
     // Integer
@@ -341,14 +398,100 @@ Token Lexer::scanNumber() {
         if (c != '_') clean += c;
     }
     int64_t val = 0;
-    auto [ptr, ec] = std::from_chars(clean.data(), clean.data() + clean.size(), val);
-    if (ec != std::errc()) {
-        uint64_t uval = 0;
-        std::from_chars(clean.data(), clean.data() + clean.size(), uval);
-        val = static_cast<int64_t>(uval);
-    }
+    bool overflow = !parseIntChecked(clean, 10, val);
     skipIntegerSuffix();
+    if (!isAtEnd() && isIdentCont(current())) {
+        consumeIdentTail();
+        diag_.report(locationAt(start), Severity::Error, "invalid digit or suffix in integer literal");
+        return makeToken(TokenKind::Invalid, start);
+    }
+    if (overflow) {
+        diag_.report(locationAt(start), Severity::Error, "integer literal is too large for 64-bit integer");
+        return makeToken(TokenKind::Invalid, start);
+    }
     return makeToken(TokenKind::IntLiteral, start, val);
+}
+
+// ── String & Character Escapes ──────────────────────────────────────────────
+
+bool Lexer::scanEscapeSequence(std::string& out, bool isCharLiteral) {
+    uint32_t escStart = pos_;
+    advance(); // consume '\'
+    if (isAtEnd() || current() == '\n') {
+        return false;
+    }
+    switch (current()) {
+        case 'n':  out += '\n'; advance(); return true;
+        case 'r':  out += '\r'; advance(); return true;
+        case 't':  out += '\t'; advance(); return true;
+        case '0':  out += '\0'; advance(); return true;
+        case '\\': out += '\\'; advance(); return true;
+        case '"':  out += '"';  advance(); return true;
+        case '\'': out += '\''; advance(); return true;
+        case 'u': {
+            advance(); // consume 'u'
+            if (current() != '{') {
+                diag_.report(locationAt(escStart), Severity::Error,
+                             "expected '{' after \\u");
+                return false;
+            }
+            advance(); // consume '{'
+            std::string hex;
+            while (!isAtEnd() && current() != '}' && current() != '"' &&
+                   current() != '\'' && current() != '\n') {
+                hex += current();
+                advance();
+            }
+            if (current() != '}') {
+                diag_.report(locationAt(escStart), Severity::Error,
+                             "unterminated unicode escape sequence");
+                return false;
+            }
+            advance(); // consume '}'
+            uint32_t cp = 0;
+            bool hexValid = !hex.empty() && hex.size() <= 6;
+            if (hexValid) {
+                for (char ch : hex) {
+                    if (!std::isxdigit(static_cast<unsigned char>(ch))) {
+                        hexValid = false;
+                        break;
+                    }
+                }
+            }
+            if (hexValid) {
+                auto [ptr, ec] = std::from_chars(hex.data(), hex.data() + hex.size(), cp, 16);
+                if (ec != std::errc() || ptr != hex.data() + hex.size()) {
+                    hexValid = false;
+                }
+            }
+            if (!hexValid || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+                diag_.report(locationAt(escStart), Severity::Error,
+                             "invalid unicode escape sequence '\\u{" + hex + "}'");
+                return false;
+            }
+            if (cp <= 0x7F) {
+                out += static_cast<char>(cp);
+            } else if (cp <= 0x7FF) {
+                out += static_cast<char>(0xC0 | (cp >> 6));
+                out += static_cast<char>(0x80 | (cp & 0x3F));
+            } else if (cp <= 0xFFFF) {
+                out += static_cast<char>(0xE0 | (cp >> 12));
+                out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+                out += static_cast<char>(0x80 | (cp & 0x3F));
+            } else {
+                out += static_cast<char>(0xF0 | (cp >> 18));
+                out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+                out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+                out += static_cast<char>(0x80 | (cp & 0x3F));
+            }
+            return true;
+        }
+        default:
+            diag_.report(locationAt(escStart), Severity::Error,
+                         std::string(isCharLiteral ? "invalid escape sequence in character literal: \\" : "invalid escape sequence: \\") + current());
+            advance();
+            return false;
+    }
 }
 
 // ── String ──────────────────────────────────────────────────────────────────
@@ -357,6 +500,7 @@ Token Lexer::scanString() {
     uint32_t start = pos_;
     advance(); // consume opening "
     std::string value;
+    bool hadError = false;
 
     while (!isAtEnd() && current() != '"') {
         if (current() == '\n') {
@@ -365,53 +509,8 @@ Token Lexer::scanString() {
             return makeToken(TokenKind::Invalid, start);
         }
         if (current() == '\\') {
-            advance();
-            switch (current()) {
-                case 'n':  value += '\n'; advance(); break;
-                case 'r':  value += '\r'; advance(); break;
-                case 't':  value += '\t'; advance(); break;
-                case '0':  value += '\0'; advance(); break;
-                case '\\': value += '\\'; advance(); break;
-                case '"':  value += '"';  advance(); break;
-                case '\'': value += '\''; advance(); break;
-                case 'u': {
-                    advance(); // consume u
-                    if (current() != '{') {
-                        diag_.report(locationAt(pos_), Severity::Error,
-                                     "expected '{' after \\u");
-                        return makeToken(TokenKind::Invalid, start);
-                    }
-                    advance(); // consume {
-                    std::string hex;
-                    while (!isAtEnd() && current() != '}') {
-                        hex += current();
-                        advance();
-                    }
-                    if (current() == '}') advance();
-                    unsigned long cp = std::strtoul(hex.c_str(), nullptr, 16);
-                    // Encode as UTF-8
-                    if (cp <= 0x7F) {
-                        value += static_cast<char>(cp);
-                    } else if (cp <= 0x7FF) {
-                        value += static_cast<char>(0xC0 | (cp >> 6));
-                        value += static_cast<char>(0x80 | (cp & 0x3F));
-                    } else if (cp <= 0xFFFF) {
-                        value += static_cast<char>(0xE0 | (cp >> 12));
-                        value += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-                        value += static_cast<char>(0x80 | (cp & 0x3F));
-                    } else if (cp <= 0x10FFFF) {
-                        value += static_cast<char>(0xF0 | (cp >> 18));
-                        value += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
-                        value += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-                        value += static_cast<char>(0x80 | (cp & 0x3F));
-                    }
-                    break;
-                }
-                default:
-                    diag_.report(locationAt(pos_ - 1), Severity::Error,
-                                 std::string("invalid escape sequence: \\") + current());
-                    advance();
-                    break;
+            if (!scanEscapeSequence(value, false)) {
+                hadError = true;
             }
         } else {
             value += current();
@@ -425,6 +524,9 @@ Token Lexer::scanString() {
         return makeToken(TokenKind::Invalid, start);
     }
     advance(); // consume closing "
+    if (hadError) {
+        return makeToken(TokenKind::Invalid, start);
+    }
     return makeToken(TokenKind::StringLiteral, start, std::move(value));
 }
 
@@ -434,24 +536,13 @@ Token Lexer::scanCharLiteral() {
     uint32_t start = pos_;
     advance(); // consume opening '
     std::string value;
+    bool hadError = false;
 
     if (current() == '\\') {
-        advance();
-        switch (current()) {
-            case 'n':  value += '\n'; advance(); break;
-            case 'r':  value += '\r'; advance(); break;
-            case 't':  value += '\t'; advance(); break;
-            case '0':  value += '\0'; advance(); break;
-            case '\\': value += '\\'; advance(); break;
-            case '\'': value += '\''; advance(); break;
-            case '"':  value += '"';  advance(); break;
-            default:
-                diag_.report(locationAt(pos_ - 1), Severity::Error,
-                             std::string("invalid escape sequence in character literal: \\") + current());
-                advance();
-                break;
+        if (!scanEscapeSequence(value, true)) {
+            hadError = true;
         }
-    } else if (!isAtEnd() && current() != '\'') {
+    } else if (!isAtEnd() && current() != '\'' && current() != '\n') {
         unsigned char lead = static_cast<unsigned char>(current());
         int extraBytes = 0;
         if ((lead & 0xE0) == 0xC0) extraBytes = 1;
@@ -465,6 +556,14 @@ Token Lexer::scanCharLiteral() {
         }
     }
 
+    if (hadError) {
+        while (!isAtEnd() && current() != '\'' && current() != '\n') {
+            advance();
+        }
+        if (current() == '\'') advance();
+        return makeToken(TokenKind::Invalid, start);
+    }
+
     if (value.empty()) {
         diag_.report(locationAt(start), Severity::Error,
                      "empty character literal");
@@ -475,6 +574,10 @@ Token Lexer::scanCharLiteral() {
     if (current() != '\'') {
         diag_.report(locationAt(start), Severity::Error,
                      "unterminated character literal");
+        while (!isAtEnd() && current() != '\'' && current() != '\n') {
+            advance();
+        }
+        if (current() == '\'') advance();
         return makeToken(TokenKind::Invalid, start);
     }
     advance(); // consume closing '
@@ -542,7 +645,14 @@ Token Lexer::scanNextToken() {
         case '#': return makeToken(TokenKind::Hash,      start);
 
         case '.':
-            if (current() == '.') { advance(); return makeToken(TokenKind::DotDot, start); }
+            if (current() == '.') {
+                advance();
+                if (current() == '.') {
+                    advance();
+                    return makeToken(TokenKind::Ellipsis, start);
+                }
+                return makeToken(TokenKind::DotDot, start);
+            }
             return makeToken(TokenKind::Dot,       start);
 
         case ':':
@@ -629,28 +739,18 @@ void Lexer::skipIntegerSuffix() {
     auto safeChar = [&](size_t offset) -> char {
         return (pos_ + offset < source_.size()) ? source_[pos_ + offset] : '\0';
     };
-    uint32_t saved = pos_;
+    auto matchFixedSuffix = [&](std::string_view suffix) -> bool {
+        if (pos_ + suffix.size() > source_.size()) return false;
+        if (source_.substr(pos_, suffix.size()) != suffix) return false;
+        char after = safeChar(suffix.size());
+        if (isIdentCont(after)) return false;
+        for (size_t i = 0; i < suffix.size(); ++i) advance();
+        return true;
+    };
+
     if (current() == 'u' || current() == 'i') {
-        advance();
-        if (current() == '8' && !std::isalnum(static_cast<unsigned char>(peekChar()))) {
-            advance(); return;
-        }
-        if (current() == '1') {
-            advance();
-            if (current() == '6' && !std::isalnum(static_cast<unsigned char>(peekChar()))) { advance(); return; }
-            if (current() == '2' && peekChar() == '8' && !std::isalnum(static_cast<unsigned char>(safeChar(2)))) {
-                advance(); advance(); return;
-            }
-            pos_ = saved;
-        } else if (current() == '3' && peekChar() == '2' && !std::isalnum(static_cast<unsigned char>(safeChar(2)))) {
-            advance(); advance(); return;
-        } else if (current() == '6' && peekChar() == '4' && !std::isalnum(static_cast<unsigned char>(safeChar(2)))) {
-            advance(); advance(); return;
-        } else if (source_.substr(pos_, 4) == "size" &&
-                   (pos_ + 4 >= source_.size() || !std::isalnum(static_cast<unsigned char>(source_[pos_ + 4])))) {
-            pos_ += 4; return;
-        } else {
-            pos_ = saved; // rollback to test C suffixes
+        for (std::string_view suf : {"u128", "i128", "usize", "isize", "u16", "i16", "u32", "i32", "u64", "i64", "u8", "i8"}) {
+            if (matchFixedSuffix(suf)) return;
         }
     }
 
@@ -670,8 +770,8 @@ void Lexer::skipIntegerSuffix() {
         }
         if (len > 0) {
             char after = safeChar(len);
-            if (!std::isalnum(static_cast<unsigned char>(after)) && after != '_') {
-                pos_ += static_cast<uint32_t>(len);
+            if (!isIdentCont(after)) {
+                for (size_t i = 0; i < len; ++i) advance();
                 return;
             }
         }

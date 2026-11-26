@@ -172,6 +172,7 @@ const char* tokenKindToString(TokenKind kind) noexcept {
     case TokenKind::FatArrow:      return "=>";
     case TokenKind::Dot:           return ".";
     case TokenKind::DotDot:        return "..";
+    case TokenKind::Ellipsis:      return "...";
     case TokenKind::ColonColon:    return "::";
     case TokenKind::Colon:         return ":";
 

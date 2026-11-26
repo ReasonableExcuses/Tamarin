@@ -94,6 +94,7 @@ SourceManager::getLocation(SourceFileId fileId, uint32_t offset) const {
         .line     = lineIndex + 1,  // 1-based
         .column   = column,
         .offset   = offset,
+        .fileId   = static_cast<uint32_t>(fileId),
     };
 }
 

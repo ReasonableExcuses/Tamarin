@@ -15,6 +15,7 @@ struct SourceLocation {
     uint32_t line   = 0;  // 1-based line number
     uint32_t column = 0;  // 1-based column number
     uint32_t offset = 0;  // 0-based byte offset from start of file
+    uint32_t fileId = 0;  // 0-based SourceFileId in SourceManager
 
     [[nodiscard]] constexpr bool isValid() const noexcept {
         return line > 0 && column > 0;

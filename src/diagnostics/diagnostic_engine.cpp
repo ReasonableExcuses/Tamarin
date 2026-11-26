@@ -68,26 +68,43 @@ void DiagnosticEngine::emit(const Diagnostic& diag) {
         return;
     }
 
-    // Attempt to find the file in the source manager.  The filename in the
-    // location is a string_view into a SourceFile's filename string, so we
-    // can iterate to find the matching file and extract the line text.
+    auto emitLineContext = [&](SourceFileId fileId) {
+        auto lineText = sm_.getLineText(fileId, diag.location.line);
+        const auto& file = sm_.getFile(fileId);
+        if (diag.location.line == 0 || diag.location.line > file.lineOffsets.size()) {
+            return;
+        }
+        // Print the source line (even if blank so the caret context is preserved)
+        os_ << "    " << lineText << "\n\n";
+
+        // Print the caret indicator, respecting tabs and UTF-8 multi-byte characters
+        os_ << "    ";
+        for (uint32_t c = 0; c + 1 < diag.location.column && c < lineText.size(); ++c) {
+            unsigned char ch = static_cast<unsigned char>(lineText[c]);
+            if (ch == '\t') {
+                os_ << '\t';
+            } else if ((ch & 0xC0) != 0x80) {
+                os_ << ' ';
+            }
+        }
+        os_ << '^' << "\n\n";
+    };
+
+    // O(1) lookup via SourceLocation::fileId when valid and matching filename
+    if (diag.location.fileId < static_cast<uint32_t>(sm_.fileCount())) {
+        auto fid = static_cast<SourceFileId>(diag.location.fileId);
+        if (sm_.getFile(fid).filename == diag.location.filename) {
+            emitLineContext(fid);
+            return;
+        }
+    }
+
+    // Fallback linear scan for manually constructed SourceLocation without fileId
     for (uint32_t i = 0; i < static_cast<uint32_t>(sm_.fileCount()); ++i) {
         auto fileId = static_cast<SourceFileId>(i);
         const auto& file = sm_.getFile(fileId);
         if (file.filename == diag.location.filename) {
-            auto lineText = sm_.getLineText(fileId, diag.location.line);
-            if (!lineText.empty()) {
-                // Print the source line
-                os_ << "    " << lineText << "\n\n";
-
-                // Print the caret indicator
-                os_ << "    ";
-                // Advance to the error column, respecting tab stops
-                for (uint32_t c = 0; c + 1 < diag.location.column && c < lineText.size(); ++c) {
-                    os_ << (lineText[c] == '\t' ? '\t' : ' ');
-                }
-                os_ << '^' << "\n\n";
-            }
+            emitLineContext(fileId);
             break;
         }
     }

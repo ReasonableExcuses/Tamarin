@@ -3,6 +3,7 @@
 // ============================================================================
 
 #include "test_harness.h"
+#include "tamarin/ast/ast_printer.h"
 #include "tamarin/lexer/lexer.h"
 #include "tamarin/parser/parser.h"
 #include "tamarin/source/source_manager.h"
@@ -884,6 +885,312 @@ TAMARIN_TEST(Parser, RejectExcessiveExpressionDepth) {
     auto prog = p.parseProgram();
     EXPECT_TRUE(diag.hasErrors());
     EXPECT_TRUE(errs.str().find("nesting depth exceeds maximum supported limit") != std::string::npos);
+    return true;
+}
+
+TAMARIN_TEST(Parser, DepthLimitsNoHangSwitchSelectElseIfTypeCfg) {
+    // FE-01: switch and select at MAX_STMT_DEPTH must not hang
+    for (const char* inner : {"switch (1) { case 1: { } }", "select { case true: { } }"}) {
+        std::string src = "int main() {\n";
+        for (int i = 0; i < 256; ++i) src += "{ ";
+        src += inner;
+        for (int i = 0; i < 256; ++i) src += "} ";
+        src += "\nreturn 0;\n}\n";
+
+        SourceManager sm;
+        auto fid = sm.addSource("deep_sw.tmn", src);
+        std::ostringstream errs;
+        DiagnosticEngine diag(sm, errs);
+        lexer::Lexer lex(sm, fid, diag);
+        parser::Parser p(lex, diag);
+        auto prog = p.parseProgram();
+        EXPECT_TRUE(diag.hasErrors());
+        EXPECT_TRUE(errs.str().find("nesting depth exceeds maximum supported limit") != std::string::npos);
+    }
+
+    // FE-19: deep else-if chain and deep pointer type and deep @cfg
+    {
+        std::string src = "int main() { if (true) {} ";
+        for (int i = 0; i < 300; ++i) src += "else if (false) {} ";
+        src += "return 0; }\n";
+        SourceManager sm;
+        auto fid = sm.addSource("deep_elif.tmn", src);
+        std::ostringstream errs;
+        DiagnosticEngine diag(sm, errs);
+        lexer::Lexer lex(sm, fid, diag);
+        parser::Parser p(lex, diag);
+        auto prog = p.parseProgram();
+        EXPECT_TRUE(diag.hasErrors());
+    }
+    {
+        std::string src;
+        for (int i = 0; i < 300; ++i) src += "*";
+        src += "int x;\n";
+        SourceManager sm;
+        auto fid = sm.addSource("deep_ptr.tmn", src);
+        std::ostringstream errs;
+        DiagnosticEngine diag(sm, errs);
+        lexer::Lexer lex(sm, fid, diag);
+        parser::Parser p(lex, diag);
+        auto prog = p.parseProgram();
+        EXPECT_TRUE(diag.hasErrors());
+    }
+    {
+        std::string src = "@cfg(";
+        for (int i = 0; i < 80; ++i) src += "not(";
+        src += "target_os = \"windows\"";
+        for (int i = 0; i < 80; ++i) src += ")";
+        src += ") int f() { return 0; }\n";
+        SourceManager sm;
+        auto fid = sm.addSource("deep_cfg.tmn", src);
+        std::ostringstream errs;
+        DiagnosticEngine diag(sm, errs);
+        lexer::Lexer lex(sm, fid, diag);
+        parser::Parser p(lex, diag);
+        auto prog = p.parseProgram();
+        EXPECT_TRUE(diag.hasErrors());
+    }
+    return true;
+}
+
+TAMARIN_TEST(Parser, LoopAttributesExternGlobalAndStruct2DArray) {
+    // FE-02: overflow in @unroll/@vectorize diagnosed cleanly; 0x10 and 1_000 parsed accurately
+    {
+        SourceManager sm;
+        auto fid = sm.addSource("attr_ovf.tmn",
+            "int main() {\n"
+            "  @unroll(9999999999999) for (int i = 0; i < 4; i++) {}\n"
+            "  @unroll(0x10) for (int i = 0; i < 4; i++) {}\n"
+            "  @vectorize(width: 1_000) for (int i = 0; i < 4; i++) {}\n"
+            "  return 0;\n"
+            "}\n");
+        std::ostringstream errs;
+        DiagnosticEngine diag(sm, errs);
+        lexer::Lexer lex(sm, fid, diag);
+        parser::Parser p(lex, diag);
+        auto prog = p.parseProgram();
+        EXPECT_TRUE(diag.hasErrors());
+        EXPECT_EQ(prog.decls.size(), 1);
+        auto& fn = static_cast<FunctionDecl&>(*prog.decls[0]);
+        auto& f1 = static_cast<ForStmt&>(*fn.body->stmts[1]);
+        EXPECT_EQ(f1.unrollCount, 16);
+        auto& f2 = static_cast<ForStmt&>(*fn.body->stmts[2]);
+        EXPECT_EQ(f2.vectorizeWidth, 1000);
+    }
+
+    // FE-04: extern global variables preserve isExtern and linkage
+    {
+        SourceManager sm;
+        auto fid = sm.addSource("ext_var.tmn",
+            "extern \"C\" { int ext_g; }\n"
+            "extern int ext_g2;\n");
+        std::ostringstream errs;
+        DiagnosticEngine diag(sm, errs);
+        lexer::Lexer lex(sm, fid, diag);
+        parser::Parser p(lex, diag);
+        auto prog = p.parseProgram();
+        EXPECT_FALSE(diag.hasErrors());
+        EXPECT_EQ(prog.decls.size(), 2);
+        auto& g1 = static_cast<GlobalVarDecl&>(*prog.decls[0]);
+        EXPECT_TRUE(g1.isExtern);
+        EXPECT_EQ(g1.linkage, "C");
+        auto& g2 = static_cast<GlobalVarDecl&>(*prog.decls[1]);
+        EXPECT_TRUE(g2.isExtern);
+        EXPECT_EQ(g2.linkage, "C");
+    }
+
+    // FE-05: 2D array in struct wraps outer-to-inner like parseType (m[2][3] -> Array(Array(int, 3), 2))
+    {
+        SourceManager sm;
+        auto fid = sm.addSource("grid.tmn", "struct Grid { int m[2][3]; };\n");
+        std::ostringstream errs;
+        DiagnosticEngine diag(sm, errs);
+        lexer::Lexer lex(sm, fid, diag);
+        parser::Parser p(lex, diag);
+        auto prog = p.parseProgram();
+        EXPECT_FALSE(diag.hasErrors());
+        auto& sd = static_cast<StructDecl&>(*prog.decls[0]);
+        EXPECT_EQ(sd.fields[0].type->kind, TypeNodeKind::Array);
+        auto& outer = static_cast<ArrayTypeNode&>(*sd.fields[0].type);
+        EXPECT_EQ(static_cast<IntLiteralExpr&>(*outer.sizeExpr).value, 2);
+        EXPECT_EQ(outer.elementType->kind, TypeNodeKind::Array);
+        auto& inner = static_cast<ArrayTypeNode&>(*outer.elementType);
+        EXPECT_EQ(static_cast<IntLiteralExpr&>(*inner.sizeExpr).value, 3);
+    }
+
+    return true;
+}
+
+TAMARIN_TEST(Parser, DisambiguationGenericsCastsTryLambdasTuples) {
+    SourceManager sm;
+    auto fid = sm.addSource("disambig.tmn",
+        "enum Color { Red, Blue };\n"
+        "struct Point { int x; int min; int max; int origin() { return 0; } };\n"
+        "struct Pair<A, B> { A a; B b; };\n"
+        "T id<T>(T x) { return x; }\n"
+        "int main() {\n"
+        "  int a = 5;\n"
+        "  *int p = id<*int>(&a);\n"
+        "  int* q = id<int*>(&a);\n"
+        "  Color c = Color::Red;\n"
+        "  if ((Color::Red) == c) {}\n"
+        "  auto o = (Option::Some(1));\n"
+        "  float4 v = (float4(1.0f, 2.0f, 3.0f, 4.0f));\n"
+        "  auto lf = (fn() => 1);\n"
+        "  (*mod::S)p;\n"
+        "  (*ForwardNode)p;\n"
+        "  int ec = (enum Color)0;\n"
+        "  int t1 = get_opt()? + 1;\n"
+        "  int t2 = f()? * 2;\n"
+        "  Handle<int> h1;\n"
+        "  Handle<int> h2 = true ? Handle<int>(h1) : h1;\n"
+        "  Point::origin();\n"
+        "  Point* ptr = &pt;\n"
+        "  if ((ptr)->x > 0) {}\n"
+        "  *p < 10;\n"
+        "  auto tup = ((10, 20), 30);\n"
+        "  int v2 = tup.0.1;\n"
+        "  Pair<int, double> gp1 = { 1, 2.5 };\n"
+        "  Pair<int, double> gp2(1, 2.5);\n"
+        "  int mn = pt.min + ptr->max;\n"
+        "  (*p)++;\n"
+        "  return 0;\n"
+        "}\n"
+        "struct ForwardNode { int val; };\n");
+    std::ostringstream errs;
+    DiagnosticEngine diag(sm, errs);
+    lexer::Lexer lex(sm, fid, diag);
+    parser::Parser p(lex, diag);
+    auto prog = p.parseProgram();
+    if (diag.hasErrors()) {
+        std::cerr << "Disambiguation errors:\n" << errs.str() << "\n";
+    }
+    EXPECT_FALSE(diag.hasErrors());
+    EXPECT_EQ(prog.decls.size(), 6);
+
+    auto& mainFn = static_cast<FunctionDecl&>(*prog.decls[4]);
+    // Verify generic braced init preserves typeArgs (FE-16)
+    bool foundGp1 = false, foundGp2 = false;
+    for (const auto& st : mainFn.body->stmts) {
+        if (st->kind == StmtKind::VarDecl) {
+            auto& vd = static_cast<VarDeclStmt&>(*st);
+            if (vd.name == "gp1") {
+                foundGp1 = true;
+                EXPECT_EQ(vd.initializer->kind, ExprKind::CompoundInit);
+                auto& ci = static_cast<CompoundInitExpr&>(*vd.initializer);
+                EXPECT_TRUE(ci.type != nullptr);
+                EXPECT_EQ(static_cast<NamedTypeNode&>(*ci.type).typeArgs.size(), 2);
+            } else if (vd.name == "gp2") {
+                foundGp2 = true;
+                EXPECT_EQ(vd.initializer->kind, ExprKind::Construct);
+                auto& ce = static_cast<ConstructExpr&>(*vd.initializer);
+                EXPECT_EQ(ce.typeArgs.size(), 2);
+            }
+        }
+    }
+    EXPECT_TRUE(foundGp1);
+    EXPECT_TRUE(foundGp2);
+    return true;
+}
+
+TAMARIN_TEST(Parser, ExtendedGrammarFeaturesAndVariadicsAndPrinter) {
+    SourceManager sm;
+    auto fid = sm.addSource("features.tmn",
+        "@cfg(target_os = \"windows\")\n"
+        "extern \"C\" {\n"
+        "  int printf(char* fmt, ...);\n"
+        "}\n"
+        "class Derived : public Base<int> {\n"
+        "public:\n"
+        "  T id<T>(T x) { return x; }\n"
+        "};\n"
+        "trait Boxed<T> { T get(); }\n"
+        "impl Boxed<int> for Derived { int get() { return 1; } }\n"
+        "void takePtrs(int*[] ptrs, fn(int, ...) -> int cb) {}\n"
+        "int testMatch(int x) {\n"
+        "  auto l = (int[] a, int b[]) => 0;\n"
+        "  int r = match (1, 2) { _ => 0 };\n"
+        "  match x {\n"
+        "    -1 => { return 1; }\n"
+        "    null => { return 0; }\n"
+        "    _ => { return 2; }\n"
+        "  }\n"
+        "  return r;\n"
+        "}\n");
+    std::ostringstream errs;
+    DiagnosticEngine diag(sm, errs);
+    lexer::Lexer lex(sm, fid, diag);
+    parser::Parser p(lex, diag);
+    p.setTargetTriple(target::TargetTriple::parse("x86_64-pc-windows-msvc"));
+    auto prog = p.parseProgram();
+    if (diag.hasErrors()) {
+        std::cerr << "Features errors:\n" << errs.str() << "\n";
+    }
+    EXPECT_FALSE(diag.hasErrors());
+    EXPECT_EQ(prog.decls.size(), 6);
+
+    auto& fnPrintf = static_cast<FunctionDecl&>(*prog.decls[0]);
+    EXPECT_TRUE(fnPrintf.isExtern);
+    EXPECT_TRUE(fnPrintf.isVariadic);
+    EXPECT_TRUE(fnPrintf.nameLoc.isValid());
+    EXPECT_TRUE(fnPrintf.endLoc.isValid());
+
+    auto& cls = static_cast<StructDecl&>(*prog.decls[1]);
+    EXPECT_EQ(cls.baseClasses.size(), 1);
+    EXPECT_EQ(cls.baseClasses[0].typeArgs.size(), 1);
+    EXPECT_EQ(cls.methods.size(), 1);
+    EXPECT_EQ(cls.methods[0].typeParams.size(), 1);
+
+    auto& imp = static_cast<ImplDecl&>(*prog.decls[3]);
+    EXPECT_EQ(imp.traitTypeArgs.size(), 1);
+
+    auto& takePtrs = static_cast<FunctionDecl&>(*prog.decls[4]);
+    EXPECT_TRUE(takePtrs.params[0].isArray);
+    EXPECT_EQ(takePtrs.params[0].type->kind, TypeNodeKind::Reference);
+    EXPECT_TRUE(static_cast<FunctionTypeNode&>(*takePtrs.params[1].type).isVariadic);
+
+    // FE-23: ASTPrinter handles all nodes cleanly without crashing
+    std::ostringstream astOut;
+    ASTPrinter printer(astOut);
+    printer.print(prog);
+    EXPECT_TRUE(astOut.str().find("...") != std::string::npos);
+    EXPECT_TRUE(astOut.str().find("ImplDecl") != std::string::npos);
+
+    return true;
+}
+
+TAMARIN_TEST(Parser, ErrorRecoveryKnownTypesShadowingDuplicateDtorSwitch) {
+    // FE-25: Generic type param shadowing existing type T must not erase T
+    {
+        SourceManager sm;
+        auto fid = sm.addSource("shadow.tmn",
+            "struct T { int x; };\n"
+            "U id<T, U>(T x, U y) { return y; }\n"
+            "int main() { T t = { 1 }; return t.x; }\n");
+        std::ostringstream errs;
+        DiagnosticEngine diag(sm, errs);
+        lexer::Lexer lex(sm, fid, diag);
+        parser::Parser p(lex, diag);
+        auto prog = p.parseProgram();
+        EXPECT_FALSE(diag.hasErrors());
+    }
+
+    // FE-25: Duplicate destructor and statements before case in switch diagnosed
+    {
+        SourceManager sm;
+        auto fid = sm.addSource("dup_dtor.tmn",
+            "class C { public: ~C() {} ~C() {} };\n"
+            "int main() { switch (1) { int x = 0; case 1: break; } return 0; }\n");
+        std::ostringstream errs;
+        DiagnosticEngine diag(sm, errs);
+        lexer::Lexer lex(sm, fid, diag);
+        parser::Parser p(lex, diag);
+        auto prog = p.parseProgram();
+        EXPECT_TRUE(diag.hasErrors());
+        EXPECT_TRUE(errs.str().find("duplicate destructor") != std::string::npos);
+        EXPECT_TRUE(errs.str().find("inside a 'case' or 'default'") != std::string::npos);
+    }
+
     return true;
 }
 

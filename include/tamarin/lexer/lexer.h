@@ -41,6 +41,8 @@ private:
     Token scanNumber();
     Token scanString();
     Token scanCharLiteral();
+    bool scanEscapeSequence(std::string& out, bool isCharLiteral);
+    void consumeIdentTail();
 
     Token makeToken(TokenKind kind, uint32_t startOffset) const;
     Token makeToken(TokenKind kind, uint32_t startOffset, LiteralValue val) const;

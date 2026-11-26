@@ -3,6 +3,9 @@
 // ============================================================================
 
 #include "tamarin/parser/parser.h"
+#include <cctype>
+#include <charconv>
+#include <limits>
 #include <stdexcept>
 #include <format>
 
@@ -10,6 +13,125 @@ namespace tamarin::parser {
 
 using namespace lexer;
 using namespace ast;
+
+namespace {
+
+struct KnownTypesGuard {
+    std::unordered_set<std::string, TransparentStringHash, std::equal_to<>>& set;
+    std::vector<std::string> inserted;
+    explicit KnownTypesGuard(std::unordered_set<std::string, TransparentStringHash, std::equal_to<>>& s)
+        : set(s) {}
+    void add(const std::string& name) {
+        if (!name.empty() && set.insert(name).second) {
+            inserted.push_back(name);
+        }
+    }
+    ~KnownTypesGuard() {
+        for (const auto& name : inserted) {
+            set.erase(name);
+        }
+    }
+};
+
+ExprPtr cloneSimpleExpr(const Expr* e) {
+    if (!e) return nullptr;
+    switch (e->kind) {
+        case ExprKind::IntLiteral: {
+            auto* lit = static_cast<const IntLiteralExpr*>(e);
+            return std::make_unique<IntLiteralExpr>(lit->value, lit->loc);
+        }
+        case ExprKind::FloatLiteral: {
+            auto* lit = static_cast<const FloatLiteralExpr*>(e);
+            return std::make_unique<FloatLiteralExpr>(lit->value, lit->loc, lit->isSinglePrecision);
+        }
+        case ExprKind::BoolLiteral: {
+            auto* lit = static_cast<const BoolLiteralExpr*>(e);
+            return std::make_unique<BoolLiteralExpr>(lit->value, lit->loc);
+        }
+        case ExprKind::Identifier: {
+            auto* id = static_cast<const IdentifierExpr*>(e);
+            return std::make_unique<IdentifierExpr>(id->name, id->loc);
+        }
+        case ExprKind::Unary: {
+            auto* u = static_cast<const UnaryExpr*>(e);
+            return std::make_unique<UnaryExpr>(u->op, cloneSimpleExpr(u->operand.get()), u->loc);
+        }
+        case ExprKind::Binary: {
+            auto* b = static_cast<const BinaryExpr*>(e);
+            return std::make_unique<BinaryExpr>(b->op, cloneSimpleExpr(b->lhs.get()), cloneSimpleExpr(b->rhs.get()), b->loc);
+        }
+        default:
+            return nullptr;
+    }
+}
+
+TypePtr cloneTypeNode(const TypeNode* node) {
+    if (!node) return nullptr;
+    switch (node->kind) {
+        case TypeNodeKind::Primitive: {
+            auto* pt = static_cast<const PrimitiveTypeNode*>(node);
+            return std::make_unique<PrimitiveTypeNode>(pt->primKind, pt->loc);
+        }
+        case TypeNodeKind::Array: {
+            auto* at = static_cast<const ArrayTypeNode*>(node);
+            return std::make_unique<ArrayTypeNode>(
+                cloneTypeNode(at->elementType.get()),
+                cloneSimpleExpr(at->sizeExpr.get()),
+                at->loc,
+                at->isConst);
+        }
+        case TypeNodeKind::Named: {
+            auto* nt = static_cast<const NamedTypeNode*>(node);
+            std::vector<TypePtr> args;
+            args.reserve(nt->typeArgs.size());
+            for (const auto& a : nt->typeArgs) {
+                args.push_back(cloneTypeNode(a.get()));
+            }
+            return std::make_unique<NamedTypeNode>(nt->name, std::move(args), nt->loc);
+        }
+        case TypeNodeKind::Reference: {
+            auto* rt = static_cast<const ReferenceTypeNode*>(node);
+            return std::make_unique<ReferenceTypeNode>(
+                cloneTypeNode(rt->referentType.get()), rt->isConst, rt->loc, rt->isPointer);
+        }
+        case TypeNodeKind::Handle: {
+            auto* ht = static_cast<const HandleTypeNode*>(node);
+            return std::make_unique<HandleTypeNode>(cloneTypeNode(ht->innerType.get()), ht->loc);
+        }
+        case TypeNodeKind::Task: {
+            auto* tt = static_cast<const TaskTypeNode*>(node);
+            return std::make_unique<TaskTypeNode>(cloneTypeNode(tt->elementType.get()), tt->loc);
+        }
+        case TypeNodeKind::Slab: {
+            auto* st = static_cast<const SlabTypeNode*>(node);
+            return std::make_unique<SlabTypeNode>(
+                cloneTypeNode(st->elementType.get()), cloneSimpleExpr(st->capacityExpr.get()), st->loc);
+        }
+        case TypeNodeKind::Auto: {
+            auto* at = static_cast<const AutoTypeNode*>(node);
+            return std::make_unique<AutoTypeNode>(at->loc, at->isConst);
+        }
+        case TypeNodeKind::Tuple: {
+            auto* tt = static_cast<const TupleTypeNode*>(node);
+            std::vector<TypePtr> elems;
+            elems.reserve(tt->elements.size());
+            for (const auto& el : tt->elements) elems.push_back(cloneTypeNode(el.get()));
+            return std::make_unique<TupleTypeNode>(std::move(elems), tt->loc);
+        }
+        case TypeNodeKind::Function: {
+            auto* ft = static_cast<const FunctionTypeNode*>(node);
+            std::vector<TypePtr> params;
+            params.reserve(ft->paramTypes.size());
+            for (const auto& p : ft->paramTypes) params.push_back(cloneTypeNode(p.get()));
+            auto fn = std::make_unique<FunctionTypeNode>(std::move(params), cloneTypeNode(ft->returnType.get()), ft->loc);
+            fn->isVariadic = ft->isVariadic;
+            return fn;
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
 
 Parser::Parser(Lexer& lex, DiagnosticEngine& diag)
     : lex_(lex), diag_(diag), current_(lex.nextToken()) {
@@ -25,6 +147,7 @@ const Token& Parser::peek() { return current_; }
 
 Token Parser::advance() {
     Token prev = std::move(current_);
+    lastTokenLoc_ = prev.location;
     current_ = lex_.nextToken();
     return prev;
 }
@@ -45,6 +168,11 @@ std::string Parser::parseIdentifier(const std::string& msg) {
     }
     diag_.report(current_.location, Severity::Error, msg);
     hadError_ = true;
+    if (check(TokenKind::Eof) || check(TokenKind::Semicolon) ||
+        check(TokenKind::RBrace) || check(TokenKind::RParen) ||
+        check(TokenKind::RBracket) || check(TokenKind::Comma)) {
+        return "";
+    }
     return std::string(advance().text);
 }
 
@@ -65,6 +193,11 @@ Token Parser::expect(TokenKind kind, const std::string& msg) {
     if (check(kind)) return advance();
     diag_.report(current_.location, Severity::Error, msg);
     hadError_ = true;
+    if (check(TokenKind::Eof) || check(TokenKind::Semicolon) ||
+        check(TokenKind::RBrace) || check(TokenKind::RParen) ||
+        check(TokenKind::RBracket)) {
+        return current_;
+    }
     // Try to recover by advancing
     return advance();
 }
@@ -111,7 +244,66 @@ bool Parser::isTypeNameKind(TokenKind k) const {
            k == TokenKind::Int4 || k == TokenKind::Int8 || k == TokenKind::Int16;
 }
 
+void Parser::skipBalancedBraces() {
+    if (!check(TokenKind::LBrace)) return;
+    int depth = 0;
+    do {
+        if (check(TokenKind::LBrace)) ++depth;
+        else if (check(TokenKind::RBrace)) --depth;
+        advance();
+    } while (depth > 0 && !check(TokenKind::Eof));
+}
+
 bool Parser::isTypeName() {
+    auto isIdentTokenKind = [](TokenKind tk) -> bool {
+        return tk == TokenKind::Identifier || tk == TokenKind::Min || tk == TokenKind::Max;
+    };
+
+    auto isGenericTypeAhead = [this, &isIdentTokenKind](size_t startOffset) -> bool {
+        if (lex_.peek(startOffset).kind != TokenKind::Lt) return false;
+        int depth = 1;
+        size_t idx = startOffset + 1;
+        while (depth > 0 && idx < 64) {
+            auto tk = lex_.peek(idx).kind;
+            if (tk == TokenKind::Eof || tk == TokenKind::Semicolon || tk == TokenKind::LBrace || tk == TokenKind::RBrace) return false;
+            if (tk == TokenKind::Plus || tk == TokenKind::Minus || tk == TokenKind::Slash ||
+                tk == TokenKind::Percent || tk == TokenKind::EqEq || tk == TokenKind::BangEq ||
+                tk == TokenKind::LtEq || tk == TokenKind::GtEq || tk == TokenKind::AmpAmp ||
+                tk == TokenKind::PipePipe || tk == TokenKind::Eq || tk == TokenKind::Question) {
+                return false;
+            }
+            if (tk == TokenKind::Lt) depth++;
+            else if (tk == TokenKind::Gt) depth--;
+            else if (tk == TokenKind::GtGt) depth -= 2;
+            idx++;
+        }
+        if (depth <= 0) {
+            // Skip any trailing *, &, [...] after generic args
+            while (idx < 64) {
+                auto tk = lex_.peek(idx).kind;
+                if (tk == TokenKind::Star || tk == TokenKind::Amp) {
+                    idx++;
+                } else if (tk == TokenKind::LBracket) {
+                    int bDepth = 1;
+                    idx++;
+                    while (bDepth > 0 && idx < 64) {
+                        auto bt = lex_.peek(idx).kind;
+                        if (bt == TokenKind::Eof || bt == TokenKind::Semicolon) return false;
+                        if (bt == TokenKind::LBracket) bDepth++;
+                        else if (bt == TokenKind::RBracket) bDepth--;
+                        idx++;
+                    }
+                    if (bDepth != 0) return false;
+                } else {
+                    break;
+                }
+            }
+            auto after = lex_.peek(idx).kind;
+            return isIdentTokenKind(after);
+        }
+        return false;
+    };
+
     auto k = current_.kind;
     if (k == TokenKind::Star) {
         size_t offset = 0;
@@ -122,85 +314,125 @@ bool Parser::isTypeName() {
         auto nextK = nextTok.kind;
         if (isTypeNameKind(nextK) || nextK == TokenKind::Const ||
             nextK == TokenKind::Struct || nextK == TokenKind::Class ||
-            nextK == TokenKind::Interface) {
+            nextK == TokenKind::Interface || nextK == TokenKind::Enum) {
             return true;
         }
         if (nextK == TokenKind::Identifier) {
-            std::string name(nextTok.text);
-            if (knownTypes_.count(name)) return true;
-            if (lex_.peek(offset + 1).kind == TokenKind::ColonColon &&
-                lex_.peek(offset + 2).kind == TokenKind::Identifier) {
+            size_t tail = offset + 1;
+            bool hasQual = false;
+            while (lex_.peek(tail).kind == TokenKind::ColonColon &&
+                   lex_.peek(tail + 1).kind == TokenKind::Identifier) {
+                hasQual = true;
+                tail += 2;
+            }
+            if (lex_.peek(tail).kind == TokenKind::Lt) {
+                return isGenericTypeAhead(tail);
+            }
+            // Skip postfix *, &, [...] after the pointee type
+            while (tail < 64) {
+                auto tk = lex_.peek(tail).kind;
+                if (tk == TokenKind::Star || tk == TokenKind::Amp) {
+                    tail++;
+                } else if (tk == TokenKind::LBracket) {
+                    int bDepth = 1;
+                    tail++;
+                    while (bDepth > 0 && tail < 64) {
+                        auto bt = lex_.peek(tail).kind;
+                        if (bt == TokenKind::Eof || bt == TokenKind::Semicolon) return false;
+                        if (bt == TokenKind::LBracket) bDepth++;
+                        else if (bt == TokenKind::RBracket) bDepth--;
+                        tail++;
+                    }
+                    if (bDepth != 0) return false;
+                } else {
+                    break;
+                }
+            }
+            auto after = lex_.peek(tail).kind;
+            if (isIdentTokenKind(after)) {
                 return true;
             }
-            if (lex_.peek(offset + 1).kind == TokenKind::Lt) {
-                return true;
-            }
-            if (lex_.peek(offset + 1).kind == TokenKind::Identifier) {
-                return true;
+            if (knownTypes_.contains(nextTok.text) || hasQual) {
+                return after == TokenKind::RParen || after == TokenKind::Comma || after == TokenKind::Semicolon;
             }
         }
         return false;
     }
     if (isTypeNameKind(k) || k == TokenKind::Const || k == TokenKind::Struct ||
-        k == TokenKind::Class || k == TokenKind::Interface) {
+        k == TokenKind::Class || k == TokenKind::Interface || k == TokenKind::Enum) {
         return true;
     }
     if (k == TokenKind::Identifier) {
-        std::string name(current_.text);
-        if (knownTypes_.count(name)) return true;
-        if ((name == "Handle" || name == "Slab" || name == "slab" || name == "Option" || name == "Result" || name == "Task") &&
-            (lex_.peek().kind == TokenKind::Lt || lex_.peek().kind == TokenKind::LParen)) {
-            return true;
-        }
-
-        auto isGenericTypeAhead = [this](size_t startOffset) -> bool {
-            if (lex_.peek(startOffset).kind != TokenKind::Lt) return false;
-            int depth = 1;
-            size_t idx = startOffset + 1;
-            while (depth > 0 && idx < 64) {
+        if ((current_.text == "slab") && lex_.peek(0).kind == TokenKind::LParen) {
+            int pDepth = 1;
+            size_t idx = 1;
+            while (pDepth > 0 && idx < 64) {
                 auto tk = lex_.peek(idx).kind;
-                if (tk == TokenKind::Eof || tk == TokenKind::Semicolon || tk == TokenKind::LBrace || tk == TokenKind::RBrace) return false;
-                if (tk == TokenKind::Plus || tk == TokenKind::Minus || tk == TokenKind::Slash ||
-                    tk == TokenKind::Percent || tk == TokenKind::EqEq || tk == TokenKind::BangEq ||
-                    tk == TokenKind::LtEq || tk == TokenKind::GtEq || tk == TokenKind::AmpAmp ||
-                    tk == TokenKind::PipePipe || tk == TokenKind::Eq || tk == TokenKind::Question) {
-                    return false;
-                }
-                if (tk == TokenKind::Lt) depth++;
-                else if (tk == TokenKind::Gt) depth--;
-                else if (tk == TokenKind::GtGt) depth -= 2;
+                if (tk == TokenKind::Eof || tk == TokenKind::Semicolon) return false;
+                if (tk == TokenKind::LParen) pDepth++;
+                else if (tk == TokenKind::RParen) pDepth--;
                 idx++;
             }
-            if (depth <= 0) {
+            if (pDepth == 0) {
                 auto after = lex_.peek(idx).kind;
-                return after == TokenKind::Identifier || after == TokenKind::Amp ||
-                       after == TokenKind::LBracket || after == TokenKind::RParen ||
-                       after == TokenKind::Comma;
+                return isIdentTokenKind(after) || after == TokenKind::Amp || after == TokenKind::Star || after == TokenKind::LBracket;
             }
             return false;
-        };
-
-        if (lex_.peek(0).kind == TokenKind::ColonColon) {
-            if (lex_.peek(1).kind == TokenKind::Identifier) {
-                std::string qName = name + "::" + std::string(lex_.peek(1).text);
-                if (knownTypes_.count(qName)) return true;
-                auto k2 = lex_.peek(2).kind;
-                if (k2 == TokenKind::Identifier || k2 == TokenKind::Amp) {
-                    return true;
-                }
-                if (isGenericTypeAhead(2)) {
-                    return true;
-                }
-            }
+        }
+        if (current_.text == "Task" && lex_.peek(0).kind == TokenKind::Lt) {
+            return isGenericTypeAhead(0);
         }
 
-        if (isGenericTypeAhead(0)) {
+        size_t idx = 0;
+        bool hasQual = false;
+        while (lex_.peek(idx).kind == TokenKind::ColonColon &&
+               lex_.peek(idx + 1).kind == TokenKind::Identifier) {
+            hasQual = true;
+            idx += 2;
+        }
+
+        if (lex_.peek(idx).kind == TokenKind::Lt) {
+            return isGenericTypeAhead(idx);
+        }
+
+        auto after = lex_.peek(idx).kind;
+        if (isIdentTokenKind(after) || after == TokenKind::Amp) {
             return true;
         }
-
-        // If an identifier is followed by an identifier or &, it's a type name in a variable declaration (e.g. Vec2 v or Point& p)
-        auto nextKind = lex_.peek().kind;
-        if (nextKind == TokenKind::Identifier || nextKind == TokenKind::Amp) return true;
+        if (after == TokenKind::Star) {
+            auto nextAfter = lex_.peek(idx + 1).kind;
+            if (knownTypes_.contains(current_.text) || hasQual ||
+                nextAfter == TokenKind::Star || nextAfter == TokenKind::Const ||
+                nextAfter == TokenKind::LBracket) {
+                return true;
+            }
+            return false;
+        }
+        if (after == TokenKind::LBracket) {
+            // Only a type (e.g. Point[3] pts;) if after balanced [...] (and optional */&) comes an identifier!
+            size_t kIdx = idx;
+            while (kIdx < 64) {
+                auto tk = lex_.peek(kIdx).kind;
+                if (tk == TokenKind::LBracket) {
+                    int bDepth = 1;
+                    kIdx++;
+                    while (bDepth > 0 && kIdx < 64) {
+                        auto bt = lex_.peek(kIdx).kind;
+                        if (bt == TokenKind::Eof || bt == TokenKind::Semicolon) return false;
+                        if (bt == TokenKind::LBracket) bDepth++;
+                        else if (bt == TokenKind::RBracket) bDepth--;
+                        kIdx++;
+                    }
+                    if (bDepth != 0) return false;
+                } else if (tk == TokenKind::Star || tk == TokenKind::Amp) {
+                    kIdx++;
+                } else {
+                    break;
+                }
+            }
+            return isIdentTokenKind(lex_.peek(kIdx).kind);
+        }
+        return false;
     }
     if (k == TokenKind::LParen) {
         int depth = 1;
@@ -218,7 +450,7 @@ bool Parser::isTypeName() {
             auto after = lex_.peek(idx).kind;
             if (after == TokenKind::Arrow) return true;
             if (hasComma) {
-                return after == TokenKind::Identifier || after == TokenKind::Amp;
+                return isIdentTokenKind(after) || after == TokenKind::Amp || after == TokenKind::Star;
             }
         }
     }
@@ -228,37 +460,277 @@ bool Parser::isTypeName() {
 bool Parser::isGenericCallLookahead() {
     int depth = 1;
     size_t i = 0;
+    TokenKind prevKind = TokenKind::Lt;
+    auto isTypeTerm = [](TokenKind tk) -> bool {
+        return tk == TokenKind::Comma || tk == TokenKind::Gt || tk == TokenKind::GtGt ||
+               tk == TokenKind::Star || tk == TokenKind::Amp || tk == TokenKind::LBracket ||
+               tk == TokenKind::RParen || tk == TokenKind::Arrow;
+    };
     while (true) {
         const auto& tok = lex_.peek(i++);
-        if (tok.kind == TokenKind::Eof || tok.kind == TokenKind::Semicolon ||
-            tok.kind == TokenKind::LBrace || tok.kind == TokenKind::RBrace ||
-            tok.kind == TokenKind::Eq || tok.kind == TokenKind::Plus ||
-            tok.kind == TokenKind::Minus || tok.kind == TokenKind::Star ||
-            tok.kind == TokenKind::Slash || tok.kind == TokenKind::Percent ||
-            tok.kind == TokenKind::Amp || tok.kind == TokenKind::Pipe ||
-            tok.kind == TokenKind::Caret || tok.kind == TokenKind::Tilde ||
-            tok.kind == TokenKind::LtLt ||
-            tok.kind == TokenKind::AmpAmp || tok.kind == TokenKind::PipePipe ||
-            tok.kind == TokenKind::EqEq || tok.kind == TokenKind::BangEq ||
-            tok.kind == TokenKind::LtEq || tok.kind == TokenKind::GtEq) {
+        auto tk = tok.kind;
+        if (tk == TokenKind::Eof || tk == TokenKind::Semicolon ||
+            tk == TokenKind::LBrace || tk == TokenKind::RBrace ||
+            tk == TokenKind::Eq || tk == TokenKind::Plus ||
+            tk == TokenKind::Minus || tk == TokenKind::Slash ||
+            tk == TokenKind::Percent || tk == TokenKind::Pipe ||
+            tk == TokenKind::Caret || tk == TokenKind::Tilde ||
+            tk == TokenKind::Bang || tk == TokenKind::LtLt ||
+            tk == TokenKind::AmpAmp || tk == TokenKind::PipePipe ||
+            tk == TokenKind::EqEq || tk == TokenKind::BangEq ||
+            tk == TokenKind::LtEq || tk == TokenKind::GtEq ||
+            tk == TokenKind::PlusPlus || tk == TokenKind::MinusMinus ||
+            tk == TokenKind::Question || tk == TokenKind::FatArrow ||
+            tk == TokenKind::Dot || tk == TokenKind::DotDot ||
+            tk == TokenKind::StringLiteral || tk == TokenKind::CharLiteral ||
+            tk == TokenKind::FloatLiteral) {
             return false;
         }
-        if (tok.kind == TokenKind::Lt) {
+        if (tk == TokenKind::Star) {
+            bool prefixStart = (prevKind == TokenKind::Lt || prevKind == TokenKind::Comma ||
+                                prevKind == TokenKind::LParen || prevKind == TokenKind::Star ||
+                                prevKind == TokenKind::Const);
+            auto nextK = lex_.peek(i).kind;
+            if (!prefixStart && !isTypeTerm(nextK)) {
+                return false;
+            }
+        } else if (tk == TokenKind::Amp) {
+            auto nextK = lex_.peek(i).kind;
+            if (!isTypeTerm(nextK)) {
+                return false;
+            }
+        } else if (tk == TokenKind::Lt) {
             depth++;
-        } else if (tok.kind == TokenKind::Gt) {
+        } else if (tk == TokenKind::Gt) {
             depth--;
             if (depth == 0) {
                 return lex_.peek(i).kind == TokenKind::LParen;
             }
-        } else if (tok.kind == TokenKind::GtGt) {
+        } else if (tk == TokenKind::GtGt) {
             depth -= 2;
             if (depth == 0) {
                 return lex_.peek(i).kind == TokenKind::LParen;
             }
             if (depth < 0) return false;
         }
-        if (i > 32) return false;
+        prevKind = tk;
+        if (i > 48) return false;
     }
+}
+
+bool Parser::isCastAhead() {
+    if (!check(TokenKind::LParen)) return false;
+    size_t idx = 0;
+    bool certainType = false;
+    bool isKnownNamed = false;
+    bool hasQual = false;
+
+    auto peekAt = [&](size_t offset) -> const Token& {
+        return lex_.peek(offset);
+    };
+
+    auto skipAngle = [&](size_t& cur) -> bool {
+        if (peekAt(cur).kind != TokenKind::Lt) return false;
+        int depth = 1;
+        cur++;
+        while (depth > 0 && cur < 64) {
+            auto tk = peekAt(cur).kind;
+            if (tk == TokenKind::Eof || tk == TokenKind::Semicolon ||
+                tk == TokenKind::LBrace || tk == TokenKind::RBrace ||
+                tk == TokenKind::EqEq || tk == TokenKind::BangEq ||
+                tk == TokenKind::AmpAmp || tk == TokenKind::PipePipe) {
+                return false;
+            }
+            if (tk == TokenKind::Lt) depth++;
+            else if (tk == TokenKind::Gt) depth--;
+            else if (tk == TokenKind::GtGt) depth -= 2;
+            cur++;
+        }
+        return depth <= 0;
+    };
+
+    auto skipBrackets = [&](size_t& cur) -> bool {
+        while (peekAt(cur).kind == TokenKind::LBracket) {
+            int depth = 1;
+            cur++;
+            while (depth > 0 && cur < 64) {
+                auto tk = peekAt(cur).kind;
+                if (tk == TokenKind::Eof || tk == TokenKind::Semicolon) return false;
+                if (tk == TokenKind::LBracket) depth++;
+                else if (tk == TokenKind::RBracket) depth--;
+                cur++;
+            }
+            if (depth != 0) return false;
+            certainType = true;
+        }
+        return true;
+    };
+
+    if (peekAt(idx).kind == TokenKind::Const) {
+        idx++;
+        certainType = true;
+    }
+    while (peekAt(idx).kind == TokenKind::Star) {
+        idx++;
+        certainType = true;
+        if (peekAt(idx).kind == TokenKind::Const) idx++;
+    }
+
+    auto baseK = peekAt(idx).kind;
+    if (baseK == TokenKind::Fn) {
+        idx++;
+        if (peekAt(idx).kind != TokenKind::LParen) return false;
+        int pDepth = 1;
+        idx++;
+        while (pDepth > 0 && idx < 64) {
+            auto tk = peekAt(idx).kind;
+            if (tk == TokenKind::Eof || tk == TokenKind::Semicolon) return false;
+            if (tk == TokenKind::LParen) pDepth++;
+            else if (tk == TokenKind::RParen) pDepth--;
+            idx++;
+        }
+        if (pDepth != 0 || peekAt(idx).kind != TokenKind::Arrow) return false;
+        idx++; // skip ->
+        // Skip return type up to RParen
+        int angleD = 0, parenD = 0, brackD = 0;
+        while (idx < 64) {
+            auto tk = peekAt(idx).kind;
+            if (tk == TokenKind::Eof || tk == TokenKind::Semicolon || tk == TokenKind::FatArrow) return false;
+            if (tk == TokenKind::RParen && parenD == 0 && angleD == 0 && brackD == 0) break;
+            if (tk == TokenKind::LParen) parenD++;
+            else if (tk == TokenKind::RParen) parenD--;
+            else if (tk == TokenKind::LBracket) brackD++;
+            else if (tk == TokenKind::RBracket) brackD--;
+            else if (tk == TokenKind::Lt) angleD++;
+            else if (tk == TokenKind::Gt && angleD > 0) angleD--;
+            else if (tk == TokenKind::GtGt && angleD >= 2) angleD -= 2;
+            idx++;
+        }
+        certainType = true;
+    } else if (baseK == TokenKind::Unsigned) {
+        idx++;
+        auto sub = peekAt(idx).kind;
+        if (sub == TokenKind::Short || sub == TokenKind::Int || sub == TokenKind::Long || sub == TokenKind::Char) {
+            idx++;
+        }
+        certainType = true;
+    } else if (baseK == TokenKind::Handle || baseK == TokenKind::Slab) {
+        idx++;
+        if (peekAt(idx).kind != TokenKind::Lt) return false;
+        if (!skipAngle(idx)) return false;
+        certainType = true;
+    } else if (isTypeNameKind(baseK)) {
+        idx++;
+        certainType = true;
+    } else if (baseK == TokenKind::Struct || baseK == TokenKind::Class ||
+               baseK == TokenKind::Interface || baseK == TokenKind::Enum) {
+        idx++;
+        if (peekAt(idx).kind != TokenKind::Identifier) return false;
+        idx++;
+        while (peekAt(idx).kind == TokenKind::ColonColon && peekAt(idx + 1).kind == TokenKind::Identifier) {
+            idx += 2;
+        }
+        if (peekAt(idx).kind == TokenKind::Lt) {
+            if (!skipAngle(idx)) return false;
+        }
+        certainType = true;
+    } else if (baseK == TokenKind::LParen) {
+        // Tuple or fn type inside cast: ((int, int))x
+        int pDepth = 1;
+        bool hasComma = false;
+        idx++;
+        while (pDepth > 0 && idx < 64) {
+            auto tk = peekAt(idx).kind;
+            if (tk == TokenKind::Eof || tk == TokenKind::Semicolon) return false;
+            if (tk == TokenKind::LParen) pDepth++;
+            else if (tk == TokenKind::RParen) pDepth--;
+            else if (tk == TokenKind::Comma && pDepth == 1) hasComma = true;
+            idx++;
+        }
+        if (pDepth != 0) return false;
+        if (peekAt(idx).kind == TokenKind::Arrow) {
+            idx++;
+            while (idx < 64 && peekAt(idx).kind != TokenKind::RParen && peekAt(idx).kind != TokenKind::Eof) {
+                idx++;
+            }
+            certainType = true;
+        } else if (hasComma) {
+            certainType = true;
+        } else {
+            return false;
+        }
+    } else if (baseK == TokenKind::Identifier) {
+        if (knownTypes_.contains(peekAt(idx).text)) {
+            isKnownNamed = true;
+        }
+        idx++;
+        while (peekAt(idx).kind == TokenKind::ColonColon && peekAt(idx + 1).kind == TokenKind::Identifier) {
+            hasQual = true;
+            idx += 2;
+        }
+        if (peekAt(idx).kind == TokenKind::Lt) {
+            if (!skipAngle(idx)) return false;
+            certainType = true;
+        }
+    } else {
+        return false;
+    }
+
+    // Postfix *, &, [...]
+    while (idx < 64) {
+        auto tk = peekAt(idx).kind;
+        if (tk == TokenKind::Star || tk == TokenKind::Amp) {
+            idx++;
+            certainType = true;
+        } else if (tk == TokenKind::LBracket) {
+            if (!skipBrackets(idx)) return false;
+        } else {
+            break;
+        }
+    }
+
+    if (peekAt(idx).kind != TokenKind::RParen) {
+        return false;
+    }
+
+    auto after = peekAt(idx + 1).kind;
+    if (after == TokenKind::LBrace) {
+        return certainType || isKnownNamed || hasQual; // Compound literal (Type){ ... }
+    }
+
+    bool isUnambigOperand = (
+        after == TokenKind::IntLiteral || after == TokenKind::FloatLiteral ||
+        after == TokenKind::StringLiteral || after == TokenKind::CharLiteral ||
+        after == TokenKind::True || after == TokenKind::False ||
+        after == TokenKind::Null || after == TokenKind::This ||
+        after == TokenKind::Identifier || after == TokenKind::Tilde ||
+        after == TokenKind::Bang ||
+        after == TokenKind::Await ||
+        after == TokenKind::Match || after == TokenKind::Float4 ||
+        after == TokenKind::Float8 || after == TokenKind::Int4 ||
+        after == TokenKind::Int8 || after == TokenKind::Int16 ||
+        after == TokenKind::Min || after == TokenKind::Max ||
+        after == TokenKind::Slab || after == TokenKind::Handle
+    );
+
+    if (after == TokenKind::PlusPlus || after == TokenKind::MinusMinus) {
+        auto afterInc = peekAt(idx + 2).kind;
+        bool startsLValue = (afterInc == TokenKind::Identifier || afterInc == TokenKind::LParen ||
+                             afterInc == TokenKind::Star || afterInc == TokenKind::PlusPlus ||
+                             afterInc == TokenKind::MinusMinus);
+        return startsLValue && (certainType || isKnownNamed || hasQual);
+    }
+
+    if (after == TokenKind::LParen) {
+        return certainType || isKnownNamed;
+    }
+    if (isUnambigOperand) {
+        return true;
+    }
+    if (after == TokenKind::Minus || after == TokenKind::Star || after == TokenKind::Amp) {
+        return certainType;
+    }
+    return false;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -266,6 +738,19 @@ bool Parser::isGenericCallLookahead() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 TypePtr Parser::parseType() {
+    if (++typeDepth_ > MAX_TYPE_DEPTH) {
+        --typeDepth_;
+        diag_.report(current_.location, Severity::Error,
+                     "type nesting depth exceeds maximum supported limit of " +
+                     std::to_string(MAX_TYPE_DEPTH));
+        hadError_ = true;
+        throw std::runtime_error("parse error");
+    }
+    struct TypeDepthScope {
+        int& d;
+        ~TypeDepthScope() { --d; }
+    } typeScope{typeDepth_};
+
     auto loc = current_.location;
     bool isConst = match(TokenKind::Const);
 
@@ -320,16 +805,22 @@ TypePtr Parser::parseType() {
     else if (match(TokenKind::Fn)) {
         expect(TokenKind::LParen, "expected '(' after 'fn'");
         std::vector<TypePtr> params;
+        bool isVariadic = false;
         if (!check(TokenKind::RParen)) {
-            params.push_back(parseType());
-            while (match(TokenKind::Comma)) {
+            do {
+                if (match(TokenKind::Ellipsis)) {
+                    isVariadic = true;
+                    break;
+                }
                 params.push_back(parseType());
-            }
+            } while (match(TokenKind::Comma));
         }
         expect(TokenKind::RParen, "expected ')' after fn parameter types");
         expect(TokenKind::Arrow, "expected '->' in fn type");
         auto retType = parseType();
-        baseType = std::make_unique<FunctionTypeNode>(std::move(params), std::move(retType), loc);
+        auto fnTy = std::make_unique<FunctionTypeNode>(std::move(params), std::move(retType), loc);
+        fnTy->isVariadic = isVariadic;
+        baseType = std::move(fnTy);
     }
     // Handle 'unsigned' prefix
     else if (check(TokenKind::Unsigned)) {
@@ -437,25 +928,22 @@ TypePtr Parser::parseType() {
         baseType = std::make_unique<PrimitiveTypeNode>(PrimitiveKind::Int, loc); // recovery
     }
 
-    // Check for array suffix [] or [N] on type, e.g. char[] or int[10]
-    std::vector<ExprPtr> typeDims;
-    while (match(TokenKind::LBracket)) {
-        ExprPtr sz = nullptr;
-        if (!check(TokenKind::RBracket)) {
-            sz = parseExpr();
-        }
-        expect(TokenKind::RBracket, "expected ']' in array type");
-        typeDims.push_back(std::move(sz));
-    }
-    if (!typeDims.empty()) {
-        for (size_t k = typeDims.size(); k-- > 0;) {
-            baseType = std::make_unique<ArrayTypeNode>(std::move(baseType), std::move(typeDims[k]), loc, isConst);
-        }
-    }
-
-    // Check for reference & or pointer *
+    // Postfix array [], [N], reference &, and pointer * modifiers in any order (e.g. int*[], int[2][3])
     while (true) {
-        if (match(TokenKind::Amp)) {
+        if (check(TokenKind::LBracket)) {
+            std::vector<ExprPtr> typeDims;
+            while (match(TokenKind::LBracket)) {
+                ExprPtr sz = nullptr;
+                if (!check(TokenKind::RBracket)) {
+                    sz = parseExpr();
+                }
+                expect(TokenKind::RBracket, "expected ']' in array type");
+                typeDims.push_back(std::move(sz));
+            }
+            for (size_t k = typeDims.size(); k-- > 0;) {
+                baseType = std::make_unique<ArrayTypeNode>(std::move(baseType), std::move(typeDims[k]), loc, isConst);
+            }
+        } else if (match(TokenKind::Amp)) {
             baseType = std::make_unique<ReferenceTypeNode>(std::move(baseType), isConst, loc, /*isPtr=*/false);
         } else if (match(TokenKind::Star)) {
             baseType = std::make_unique<ReferenceTypeNode>(std::move(baseType), isConst, loc, /*isPtr=*/true);
@@ -504,7 +992,11 @@ std::shared_ptr<ast::CfgExpr> Parser::parseCfgExpr() {
     return expr;
 }
 
-std::shared_ptr<ast::CfgExpr> Parser::parseCfgItem() {
+std::shared_ptr<ast::CfgExpr> Parser::parseCfgItem(int depth) {
+    if (depth > MAX_CFG_DEPTH) {
+        error("'@cfg' expression nesting depth exceeds maximum supported limit of " +
+              std::to_string(MAX_CFG_DEPTH));
+    }
     auto loc = current_.location;
     auto name = parseIdentifier("expected predicate name or combinator in '@cfg'");
     if (name == "all" || name == "any") {
@@ -513,7 +1005,7 @@ std::shared_ptr<ast::CfgExpr> Parser::parseCfgItem() {
         std::vector<std::shared_ptr<ast::CfgExpr>> children;
         if (!check(TokenKind::RParen)) {
             while (true) {
-                children.push_back(parseCfgItem());
+                children.push_back(parseCfgItem(depth + 1));
                 if (match(TokenKind::Comma)) {
                     if (check(TokenKind::RParen)) break;
                     continue;
@@ -525,7 +1017,7 @@ std::shared_ptr<ast::CfgExpr> Parser::parseCfgItem() {
         return std::make_shared<ast::CfgExpr>(op, "", std::move(children), loc);
     } else if (name == "not") {
         expect(TokenKind::LParen, "expected '(' after 'not'");
-        auto child = parseCfgItem();
+        auto child = parseCfgItem(depth + 1);
         expect(TokenKind::RParen, "expected ')' after 'not(...)'");
         std::vector<std::shared_ptr<ast::CfgExpr>> children;
         if (child) children.push_back(std::move(child));
@@ -558,6 +1050,42 @@ std::shared_ptr<ast::CfgExpr> Parser::parseCfgItem() {
 
 Program Parser::parseProgram() {
     Program prog;
+    std::shared_ptr<ast::CfgExpr> pendingCfg = nullptr;
+
+    auto combineCfg = [](std::shared_ptr<ast::CfgExpr> a, std::shared_ptr<ast::CfgExpr> b) -> std::shared_ptr<ast::CfgExpr> {
+        if (!a) return b;
+        if (!b) return a;
+        return std::make_shared<ast::CfgExpr>(ast::CfgOp::All, "", std::vector<std::shared_ptr<ast::CfgExpr>>{a, b}, b->loc);
+    };
+
+    auto parseExternDeclOrBlock = [&](std::shared_ptr<ast::CfgExpr> outerCfg) {
+        advance(); // consume 'extern'
+        std::string linkage = "C";
+        if (check(TokenKind::StringLiteral)) {
+            linkage = current_.stringValue();
+            advance();
+        }
+        if (match(TokenKind::LBrace)) {
+            while (!check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
+                auto iterOff = current_.location.offset;
+                if (auto d = parseTopDecl(/*defaultExtern=*/true, linkage, outerCfg)) {
+                    if (!d->cfg || d->cfg->evaluate(targetTriple_)) {
+                        prog.decls.push_back(std::move(d));
+                    }
+                } else if (!check(TokenKind::Eof) && !check(TokenKind::RBrace) &&
+                           current_.location.offset == iterOff) {
+                    advance();
+                }
+            }
+            expect(TokenKind::RBrace, "expected '}' after extern block");
+        } else {
+            if (auto d = parseTopDecl(/*defaultExtern=*/true, linkage, outerCfg)) {
+                if (!d->cfg || d->cfg->evaluate(targetTriple_)) {
+                    prog.decls.push_back(std::move(d));
+                }
+            }
+        }
+    };
 
     // 1. Imports at the beginning of the file (can have @cfg)
     while (true) {
@@ -582,12 +1110,8 @@ Program Parser::parseProgram() {
                         prog.imports.push_back(std::move(imp));
                     }
                 } else {
-                    // Not followed by import -> top-level declaration with this cfg
-                    if (auto d = parseTopDecl(/*defaultExtern=*/false, /*defaultLinkage=*/"", cfg)) {
-                        if (!d->cfg || d->cfg->evaluate(targetTriple_)) {
-                            prog.decls.push_back(std::move(d));
-                        }
-                    }
+                    // Not followed by import -> pass cfg to the declarations loop
+                    pendingCfg = combineCfg(pendingCfg, cfg);
                     break;
                 }
             } catch (const std::runtime_error&) {
@@ -603,48 +1127,44 @@ Program Parser::parseProgram() {
 
     // 2. Declarations
     while (!check(TokenKind::Eof)) {
+        auto iterOff = current_.location.offset;
         try {
             if (check(TokenKind::Import)) {
                 diag_.report(current_.location, Severity::Error,
                              "import declarations must appear at the beginning of the file before ordinary declarations");
                 hadError_ = true;
+                pendingCfg.reset();
                 advance();
                 continue;
             }
+            if (check(TokenKind::At) && lex_.peek().kind == TokenKind::Identifier && lex_.peek().text == "cfg") {
+                advance(); // eat '@'
+                advance(); // eat 'cfg'
+                auto cfg = parseCfgExpr();
+                pendingCfg = combineCfg(pendingCfg, cfg);
+                continue;
+            }
             if (check(TokenKind::Extern)) {
-                advance();
-                std::string linkage = "C";
-                if (check(TokenKind::StringLiteral)) {
-                    linkage = current_.stringValue();
+                auto outerCfg = std::move(pendingCfg);
+                pendingCfg.reset();
+                parseExternDeclOrBlock(outerCfg);
+                if (!check(TokenKind::Eof) && current_.location.offset == iterOff) {
                     advance();
                 }
-                if (match(TokenKind::LBrace)) {
-                    while (!check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
-                        if (auto d = parseTopDecl(/*defaultExtern=*/true, linkage)) {
-                            if (!d->cfg || d->cfg->evaluate(targetTriple_)) {
-                                prog.decls.push_back(std::move(d));
-                            }
-                        }
-                    }
-                    expect(TokenKind::RBrace, "expected '}' after extern block");
-                    continue;
-                } else {
-                    if (auto d = parseTopDecl(/*defaultExtern=*/true, linkage)) {
-                        if (!d->cfg || d->cfg->evaluate(targetTriple_)) {
-                            prog.decls.push_back(std::move(d));
-                        }
-                    }
-                    continue;
-                }
+                continue;
             }
-            if (auto d = parseTopDecl()) {
+            auto outerCfg = std::move(pendingCfg);
+            pendingCfg.reset();
+            if (auto d = parseTopDecl(false, "", outerCfg)) {
                 if (!d->cfg || d->cfg->evaluate(targetTriple_)) {
                     prog.decls.push_back(std::move(d));
                 }
-            } else {
-                if (!check(TokenKind::Eof)) advance();
+            }
+            if (!check(TokenKind::Eof) && current_.location.offset == iterOff) {
+                advance();
             }
         } catch (const std::runtime_error&) {
+            pendingCfg.reset();
             // Skip to next semicolon or brace for recovery, or next top-level declaration keyword
             while (!check(TokenKind::Eof) && !check(TokenKind::Semicolon) &&
                    !check(TokenKind::RBrace)) {
@@ -658,6 +1178,9 @@ Program Parser::parseProgram() {
                 advance();
             }
             if (check(TokenKind::Semicolon) || check(TokenKind::RBrace)) advance();
+            if (!check(TokenKind::Eof) && current_.location.offset == iterOff) {
+                advance();
+            }
         }
     }
     return prog;
@@ -695,10 +1218,16 @@ DeclPtr Parser::parseTopDecl(bool defaultExtern, const std::string& defaultLinka
             continue;
         }
         if (check(TokenKind::At)) {
+            auto atLoc = current_.location;
             advance();
             auto attr = parseIdentifier("expected attribute name after '@'");
             if (attr == "cfg") {
-                cfg = parseCfgExpr();
+                auto newCfg = parseCfgExpr();
+                if (cfg && newCfg) {
+                    cfg = std::make_shared<ast::CfgExpr>(ast::CfgOp::All, "", std::vector<std::shared_ptr<ast::CfgExpr>>{cfg, newCfg}, atLoc);
+                } else if (newCfg) {
+                    cfg = std::move(newCfg);
+                }
             } else if (attr == "noinline") {
                 isNoInline = true;
             } else if (attr == "inline" || attr == "always_inline") {
@@ -715,9 +1244,9 @@ DeclPtr Parser::parseTopDecl(bool defaultExtern, const std::string& defaultLinka
                 if (kind == "point") layout = LayoutDirective::Point;
                 else if (kind == "scan" || kind == "soa") layout = LayoutDirective::Scan;
                 else if (kind == "grouped") layout = LayoutDirective::Grouped;
-                else diag_.report(loc, Severity::Error, "unknown layout kind '" + kind + "'");
+                else diag_.report(atLoc, Severity::Error, "unknown layout kind '" + kind + "'");
             } else {
-                diag_.report(loc, Severity::Error, "unknown top-level attribute '@" + attr + "'");
+                diag_.report(atLoc, Severity::Error, "unknown top-level attribute '@" + attr + "'");
             }
             continue;
         }
@@ -762,6 +1291,7 @@ DeclPtr Parser::parseTopDecl(bool defaultExtern, const std::string& defaultLinka
     }
 
     auto type = parseType();
+    auto nameLoc = current_.location;
     auto name = parseIdentifier("expected declaration name");
 
     std::vector<std::string> typeParams;
@@ -781,7 +1311,9 @@ DeclPtr Parser::parseTopDecl(bool defaultExtern, const std::string& defaultLinka
 
     // Function declaration
     if (check(TokenKind::LParen)) {
-        return attachCfg(parseFunctionDecl(std::move(type), name, loc, isConst, isPublic, isNoInline, isAlwaysInline, std::move(typeParams), std::move(traitBounds), isExtern, linkage, isExported, isAsync));
+        auto fn = parseFunctionDecl(std::move(type), name, loc, isConst, isPublic, isNoInline, isAlwaysInline, std::move(typeParams), std::move(traitBounds), isExtern, linkage, isExported, isAsync);
+        if (fn) fn->nameLoc = nameLoc;
+        return attachCfg(std::move(fn));
     }
 
     bool isArray = false;
@@ -820,19 +1352,32 @@ DeclPtr Parser::parseTopDecl(bool defaultExtern, const std::string& defaultLinka
         expect(TokenKind::Eq, "expected '=' in const declaration");
         auto value = parseExpr();
         expect(TokenKind::Semicolon, "expected ';' after const declaration");
-        return attachCfg(std::make_unique<ConstDecl>(std::move(type), std::move(name),
-                                                     std::move(value), loc, isPublic));
+        auto cd = std::make_unique<ConstDecl>(std::move(type), std::move(name),
+                                              std::move(value), loc, isPublic);
+        cd->nameLoc = nameLoc;
+        cd->endLoc = lastTokenLoc_;
+        return attachCfg(std::move(cd));
     }
 
     // Global variable
     ExprPtr init;
     if (match(TokenKind::Eq)) {
+        if (isExtern) {
+            diag_.report(current_.location, Severity::Error,
+                         "extern global variable '" + name + "' cannot have an initializer");
+            hadError_ = true;
+        }
         init = parseExpr();
     }
     expect(TokenKind::Semicolon, "expected ';' after variable declaration");
-    return attachCfg(std::make_unique<GlobalVarDecl>(std::move(type), std::move(name),
-                                                    std::move(init), isConst, isArray,
-                                                    std::move(arraySize), loc, isPublic));
+    auto gv = std::make_unique<GlobalVarDecl>(std::move(type), std::move(name),
+                                              std::move(init), isConst, isArray,
+                                              std::move(arraySize), loc, isPublic);
+    gv->isExtern = isExtern;
+    gv->linkage = linkage;
+    gv->nameLoc = nameLoc;
+    gv->endLoc = lastTokenLoc_;
+    return attachCfg(std::move(gv));
 }
 
 DeclPtr Parser::parseStructOrClassDecl(LayoutDirective layout, SourceLocation loc, bool isClass, bool isInterface, bool isPublic) {
@@ -844,16 +1389,18 @@ DeclPtr Parser::parseStructOrClassDecl(LayoutDirective layout, SourceLocation lo
         expect(TokenKind::Struct, "expected 'struct'");
     }
 
+    auto nameLoc = current_.location;
     auto name = parseIdentifier("expected name");
     knownTypes_.insert(name);
 
+    KnownTypesGuard structTpGuard(knownTypes_);
     std::vector<std::string> typeParams;
     std::vector<std::pair<std::string, std::string>> traitBounds;
     if (match(TokenKind::Lt)) {
         while (!check(TokenKind::Gt) && !check(TokenKind::GtGt) && !check(TokenKind::Eof)) {
             auto pName = parseIdentifier("expected type parameter name");
             typeParams.push_back(pName);
-            knownTypes_.insert(pName);
+            structTpGuard.add(pName);
             if (match(TokenKind::Colon)) {
                 auto bName = parseIdentifier("expected trait bound name");
                 traitBounds.push_back({pName, bName});
@@ -873,10 +1420,10 @@ DeclPtr Parser::parseStructOrClassDecl(LayoutDirective layout, SourceLocation lo
     }
 
     if (match(TokenKind::Semicolon)) {
-        for (const auto& tp : typeParams) {
-            knownTypes_.erase(tp);
-        }
-        return std::make_unique<StructDecl>(name, std::move(typeParams), std::move(traitBounds), std::vector<StructField>{}, layout, loc, isClass, isInterface, isPublic);
+        auto sd = std::make_unique<StructDecl>(name, std::move(typeParams), std::move(traitBounds), std::vector<StructField>{}, layout, loc, isClass, isInterface, isPublic);
+        sd->nameLoc = nameLoc;
+        sd->endLoc = lastTokenLoc_;
+        return sd;
     }
 
     std::vector<BaseClassSpec> baseClasses;
@@ -888,7 +1435,17 @@ DeclPtr Parser::parseStructOrClassDecl(LayoutDirective layout, SourceLocation lo
             else if (match(TokenKind::Private)) bAccess = AccessSpecifier::Private;
             else if (match(TokenKind::Protected)) bAccess = AccessSpecifier::Protected;
             auto bName = parseQualifiedIdentifier("expected base class name");
-            baseClasses.push_back(BaseClassSpec{std::move(bName), bAccess, bLoc});
+            std::vector<TypePtr> bTypeArgs;
+            if (match(TokenKind::Lt)) {
+                while (!check(TokenKind::Gt) && !check(TokenKind::GtGt) && !check(TokenKind::Eof)) {
+                    bTypeArgs.push_back(parseType());
+                    if (!match(TokenKind::Comma)) break;
+                }
+                expectClosingAngle("expected '>' after base class type arguments");
+            }
+            BaseClassSpec spec{std::move(bName), bAccess, bLoc};
+            spec.typeArgs = std::move(bTypeArgs);
+            baseClasses.push_back(std::move(spec));
         } while (match(TokenKind::Comma));
     }
 
@@ -903,6 +1460,7 @@ DeclPtr Parser::parseStructOrClassDecl(LayoutDirective layout, SourceLocation lo
     std::unique_ptr<DestructorDecl> destructor;
 
     while (!check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
+        auto loopStartOff = current_.location.offset;
         if (check(TokenKind::Public) || check(TokenKind::Private) || check(TokenKind::Protected)) {
             auto specKind = current_.kind;
             advance();
@@ -933,9 +1491,14 @@ DeclPtr Parser::parseStructOrClassDecl(LayoutDirective layout, SourceLocation lo
             } else {
                 body = parseBlock();
             }
-            destructor = std::make_unique<DestructorDecl>(DestructorDecl{
-                dtorName, std::move(body), isVirtual, curAccess, mLoc
-            });
+            if (destructor) {
+                diag_.report(mLoc, Severity::Error, "duplicate destructor declaration for '" + name + "'");
+                hadError_ = true;
+            } else {
+                destructor = std::make_unique<DestructorDecl>(DestructorDecl{
+                    dtorName, std::move(body), isVirtual, curAccess, mLoc
+                });
+            }
             continue;
         }
 
@@ -959,10 +1522,11 @@ DeclPtr Parser::parseStructOrClassDecl(LayoutDirective layout, SourceLocation lo
 
         bool fCold = false;
         if (check(TokenKind::At)) {
+            auto atLoc = current_.location;
             advance();
             auto attr = parseIdentifier("expected attribute name");
             if (attr == "cold") fCold = true;
-            else diag_.report(mLoc, Severity::Error, "unknown field attribute '@" + attr + "'");
+            else diag_.report(atLoc, Severity::Error, "unknown field attribute '@" + attr + "'");
         }
 
         bool isConst = match(TokenKind::Const);
@@ -1005,7 +1569,24 @@ DeclPtr Parser::parseStructOrClassDecl(LayoutDirective layout, SourceLocation lo
             memberName = parseIdentifier("expected member name");
         }
 
-        if (isOperatorMethod || check(TokenKind::LParen)) {
+        std::vector<std::string> mTypeParams;
+        std::vector<std::pair<std::string, std::string>> mTraitBounds;
+        KnownTypesGuard methodTpGuard(knownTypes_);
+        if (!isOperatorMethod && match(TokenKind::Lt)) {
+            while (!check(TokenKind::Gt) && !check(TokenKind::GtGt) && !check(TokenKind::Eof)) {
+                auto pName = parseIdentifier("expected type parameter name");
+                mTypeParams.push_back(pName);
+                methodTpGuard.add(pName);
+                if (match(TokenKind::Colon)) {
+                    auto bName = parseIdentifier("expected trait bound name");
+                    mTraitBounds.push_back({pName, bName});
+                }
+                if (!match(TokenKind::Comma)) break;
+            }
+            expectClosingAngle("expected '>' after method type parameters");
+        }
+
+        if (isOperatorMethod || !mTypeParams.empty() || check(TokenKind::LParen)) {
             // Method
             expect(TokenKind::LParen, "expected '(' after method name");
             std::vector<ParamDecl> params;
@@ -1015,6 +1596,15 @@ DeclPtr Parser::parseStructOrClassDecl(LayoutDirective layout, SourceLocation lo
                 } while (match(TokenKind::Comma));
             }
             expect(TokenKind::RParen, "expected ')' after method parameters");
+
+            if (match(TokenKind::Where)) {
+                do {
+                    auto pName = parseIdentifier("expected type parameter in where clause");
+                    expect(TokenKind::Colon, "expected ':' after type parameter in where clause");
+                    auto bName = parseIdentifier("expected trait bound in where clause");
+                    mTraitBounds.push_back({pName, bName});
+                } while (match(TokenKind::Comma));
+            }
 
             bool isConstMethod = match(TokenKind::Const);
             bool isOverride = match(TokenKind::Override);
@@ -1041,51 +1631,63 @@ DeclPtr Parser::parseStructOrClassDecl(LayoutDirective layout, SourceLocation lo
                 isOperatorMethod, curAccess, mLoc
             };
             md.isAsync = isAsync;
+            md.typeParams = std::move(mTypeParams);
+            md.traitBounds = std::move(mTraitBounds);
             methods.push_back(std::move(md));
         } else {
             // Field
+            std::vector<ExprPtr> fDims;
             while (check(TokenKind::LBracket)) {
                 advance();
                 ExprPtr sz = nullptr;
                 if (!check(TokenKind::RBracket)) sz = parseExpr();
                 expect(TokenKind::RBracket, "expected ']'");
-                memberType = std::make_unique<ArrayTypeNode>(std::move(memberType), std::move(sz), mLoc, isConst);
+                fDims.push_back(std::move(sz));
+            }
+            for (size_t k = fDims.size(); k-- > 0;) {
+                memberType = std::make_unique<ArrayTypeNode>(std::move(memberType), std::move(fDims[k]), mLoc, isConst);
             }
             expect(TokenKind::Semicolon, "expected ';' after field declaration");
             fields.push_back(StructField{
                 std::move(memberType), std::move(memberName), isConst, fCold, curAccess, mLoc
             });
         }
+        if (!check(TokenKind::Eof) && !check(TokenKind::RBrace) &&
+            current_.location.offset == loopStartOff) {
+            advance();
+        }
     }
 
     expect(TokenKind::RBrace, "expected '}' after body");
     match(TokenKind::Semicolon); // optional trailing semicolon for struct/class
-
-    for (const auto& tp : typeParams) {
-        knownTypes_.erase(tp);
-    }
 
     auto decl = std::make_unique<StructDecl>(name, std::move(typeParams), std::move(traitBounds), std::move(fields), layout, loc, isClass, isInterface, isPublic);
     decl->methods = std::move(methods);
     decl->constructors = std::move(constructors);
     decl->destructor = std::move(destructor);
     decl->baseClasses = std::move(baseClasses);
+    decl->nameLoc = nameLoc;
+    decl->endLoc = lastTokenLoc_;
     return decl;
 }
 
 DeclPtr Parser::parseEnumDecl(bool isPublic) {
     auto loc = current_.location;
     expect(TokenKind::Enum, "expected 'enum'");
+    auto nameLoc = current_.location;
     auto name = parseIdentifier("expected enum name");
     knownTypes_.insert(name);
 
+    KnownTypesGuard enumTpGuard(knownTypes_);
     std::vector<std::string> typeParams;
     if (match(TokenKind::Lt)) {
-        while (!check(TokenKind::Gt) && !check(TokenKind::Eof)) {
-            typeParams.push_back(parseIdentifier("expected type parameter name"));
+        while (!check(TokenKind::Gt) && !check(TokenKind::GtGt) && !check(TokenKind::Eof)) {
+            auto pName = parseIdentifier("expected type parameter name");
+            typeParams.push_back(pName);
+            enumTpGuard.add(pName);
             if (!match(TokenKind::Comma)) break;
         }
-        expect(TokenKind::Gt, "expected '>' after enum type parameters");
+        expectClosingAngle("expected '>' after enum type parameters");
     }
 
     expect(TokenKind::LBrace, "expected '{' after enum name");
@@ -1104,26 +1706,38 @@ DeclPtr Parser::parseEnumDecl(bool isPublic) {
         }
         variants.emplace_back(std::move(vName), std::move(payloads), vLoc);
         match(TokenKind::Comma); // optional trailing comma
+        if (!check(TokenKind::Eof) && !check(TokenKind::RBrace) && current_.location.offset == vLoc.offset) {
+            advance();
+        }
     }
     expect(TokenKind::RBrace, "expected '}' after enum variants");
     match(TokenKind::Semicolon); // optional trailing semicolon for enum
 
+    std::unique_ptr<EnumDecl> ed;
     if (!typeParams.empty()) {
-        return std::make_unique<EnumDecl>(std::move(name), std::move(typeParams), std::move(variants), loc, isPublic);
+        ed = std::make_unique<EnumDecl>(std::move(name), std::move(typeParams), std::move(variants), loc, isPublic);
+    } else {
+        ed = std::make_unique<EnumDecl>(std::move(name), std::move(variants), loc, isPublic);
     }
-    return std::make_unique<EnumDecl>(std::move(name), std::move(variants), loc, isPublic);
+    ed->nameLoc = nameLoc;
+    ed->endLoc = lastTokenLoc_;
+    return ed;
 }
 
 DeclPtr Parser::parseTraitDecl(bool isPublic) {
     auto loc = current_.location;
     expect(TokenKind::Trait, "expected 'trait'");
+    auto nameLoc = current_.location;
     auto name = parseIdentifier("expected trait name");
     knownTypes_.insert(name);
 
+    KnownTypesGuard traitTpGuard(knownTypes_);
     std::vector<std::string> typeParams;
     if (match(TokenKind::Lt)) {
         while (!check(TokenKind::Gt) && !check(TokenKind::GtGt) && !check(TokenKind::Eof)) {
-            typeParams.push_back(parseIdentifier("expected type parameter name"));
+            auto pName = parseIdentifier("expected type parameter name");
+            typeParams.push_back(pName);
+            traitTpGuard.add(pName);
             if (!match(TokenKind::Comma)) break;
         }
         expectClosingAngle("expected '>' after trait type parameters");
@@ -1153,28 +1767,44 @@ DeclPtr Parser::parseTraitDecl(bool isPublic) {
             advance();
         }
         methods.push_back(TraitMethod{std::move(retType), std::move(mName), std::move(params), std::move(defaultBody), mLoc});
+        if (!check(TokenKind::Eof) && !check(TokenKind::RBrace) && current_.location.offset == mLoc.offset) {
+            advance();
+        }
     }
     expect(TokenKind::RBrace, "expected '}' after trait body");
     match(TokenKind::Semicolon);
-    return std::make_unique<TraitDecl>(std::move(name), std::move(typeParams), std::move(methods), loc, isPublic);
+    auto td = std::make_unique<TraitDecl>(std::move(name), std::move(typeParams), std::move(methods), loc, isPublic);
+    td->nameLoc = nameLoc;
+    td->endLoc = lastTokenLoc_;
+    return td;
 }
 
 DeclPtr Parser::parseImplDecl() {
     auto loc = current_.location;
     expect(TokenKind::Impl, "expected 'impl'");
 
+    KnownTypesGuard implTpGuard(knownTypes_);
     std::vector<std::string> typeParams;
     if (match(TokenKind::Lt)) {
         while (!check(TokenKind::Gt) && !check(TokenKind::GtGt) && !check(TokenKind::Eof)) {
             auto pName = parseIdentifier("expected type parameter name");
             typeParams.push_back(pName);
-            knownTypes_.insert(pName);
+            implTpGuard.add(pName);
             if (!match(TokenKind::Comma)) break;
         }
         expectClosingAngle("expected '>' after impl type parameters");
     }
 
+    auto nameLoc = current_.location;
     auto traitName = parseIdentifier("expected trait name");
+    std::vector<TypePtr> traitTypeArgs;
+    if (match(TokenKind::Lt)) {
+        while (!check(TokenKind::Gt) && !check(TokenKind::GtGt) && !check(TokenKind::Eof)) {
+            traitTypeArgs.push_back(parseType());
+            if (!match(TokenKind::Comma)) break;
+        }
+        expectClosingAngle("expected '>' after trait type arguments");
+    }
     expect(TokenKind::For, "expected 'for' in impl block");
     auto targetType = parseType();
 
@@ -1198,15 +1828,18 @@ DeclPtr Parser::parseImplDecl() {
             std::move(body), false, false, false, false, false,
             AccessSpecifier::Public, mLoc
         });
+        if (!check(TokenKind::Eof) && !check(TokenKind::RBrace) && current_.location.offset == mLoc.offset) {
+            advance();
+        }
     }
     expect(TokenKind::RBrace, "expected '}' after impl body");
     match(TokenKind::Semicolon);
 
-    for (const auto& tp : typeParams) {
-        knownTypes_.erase(tp);
-    }
-
-    return std::make_unique<ImplDecl>(std::move(traitName), std::move(targetType), std::move(typeParams), std::move(methods), loc);
+    auto id = std::make_unique<ImplDecl>(std::move(traitName), std::move(targetType), std::move(typeParams), std::move(methods), loc);
+    id->traitTypeArgs = std::move(traitTypeArgs);
+    id->nameLoc = nameLoc;
+    id->endLoc = lastTokenLoc_;
+    return id;
 }
 
 DeclPtr Parser::parseFunctionDecl(TypePtr retType, const std::string& name,
@@ -1218,8 +1851,9 @@ DeclPtr Parser::parseFunctionDecl(TypePtr retType, const std::string& name,
                                    const std::string& linkage,
                                    bool isExported,
                                    bool isAsync) {
+    KnownTypesGuard fnTpGuard(knownTypes_);
     for (const auto& tp : typeParams) {
-        knownTypes_.insert(tp);
+        fnTpGuard.add(tp);
     }
 
     if (isConst && retType) {
@@ -1232,10 +1866,19 @@ DeclPtr Parser::parseFunctionDecl(TypePtr retType, const std::string& name,
     expect(TokenKind::LParen, "expected '('");
 
     std::vector<ParamDecl> params;
+    bool isVariadic = false;
     if (check(TokenKind::Void) && lex_.peek().kind == TokenKind::RParen) {
         advance(); // consume void in f(void)
     } else if (!check(TokenKind::RParen)) {
         do {
+            if (match(TokenKind::Ellipsis)) {
+                isVariadic = true;
+                if (check(TokenKind::Comma)) {
+                    diag_.report(current_.location, Severity::Error, "'...' must be the last parameter");
+                    hadError_ = true;
+                }
+                break;
+            }
             params.push_back(parseParam());
         } while (match(TokenKind::Comma));
     }
@@ -1259,10 +1902,6 @@ DeclPtr Parser::parseFunctionDecl(TypePtr retType, const std::string& name,
         body = parseBlock();
     }
 
-    for (const auto& tp : typeParams) {
-        knownTypes_.erase(tp);
-    }
-
     auto fnDecl = std::make_unique<FunctionDecl>(
         std::move(retType), std::string(name), std::move(typeParams), std::move(traitBounds),
         std::move(params), std::move(body), loc, isPublic, isNoInline, isAlwaysInline);
@@ -1270,6 +1909,8 @@ DeclPtr Parser::parseFunctionDecl(TypePtr retType, const std::string& name,
     fnDecl->linkage = linkage;
     fnDecl->isExported = isExported;
     fnDecl->isAsync = isAsync;
+    fnDecl->isVariadic = isVariadic;
+    fnDecl->endLoc = lastTokenLoc_;
     return fnDecl;
 }
 
@@ -1346,6 +1987,7 @@ std::unique_ptr<BlockStmt> Parser::parseBlock() {
                      std::to_string(MAX_STMT_DEPTH));
         --stmtDepth_;
         hadError_ = true;
+        skipBalancedBraces();
         return nullptr;
     }
     struct StmtDepthScope {
@@ -1358,6 +2000,7 @@ std::unique_ptr<BlockStmt> Parser::parseBlock() {
 
     std::vector<StmtPtr> stmts;
     while (!check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
+        auto iterOff = current_.location.offset;
         try {
             auto s = parseStmt();
             if (s) {
@@ -1382,6 +2025,9 @@ std::unique_ptr<BlockStmt> Parser::parseBlock() {
             }
             if (check(TokenKind::Semicolon)) advance();
         }
+        if (!check(TokenKind::Eof) && !check(TokenKind::RBrace) && current_.location.offset == iterOff) {
+            advance();
+        }
     }
 
     expect(TokenKind::RBrace, "expected '}'");
@@ -1400,7 +2046,22 @@ StmtPtr Parser::parseStmt() {
         LoopAttributes loopAttrs;
         bool hasLoopAttrs = false;
 
+        auto parseAttrInt = [&](int& outVal, const std::string& attrName) -> bool {
+            if (!check(TokenKind::IntLiteral)) return false;
+            auto tok = advance();
+            int64_t v = tok.intValue();
+            if (v < 0 || v > std::numeric_limits<int>::max()) {
+                diag_.report(tok.location, Severity::Error,
+                             "integer argument for '@" + attrName + "' is out of range");
+                hadError_ = true;
+                return true;
+            }
+            outVal = static_cast<int>(v);
+            return true;
+        };
+
         while (check(TokenKind::At)) {
+            auto atLoc = current_.location;
             advance(); // consume '@'
             auto attr = parseIdentifier("expected attribute name after '@'");
             if (attr == "unroll") {
@@ -1408,16 +2069,14 @@ StmtPtr Parser::parseStmt() {
                 loopAttrs.unrollCount = 4; // default
                 if (match(TokenKind::LParen)) {
                     if (check(TokenKind::IntLiteral)) {
-                        loopAttrs.unrollCount = std::stoi(std::string(advance().text));
+                        parseAttrInt(loopAttrs.unrollCount, "unroll");
                     } else if (checkIdentifier()) {
                         auto param = advance().text;
                         if (param == "disable") {
                             loopAttrs.unrollCount = -1;
                         } else if (param == "count") {
                             expect(TokenKind::Colon, "expected ':' after 'count'");
-                            if (check(TokenKind::IntLiteral)) {
-                                loopAttrs.unrollCount = std::stoi(std::string(advance().text));
-                            }
+                            parseAttrInt(loopAttrs.unrollCount, "unroll");
                         } else if (param == "enable") {
                             expect(TokenKind::Colon, "expected ':' after 'enable'");
                             if (check(TokenKind::True)) { advance(); loopAttrs.unrollCount = 4; }
@@ -1433,9 +2092,9 @@ StmtPtr Parser::parseStmt() {
                 if (match(TokenKind::LParen)) {
                     while (!check(TokenKind::RParen) && !check(TokenKind::Eof)) {
                         if (check(TokenKind::IntLiteral)) {
-                            loopAttrs.vectorizeWidth = std::stoi(std::string(advance().text));
+                            parseAttrInt(loopAttrs.vectorizeWidth, "vectorize");
                             if (match(TokenKind::Comma) && check(TokenKind::IntLiteral)) {
-                                loopAttrs.interleaveCount = std::stoi(std::string(advance().text));
+                                parseAttrInt(loopAttrs.interleaveCount, "vectorize");
                             }
                         } else if (checkIdentifier()) {
                             auto param = advance().text;
@@ -1445,14 +2104,10 @@ StmtPtr Parser::parseStmt() {
                                 else if (check(TokenKind::False)) { advance(); loopAttrs.vectorizeEnable = -1; }
                             } else if (param == "width") {
                                 expect(TokenKind::Colon, "expected ':' after 'width'");
-                                if (check(TokenKind::IntLiteral)) {
-                                    loopAttrs.vectorizeWidth = std::stoi(std::string(advance().text));
-                                }
+                                parseAttrInt(loopAttrs.vectorizeWidth, "vectorize");
                             } else if (param == "interleave") {
                                 expect(TokenKind::Colon, "expected ':' after 'interleave'");
-                                if (check(TokenKind::IntLiteral)) {
-                                    loopAttrs.interleaveCount = std::stoi(std::string(advance().text));
-                                }
+                                parseAttrInt(loopAttrs.interleaveCount, "vectorize");
                             }
                             match(TokenKind::Comma);
                         } else {
@@ -1462,7 +2117,7 @@ StmtPtr Parser::parseStmt() {
                     expect(TokenKind::RParen, "expected ')' after vectorize options");
                 }
             } else {
-                diag_.report(current_.location, Severity::Error, "unknown statement attribute '@" + attr + "'");
+                diag_.report(atLoc, Severity::Error, "unknown statement attribute '@" + attr + "'");
                 hadError_ = true;
                 break;
             }
@@ -1583,8 +2238,7 @@ StmtPtr Parser::parseVarDeclOrExprStmt(bool isConst) {
         if (check(TokenKind::LBrace)) {
             TypePtr initType;
             if (!isArray && type->kind == TypeNodeKind::Named) {
-                initType = std::make_unique<NamedTypeNode>(
-                    static_cast<const NamedTypeNode*>(type.get())->name, type->loc);
+                initType = cloneTypeNode(type.get());
             }
             init = parseBracedInitializer(std::move(initType));
         } else {
@@ -1601,8 +2255,13 @@ StmtPtr Parser::parseVarDeclOrExprStmt(bool isConst) {
         }
         expect(TokenKind::RParen, "expected ')' after constructor arguments");
         std::string typeName;
+        std::vector<TypePtr> ctorTypeArgs;
         if (type->kind == TypeNodeKind::Named) {
-            typeName = static_cast<const NamedTypeNode*>(type.get())->name;
+            auto* nt = static_cast<const NamedTypeNode*>(type.get());
+            typeName = nt->name;
+            for (const auto& ta : nt->typeArgs) {
+                ctorTypeArgs.push_back(cloneTypeNode(ta.get()));
+            }
         } else if (type->kind == TypeNodeKind::Slab) {
             typeName = "Slab";
         } else if (type->kind == TypeNodeKind::Primitive) {
@@ -1613,7 +2272,9 @@ StmtPtr Parser::parseVarDeclOrExprStmt(bool isConst) {
             else if (pk == PrimitiveKind::Int8) typeName = "int8";
             else if (pk == PrimitiveKind::Int16) typeName = "int16";
         }
-        init = std::make_unique<ConstructExpr>(typeName, std::move(args), loc);
+        auto ce = std::make_unique<ConstructExpr>(typeName, std::move(args), loc);
+        ce->typeArgs = std::move(ctorTypeArgs);
+        init = std::move(ce);
     }
 
     expect(TokenKind::Semicolon, "expected ';' after variable declaration");
@@ -1644,12 +2305,23 @@ StmtPtr Parser::parseDestructureVarDeclStmt(bool isConst, SourceLocation loc) {
 }
 
 StmtPtr Parser::parseIfStmt() {
+    if (++stmtDepth_ > MAX_STMT_DEPTH) {
+        --stmtDepth_;
+        error("statement nesting depth exceeds maximum supported limit of " +
+              std::to_string(MAX_STMT_DEPTH));
+    }
+    struct StmtDepthScope {
+        int& d;
+        ~StmtDepthScope() { --d; }
+    } scope{stmtDepth_};
+
     auto loc = current_.location;
     expect(TokenKind::If, "expected 'if'");
     expect(TokenKind::LParen, "expected '('");
     auto cond = parseExpr();
     expect(TokenKind::RParen, "expected ')'");
     auto then = parseStatementOrBlock();
+    if (!then) then = std::make_unique<BlockStmt>(std::vector<StmtPtr>{}, loc);
 
     StmtPtr elseBlock;
     if (match(TokenKind::Else)) {
@@ -1657,6 +2329,7 @@ StmtPtr Parser::parseIfStmt() {
             elseBlock = parseIfStmt();
         } else {
             elseBlock = parseStatementOrBlock();
+            if (!elseBlock) elseBlock = std::make_unique<BlockStmt>(std::vector<StmtPtr>{}, loc);
         }
     }
 
@@ -1671,6 +2344,7 @@ StmtPtr Parser::parseWhileStmt(LoopAttributes attrs) {
     auto cond = parseExpr();
     expect(TokenKind::RParen, "expected ')'");
     auto body = parseStatementOrBlock();
+    if (!body) body = std::make_unique<BlockStmt>(std::vector<StmtPtr>{}, loc);
     auto stmt = std::make_unique<WhileStmt>(std::move(cond), std::move(body), loc);
     stmt->unrollCount = attrs.unrollCount;
     stmt->vectorizeWidth = attrs.vectorizeWidth;
@@ -1715,6 +2389,7 @@ StmtPtr Parser::parseForStmt(LoopAttributes attrs) {
     expect(TokenKind::RParen, "expected ')'");
 
     auto body = parseStatementOrBlock();
+    if (!body) body = std::make_unique<BlockStmt>(std::vector<StmtPtr>{}, loc);
     auto stmt = std::make_unique<ForStmt>(std::move(init), std::move(cond),
                                           std::move(inc), std::move(body), loc);
     stmt->unrollCount = attrs.unrollCount;
@@ -1758,8 +2433,8 @@ StmtPtr Parser::parseParallelForStmt(LoopAttributes attrs) {
                     error("expected reduction operator (+, *, min, max, &, |, ^)");
                 }
                 expect(TokenKind::Colon, "expected ':' after reduction operator");
-                auto varTok = expect(TokenKind::Identifier, "expected reduction variable name");
-                reductions.push_back(ReductionClause{op, std::string(varTok.text), opLoc});
+                auto varName = parseIdentifier("expected reduction variable name");
+                reductions.push_back(ReductionClause{op, std::move(varName), opLoc});
                 expect(TokenKind::RParen, "expected ')' after reduction clause");
             } else {
                 grainSize = parseExpr();
@@ -1805,6 +2480,7 @@ StmtPtr Parser::parseParallelForStmt(LoopAttributes attrs) {
     expect(TokenKind::RParen, "expected ')'");
 
     auto body = parseStatementOrBlock();
+    if (!body) body = std::make_unique<BlockStmt>(std::vector<StmtPtr>{}, loc);
     auto stmt = std::make_unique<ParallelForStmt>(std::move(init), std::move(cond),
                                             std::move(inc), std::move(body),
                                             std::move(grainSize), std::move(reductions), loc);
@@ -1819,8 +2495,8 @@ StmtPtr Parser::parseTaskScopeStmt() {
     auto loc = current_.location;
     expect(TokenKind::TaskScope, "expected 'task_scope'");
     auto body = parseBlock();
-    return std::make_unique<TaskScopeStmt>(
-        std::unique_ptr<BlockStmt>(static_cast<BlockStmt*>(body.release())), loc);
+    if (!body) body = std::make_unique<BlockStmt>(std::vector<StmtPtr>{}, loc);
+    return std::make_unique<TaskScopeStmt>(std::move(body), loc);
 }
 
 StmtPtr Parser::parseSpawnStmt() {
@@ -1829,6 +2505,7 @@ StmtPtr Parser::parseSpawnStmt() {
     StmtPtr body;
     if (check(TokenKind::LBrace)) {
         body = parseBlock();
+        if (!body) body = std::make_unique<BlockStmt>(std::vector<StmtPtr>{}, loc);
     } else {
         auto exprLoc = current_.location;
         auto expr = parseExpr();
@@ -1871,20 +2548,48 @@ StmtPtr Parser::parseSwitchStmt() {
     expect(TokenKind::RParen, "expected ')'");
     expect(TokenKind::LBrace, "expected '{'");
 
-    std::vector<CaseClause> cases;
-    while (!check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
-        CaseClause clause;
-        if (match(TokenKind::Case)) {
-            clause.value = parseExpr();
-            expect(TokenKind::Colon, "expected ':'");
-        } else if (match(TokenKind::Default)) {
-            expect(TokenKind::Colon, "expected ':'");
-        }
+    auto syncClauseBody = [&](std::vector<StmtPtr>& outBody) {
         while (!check(TokenKind::Case) && !check(TokenKind::Default) &&
                !check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
-            clause.body.push_back(parseStmt());
+            auto iterOff = current_.location.offset;
+            if (auto st = parseStmt()) {
+                outBody.push_back(std::move(st));
+            } else {
+                while (!check(TokenKind::Eof) && !check(TokenKind::Semicolon) &&
+                       !check(TokenKind::RBrace) && !check(TokenKind::Case) &&
+                       !check(TokenKind::Default)) {
+                    advance();
+                }
+                if (check(TokenKind::Semicolon)) advance();
+                else if (!check(TokenKind::Eof) && !check(TokenKind::RBrace) &&
+                         !check(TokenKind::Case) && !check(TokenKind::Default) &&
+                         current_.location.offset == iterOff) {
+                    advance();
+                }
+            }
         }
-        cases.push_back(std::move(clause));
+    };
+
+    std::vector<CaseClause> cases;
+    while (!check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
+        if (match(TokenKind::Case)) {
+            CaseClause clause;
+            clause.value = parseExpr();
+            expect(TokenKind::Colon, "expected ':'");
+            syncClauseBody(clause.body);
+            cases.push_back(std::move(clause));
+        } else if (match(TokenKind::Default)) {
+            CaseClause clause;
+            expect(TokenKind::Colon, "expected ':'");
+            syncClauseBody(clause.body);
+            cases.push_back(std::move(clause));
+        } else {
+            diag_.report(current_.location, Severity::Error,
+                         "statements in switch must appear inside a 'case' or 'default' label");
+            hadError_ = true;
+            std::vector<StmtPtr> discarded;
+            syncClauseBody(discarded);
+        }
     }
 
     expect(TokenKind::RBrace, "expected '}'");
@@ -1908,6 +2613,7 @@ StmtPtr Parser::parseRegionStmt() {
     }
 
     auto body = parseBlock();
+    if (!body) body = std::make_unique<BlockStmt>(std::vector<StmtPtr>{}, loc);
     return std::make_unique<RegionStmt>(std::move(name), std::move(capacityExpr), std::move(body), loc);
 }
 
@@ -1915,6 +2621,28 @@ StmtPtr Parser::parseSelectStmt() {
     auto loc = current_.location;
     advance(); // consume 'select'
     expect(TokenKind::LBrace, "expected '{' after 'select'");
+
+    auto syncSelectBody = [&](std::vector<StmtPtr>& outBody) {
+        while (!check(TokenKind::Case) && !check(TokenKind::Default) &&
+               !check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
+            auto iterOff = current_.location.offset;
+            if (auto st = parseStmt()) {
+                outBody.push_back(std::move(st));
+            } else {
+                while (!check(TokenKind::Eof) && !check(TokenKind::Semicolon) &&
+                       !check(TokenKind::RBrace) && !check(TokenKind::Case) &&
+                       !check(TokenKind::Default)) {
+                    advance();
+                }
+                if (check(TokenKind::Semicolon)) advance();
+                else if (!check(TokenKind::Eof) && !check(TokenKind::RBrace) &&
+                         !check(TokenKind::Case) && !check(TokenKind::Default) &&
+                         current_.location.offset == iterOff) {
+                    advance();
+                }
+            }
+        }
+    };
 
     std::vector<SelectCase> cases;
     std::vector<StmtPtr> defaultBody;
@@ -1926,21 +2654,14 @@ StmtPtr Parser::parseSelectStmt() {
             sc.loc = current_.location;
             sc.condition = parseExpr();
             expect(TokenKind::Colon, "expected ':' after case condition");
-            while (!check(TokenKind::Case) && !check(TokenKind::Default) &&
-                   !check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
-                sc.body.push_back(parseStmt());
-            }
+            syncSelectBody(sc.body);
             cases.push_back(std::move(sc));
         } else if (match(TokenKind::Default)) {
             hasDefault = true;
             expect(TokenKind::Colon, "expected ':' after 'default'");
-            while (!check(TokenKind::Case) && !check(TokenKind::Default) &&
-                   !check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
-                defaultBody.push_back(parseStmt());
-            }
+            syncSelectBody(defaultBody);
         } else {
             error("expected 'case' or 'default' inside 'select' block");
-            advance();
         }
     }
     expect(TokenKind::RBrace, "expected '}' after select cases");
@@ -1950,16 +2671,16 @@ StmtPtr Parser::parseSelectStmt() {
 StmtPtr Parser::parseMatchStmt() {
     auto loc = current_.location;
     advance(); // consume 'match'
-    bool hasParen = match(TokenKind::LParen);
     auto target = parseExpr();
-    if (hasParen) {
-        expect(TokenKind::RParen, "expected ')' after match target");
-    }
 
     expect(TokenKind::LBrace, "expected '{' after match target");
     std::vector<MatchCase> cases;
     while (!check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
+        auto iterOff = current_.location.offset;
         cases.push_back(parseMatchCase());
+        if (!check(TokenKind::Eof) && !check(TokenKind::RBrace) && current_.location.offset == iterOff) {
+            advance();
+        }
     }
     expect(TokenKind::RBrace, "expected '}' after match cases");
 
@@ -1969,16 +2690,16 @@ StmtPtr Parser::parseMatchStmt() {
 ExprPtr Parser::parseMatchExpr() {
     auto loc = current_.location;
     advance(); // consume 'match'
-    bool hasParen = match(TokenKind::LParen);
     auto target = parseExpr();
-    if (hasParen) {
-        expect(TokenKind::RParen, "expected ')' after match target");
-    }
 
     expect(TokenKind::LBrace, "expected '{' after match target");
     std::vector<MatchCase> cases;
     while (!check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
+        auto iterOff = current_.location.offset;
         cases.push_back(parseMatchCase());
+        if (!check(TokenKind::Eof) && !check(TokenKind::RBrace) && current_.location.offset == iterOff) {
+            advance();
+        }
     }
     expect(TokenKind::RBrace, "expected '}' after match cases");
 
@@ -1996,10 +2717,36 @@ MatchPattern Parser::parseMatchPattern() {
         return pat;
     }
 
-    // 2. Literals
+    // 2. Negative numeric literal (-42, -3.14)
+    if (match(TokenKind::Minus)) {
+        if (check(TokenKind::IntLiteral)) {
+            int64_t v = current_.intValue();
+            advance();
+            int64_t neg = static_cast<int64_t>(0ULL - static_cast<uint64_t>(v));
+            pat.kind = MatchPatternKind::Literal;
+            pat.literalExpr = std::make_unique<IntLiteralExpr>(neg, pat.loc);
+            return pat;
+        }
+        if (check(TokenKind::FloatLiteral)) {
+            double v = current_.floatValue();
+            bool isSingle = !current_.text.empty() &&
+                            (current_.text.back() == 'f' || current_.text.back() == 'F' ||
+                             current_.text.ends_with("f32"));
+            advance();
+            pat.kind = MatchPatternKind::Literal;
+            pat.literalExpr = std::make_unique<FloatLiteralExpr>(-v, pat.loc, isSingle);
+            return pat;
+        }
+        diag_.report(current_.location, Severity::Error, "expected numeric literal after '-' in match pattern");
+        hadError_ = true;
+        pat.kind = MatchPatternKind::Wildcard;
+        return pat;
+    }
+
+    // 3. Literals (including null)
     if (check(TokenKind::IntLiteral) || check(TokenKind::FloatLiteral) ||
         check(TokenKind::StringLiteral) || check(TokenKind::CharLiteral) ||
-        check(TokenKind::True) || check(TokenKind::False)) {
+        check(TokenKind::True) || check(TokenKind::False) || check(TokenKind::Null)) {
         pat.kind = MatchPatternKind::Literal;
         pat.literalExpr = parsePrimary();
         return pat;
@@ -2092,12 +2839,9 @@ MatchCase Parser::parseMatchCase() {
 
 ExprPtr Parser::parseExpr() {
     if (++exprDepth_ > MAX_EXPR_DEPTH) {
-        diag_.report(current_.location, Severity::Error,
-                     "expression nesting depth exceeds maximum supported limit of " +
-                     std::to_string(MAX_EXPR_DEPTH));
         --exprDepth_;
-        hadError_ = true;
-        return nullptr;
+        error("expression nesting depth exceeds maximum supported limit of " +
+              std::to_string(MAX_EXPR_DEPTH));
     }
     struct ExprDepthScope {
         int& d;
@@ -2146,7 +2890,15 @@ ExprPtr Parser::parseConditional() {
     if (check(TokenKind::Question)) {
         auto loc = current_.location;
         advance(); // consume '?'
-        auto thenExpr = parseExpr();
+        ExprPtr thenExpr;
+        {
+            struct TernaryScope {
+                int& d;
+                explicit TernaryScope(int& depth) : d(depth) { ++d; }
+                ~TernaryScope() { --d; }
+            } tScope(ternaryThenDepth_);
+            thenExpr = parseExpr();
+        }
         expect(TokenKind::Colon, "expected ':' in ternary conditional operator");
         auto elseExpr = parseConditional(); // right-associative
         return std::make_unique<TernaryExpr>(std::move(expr), std::move(thenExpr), std::move(elseExpr), loc);
@@ -2458,17 +3210,44 @@ ExprPtr Parser::parsePostfix() {
                 size_t idx = static_cast<size_t>(current_.intValue());
                 advance();
                 expr = std::make_unique<TupleIndexExpr>(std::move(expr), idx, loc);
+            } else if (check(TokenKind::FloatLiteral)) {
+                std::string_view txt = current_.text;
+                auto dotPos = txt.find('.');
+                bool validNested = (dotPos != std::string_view::npos && dotPos > 0 && dotPos + 1 < txt.size());
+                if (validNested) {
+                    for (size_t i = 0; i < dotPos; ++i) {
+                        if (!std::isdigit(static_cast<unsigned char>(txt[i]))) { validNested = false; break; }
+                    }
+                    for (size_t i = dotPos + 1; i < txt.size(); ++i) {
+                        if (!std::isdigit(static_cast<unsigned char>(txt[i]))) { validNested = false; break; }
+                    }
+                }
+                if (validNested) {
+                    size_t idx1 = 0, idx2 = 0;
+                    auto sv1 = txt.substr(0, dotPos);
+                    auto sv2 = txt.substr(dotPos + 1);
+                    auto [p1, ec1] = std::from_chars(sv1.data(), sv1.data() + sv1.size(), idx1);
+                    auto [p2, ec2] = std::from_chars(sv2.data(), sv2.data() + sv2.size(), idx2);
+                    if (ec1 == std::errc() && p1 == sv1.data() + sv1.size() &&
+                        ec2 == std::errc() && p2 == sv2.data() + sv2.size()) {
+                        advance();
+                        expr = std::make_unique<TupleIndexExpr>(std::move(expr), idx1, loc);
+                        expr = std::make_unique<TupleIndexExpr>(std::move(expr), idx2, loc);
+                        continue;
+                    }
+                }
+                diag_.report(current_.location, Severity::Error, "expected field name");
+                hadError_ = true;
+                advance();
             } else {
-                auto field = std::string(current_.text);
-                expect(TokenKind::Identifier, "expected field name");
+                auto field = parseIdentifier("expected field name");
                 expr = std::make_unique<FieldExpr>(std::move(expr),
                                                     std::move(field), false, loc);
             }
         }
         else if (check(TokenKind::Arrow)) {
             advance();
-            auto field = std::string(current_.text);
-            expect(TokenKind::Identifier, "expected field name");
+            auto field = parseIdentifier("expected field name");
             expr = std::make_unique<FieldExpr>(std::move(expr),
                                                 std::move(field), true, loc);
         }
@@ -2484,39 +3263,66 @@ ExprPtr Parser::parsePostfix() {
         }
         else if (check(TokenKind::Question)) {
             auto nextK = lex_.peek().kind;
-            bool isExprStarter = (nextK == TokenKind::Identifier ||
-                                  nextK == TokenKind::IntLiteral ||
-                                  nextK == TokenKind::FloatLiteral ||
-                                  nextK == TokenKind::StringLiteral ||
-                                  nextK == TokenKind::CharLiteral ||
-                                  nextK == TokenKind::True ||
-                                  nextK == TokenKind::False ||
-                                  nextK == TokenKind::LParen ||
-                                  nextK == TokenKind::LBracket ||
-                                  nextK == TokenKind::LBrace ||
-                                  nextK == TokenKind::Minus ||
-                                  nextK == TokenKind::Plus ||
-                                  nextK == TokenKind::Bang ||
-                                  nextK == TokenKind::Tilde ||
-                                  nextK == TokenKind::Star ||
-                                  nextK == TokenKind::Amp ||
-                                  nextK == TokenKind::PlusPlus ||
-                                  nextK == TokenKind::MinusMinus ||
-                                  nextK == TokenKind::Await ||
-                                  nextK == TokenKind::Match ||
-                                  nextK == TokenKind::This ||
-                                  nextK == TokenKind::Fn ||
-                                  nextK == TokenKind::Float4 ||
-                                  nextK == TokenKind::Float8 ||
-                                  nextK == TokenKind::Int4 ||
-                                  nextK == TokenKind::Int8 ||
-                                  nextK == TokenKind::Int16 ||
-                                  nextK == TokenKind::Min ||
-                                  nextK == TokenKind::Max ||
-                                  nextK == TokenKind::Slab ||
-                                  nextK == TokenKind::Null);
-            if (isExprStarter) {
+            bool isUnambigStarter = (nextK == TokenKind::Identifier ||
+                                     nextK == TokenKind::IntLiteral ||
+                                     nextK == TokenKind::FloatLiteral ||
+                                     nextK == TokenKind::StringLiteral ||
+                                     nextK == TokenKind::CharLiteral ||
+                                     nextK == TokenKind::True ||
+                                     nextK == TokenKind::False ||
+                                     nextK == TokenKind::LParen ||
+                                     nextK == TokenKind::LBracket ||
+                                     nextK == TokenKind::LBrace ||
+                                     nextK == TokenKind::Bang ||
+                                     nextK == TokenKind::Tilde ||
+                                     nextK == TokenKind::PlusPlus ||
+                                     nextK == TokenKind::MinusMinus ||
+                                     nextK == TokenKind::Await ||
+                                     nextK == TokenKind::Match ||
+                                     nextK == TokenKind::This ||
+                                     nextK == TokenKind::Fn ||
+                                     nextK == TokenKind::Float4 ||
+                                     nextK == TokenKind::Float8 ||
+                                     nextK == TokenKind::Int4 ||
+                                     nextK == TokenKind::Int8 ||
+                                     nextK == TokenKind::Int16 ||
+                                     nextK == TokenKind::Min ||
+                                     nextK == TokenKind::Max ||
+                                     nextK == TokenKind::Handle ||
+                                     nextK == TokenKind::Slab ||
+                                     nextK == TokenKind::Null);
+            if (isUnambigStarter) {
                 break;
+            }
+            if (nextK == TokenKind::Minus || nextK == TokenKind::Star || nextK == TokenKind::Amp) {
+                // Disambiguate `f()? * 2` (TryExpr) vs `cond ? *p : q` (TernaryExpr)
+                int pDepth = 0, bDepth = 0, cDepth = 0;
+                int colonCount = 0;
+                size_t scan = 1;
+                while (scan < 128) {
+                    auto tk = lex_.peek(scan).kind;
+                    if (tk == TokenKind::Eof) break;
+                    if (pDepth == 0 && bDepth == 0 && cDepth == 0) {
+                        if (tk == TokenKind::Semicolon || tk == TokenKind::Comma ||
+                            tk == TokenKind::RParen || tk == TokenKind::RBracket ||
+                            tk == TokenKind::RBrace) {
+                            break;
+                        }
+                        if (tk == TokenKind::Colon) {
+                            colonCount++;
+                        }
+                    }
+                    if (tk == TokenKind::LParen) pDepth++;
+                    else if (tk == TokenKind::RParen && pDepth > 0) pDepth--;
+                    else if (tk == TokenKind::LBracket) bDepth++;
+                    else if (tk == TokenKind::RBracket && bDepth > 0) bDepth--;
+                    else if (tk == TokenKind::LBrace) cDepth++;
+                    else if (tk == TokenKind::RBrace && cDepth > 0) cDepth--;
+                    scan++;
+                }
+                if (colonCount > ternaryThenDepth_) {
+                    break;
+                }
             }
             advance();
             expr = std::make_unique<TryExpr>(std::move(expr), loc);
@@ -2547,10 +3353,37 @@ bool Parser::isLambdaAhead() {
                 if (after == TokenKind::FatArrow) return true;
                 if (after == TokenKind::Arrow) {
                     size_t j = idx + 2;
+                    int angleD = 0, parenD = 0, brackD = 0;
                     while (j < 64) {
                         auto tk2 = lex_.peek(j).kind;
-                        if (tk2 == TokenKind::FatArrow || tk2 == TokenKind::LBrace) return true;
-                        if (tk2 == TokenKind::Eof || tk2 == TokenKind::Semicolon) return false;
+                        if (tk2 == TokenKind::FatArrow && parenD == 0 && angleD == 0 && brackD == 0) return true;
+                        if (tk2 == TokenKind::Eof || tk2 == TokenKind::Semicolon ||
+                            tk2 == TokenKind::LBrace || tk2 == TokenKind::RBrace ||
+                            tk2 == TokenKind::Eq || tk2 == TokenKind::EqEq ||
+                            tk2 == TokenKind::BangEq || tk2 == TokenKind::LtEq ||
+                            tk2 == TokenKind::GtEq || tk2 == TokenKind::AmpAmp ||
+                            tk2 == TokenKind::PipePipe || tk2 == TokenKind::Plus ||
+                            tk2 == TokenKind::Slash || tk2 == TokenKind::Percent ||
+                            tk2 == TokenKind::Question) {
+                            return false;
+                        }
+                        if (tk2 == TokenKind::LParen) parenD++;
+                        else if (tk2 == TokenKind::RParen) {
+                            if (parenD == 0) return false;
+                            parenD--;
+                        } else if (tk2 == TokenKind::LBracket) brackD++;
+                        else if (tk2 == TokenKind::RBracket) {
+                            if (brackD == 0) return false;
+                            brackD--;
+                        } else if (tk2 == TokenKind::Lt) {
+                            angleD++;
+                        } else if (tk2 == TokenKind::Gt) {
+                            if (angleD == 0) return false;
+                            angleD--;
+                        } else if (tk2 == TokenKind::GtGt) {
+                            if (angleD < 2) return false;
+                            angleD -= 2;
+                        }
                         j++;
                     }
                 }
@@ -2575,10 +3408,39 @@ ExprPtr Parser::parseLambda() {
             TypePtr pType = nullptr;
             std::string pName;
             bool isConst = match(TokenKind::Const);
+            bool isArray = false;
+            ExprPtr arraySize = nullptr;
 
             if (isTypeName()) {
                 pType = parseType();
+                if (isConst && pType && pType->kind == TypeNodeKind::Reference) {
+                    static_cast<ReferenceTypeNode*>(pType.get())->isConst = true;
+                }
+                if (pType && pType->kind == TypeNodeKind::Array) {
+                    auto at = static_cast<ArrayTypeNode*>(pType.get());
+                    isArray = true;
+                    arraySize = std::move(at->sizeExpr);
+                    if (at->isConst) isConst = true;
+                    pType = std::move(at->elementType);
+                }
                 pName = parseIdentifier("expected parameter name");
+                std::vector<ExprPtr> gDims;
+                while (check(TokenKind::LBracket)) {
+                    advance();
+                    ExprPtr sz = nullptr;
+                    if (!check(TokenKind::RBracket)) {
+                        sz = parseExpr();
+                    }
+                    expect(TokenKind::RBracket, "expected ']'");
+                    gDims.push_back(std::move(sz));
+                }
+                if (!gDims.empty()) {
+                    isArray = true;
+                    arraySize = std::move(gDims[0]);
+                    for (size_t k = gDims.size(); k-- > 1;) {
+                        pType = std::make_unique<ArrayTypeNode>(std::move(pType), std::move(gDims[k]), pLoc, isConst);
+                    }
+                }
             } else {
                 pName = parseIdentifier("expected parameter name");
                 pType = std::make_unique<AutoTypeNode>(pLoc);
@@ -2593,7 +3455,8 @@ ExprPtr Parser::parseLambda() {
             param.type = std::move(pType);
             param.name = std::move(pName);
             param.isConst = isConst;
-            param.isArray = false;
+            param.isArray = isArray;
+            param.arraySize = std::move(arraySize);
             param.loc = pLoc;
             param.defaultValue = std::move(defVal);
             params.push_back(std::move(param));
@@ -2613,6 +3476,7 @@ ExprPtr Parser::parseLambda() {
 
     if (check(TokenKind::LBrace)) {
         blockBody = parseBlock();
+        if (!blockBody) blockBody = std::make_unique<BlockStmt>(std::vector<StmtPtr>{}, loc);
     } else {
         exprBody = parseExpr();
     }
@@ -2724,6 +3588,33 @@ ExprPtr Parser::parsePrimary() {
         }
     }
 
+    // Handle<T>(...) and Slab<T>(...) constructor expressions
+    if (check(TokenKind::Handle) || check(TokenKind::Slab)) {
+        std::string typeName(current_.text);
+        advance();
+        std::vector<TypePtr> typeArgs;
+        if (match(TokenKind::Lt)) {
+            while (!check(TokenKind::Gt) && !check(TokenKind::GtGt) && !check(TokenKind::Eof)) {
+                typeArgs.push_back(parseType());
+                if (!match(TokenKind::Comma)) break;
+            }
+            expectClosingAngle("expected '>' after " + typeName + " type arguments");
+        }
+        if (match(TokenKind::LParen)) {
+            std::vector<ExprPtr> args;
+            if (!check(TokenKind::RParen)) {
+                do {
+                    args.push_back(parseExpr());
+                } while (match(TokenKind::Comma));
+            }
+            expect(TokenKind::RParen, "expected ')' after " + typeName + " constructor arguments");
+            auto ce = std::make_unique<ConstructExpr>(std::move(typeName), std::move(args), loc);
+            ce->typeArgs = std::move(typeArgs);
+            return ce;
+        }
+        return std::make_unique<IdentifierExpr>(std::move(typeName), loc);
+    }
+
     // Identifier (including contextual keywords used as identifiers and qualified names a::b)
     if (checkIdentifier()) {
         auto name = parseQualifiedIdentifier("");
@@ -2738,28 +3629,7 @@ ExprPtr Parser::parsePrimary() {
     // Parenthesized expression, C-style cast, or compound literal
     if (check(TokenKind::LParen)) {
         auto parenLoc = current_.location;
-        auto nextK = lex_.peek().kind;
-        bool isType = false;
-        if (isTypeNameKind(nextK) || nextK == TokenKind::Struct ||
-            nextK == TokenKind::Class || nextK == TokenKind::Interface ||
-            nextK == TokenKind::Const ||
-            (nextK == TokenKind::Identifier && knownTypes_.count(std::string(lex_.peek().text)))) {
-            isType = true;
-        } else if (nextK == TokenKind::Star) {
-            size_t k = 1;
-            while (lex_.peek(k).kind == TokenKind::Star) {
-                k++;
-            }
-            auto afterStarK = lex_.peek(k).kind;
-            if (isTypeNameKind(afterStarK) || afterStarK == TokenKind::Struct ||
-                afterStarK == TokenKind::Class || afterStarK == TokenKind::Interface ||
-                afterStarK == TokenKind::Const ||
-                (afterStarK == TokenKind::Identifier && knownTypes_.count(std::string(lex_.peek(k).text)))) {
-                isType = true;
-            }
-        }
-
-        if (isType) {
+        if (isCastAhead()) {
             advance(); // consume '('
             auto castType = parseType();
             expect(TokenKind::RParen, "expected ')' after type");
@@ -2839,7 +3709,7 @@ ExprPtr Parser::parseBracedInitializer(TypePtr explicitType) {
     if (isStructInit) {
         if (!arrayElems.empty()) {
             for (auto& el : arrayElems) {
-                auto elLoc = el->loc;
+                auto elLoc = el ? el->loc : loc;
                 structFields.push_back(StructInitField{"", std::move(el), elLoc});
             }
             arrayElems.clear();

@@ -164,4 +164,100 @@ TAMARIN_TEST(Lexer, PatternMatchingTokens) {
     return true;
 }
 
+TAMARIN_TEST(Lexer, IntegerOverflowAndLiteralValidation) {
+    // FE-06: > UINT64_MAX must diagnose instead of silently yielding 0
+    {
+        SourceManager sm;
+        auto fid = sm.addSource("ovf.tmn", "99999999999999999999999 0x10000000000000000 0xFFFFFFFFFFFFFFFF");
+        std::ostringstream errs;
+        DiagnosticEngine diag(sm, errs);
+        Lexer lex(sm, fid, diag);
+
+        auto t1 = lex.nextToken();
+        EXPECT_EQ(t1.kind, TokenKind::Invalid);
+        auto t2 = lex.nextToken();
+        EXPECT_EQ(t2.kind, TokenKind::Invalid);
+        auto t3 = lex.nextToken();
+        EXPECT_EQ(t3.kind, TokenKind::IntLiteral);
+        EXPECT_EQ(static_cast<uint64_t>(t3.intValue()), UINT64_MAX);
+        EXPECT_TRUE(diag.hasErrors());
+        EXPECT_EQ(diag.errorCount(), 2);
+    }
+
+    // FE-21: hex float without p, empty exponents, bad suffixes, invalid binary digits
+    for (const char* bad : {"0x10.0", "1.0e", "0x1.0p", "10f32abc", "10u32_foo", "0b102"}) {
+        SourceManager sm;
+        auto fid = sm.addSource("bad_num.tmn", bad);
+        std::ostringstream errs;
+        DiagnosticEngine diag(sm, errs);
+        Lexer lex(sm, fid, diag);
+
+        auto tok = lex.nextToken();
+        EXPECT_EQ(tok.kind, TokenKind::Invalid);
+        EXPECT_TRUE(diag.hasErrors());
+        EXPECT_EQ(lex.nextToken().kind, TokenKind::Eof);
+    }
+
+    // Valid float suffixes & ellipsis vs dotdot
+    {
+        SourceManager sm;
+        auto fid = sm.addSource("ok_num.tmn", "10f32 10f64 0x1.0p4f ... .. .");
+        std::ostringstream errs;
+        DiagnosticEngine diag(sm, errs);
+        Lexer lex(sm, fid, diag);
+
+        EXPECT_EQ(lex.nextToken().kind, TokenKind::FloatLiteral);
+        EXPECT_EQ(lex.nextToken().kind, TokenKind::FloatLiteral);
+        auto hf = lex.nextToken();
+        EXPECT_EQ(hf.kind, TokenKind::FloatLiteral);
+        EXPECT_EQ(hf.floatValue(), 16.0);
+        EXPECT_EQ(lex.nextToken().kind, TokenKind::Ellipsis);
+        EXPECT_EQ(lex.nextToken().kind, TokenKind::DotDot);
+        EXPECT_EQ(lex.nextToken().kind, TokenKind::Dot);
+        EXPECT_FALSE(diag.hasErrors());
+    }
+
+    return true;
+}
+
+TAMARIN_TEST(Lexer, CharAndUnicodeEscapes) {
+    // FE-20: '\u{41}' and '\u{1F680}'
+    {
+        SourceManager sm;
+        auto fid = sm.addSource("uni_ok.tmn", "'\\u{41}' '\\u{1F680}'");
+        std::ostringstream errs;
+        DiagnosticEngine diag(sm, errs);
+        Lexer lex(sm, fid, diag);
+
+        auto c1 = lex.nextToken();
+        EXPECT_EQ(c1.kind, TokenKind::CharLiteral);
+        EXPECT_EQ(c1.stringValue(), "A");
+
+        auto c2 = lex.nextToken();
+        EXPECT_EQ(c2.kind, TokenKind::CharLiteral);
+        EXPECT_EQ(c2.stringValue(), "\xF0\x9F\x9A\x80");
+        EXPECT_FALSE(diag.hasErrors());
+    }
+
+    // FE-20: '\q' emits single error, 'ab' preserves quote polarity, "\u{41" stops at "
+    {
+        SourceManager sm;
+        auto fid = sm.addSource("uni_bad.tmn", "'\\q' 'ab' \"\\u{41\" \"\\u{999999}\" 42");
+        std::ostringstream errs;
+        DiagnosticEngine diag(sm, errs);
+        Lexer lex(sm, fid, diag);
+
+        EXPECT_EQ(lex.nextToken().kind, TokenKind::Invalid); // '\q'
+        EXPECT_EQ(lex.nextToken().kind, TokenKind::Invalid); // 'ab'
+        EXPECT_EQ(lex.nextToken().kind, TokenKind::Invalid); // "\u{41"
+        EXPECT_EQ(lex.nextToken().kind, TokenKind::Invalid); // "\u{999999}"
+        auto num = lex.nextToken();
+        EXPECT_EQ(num.kind, TokenKind::IntLiteral);
+        EXPECT_EQ(num.intValue(), 42);
+        EXPECT_EQ(errs.str().find("empty character literal"), std::string::npos);
+    }
+
+    return true;
+}
+
 

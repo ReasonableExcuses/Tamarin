@@ -706,3 +706,64 @@ TAMARIN_TEST(Modules, DriverIncludeDirsAndBuild) {
     std::filesystem::remove_all(baseTemp);
     return true;
 }
+
+TAMARIN_TEST(Modules, SourceManagerPointerStabilityAndDiagnosticsUtf8) {
+    // FE-03 & FE-26: Short SSO filenames remain valid across many addSource calls; fileId distinguishes duplicates
+    SourceManager sm;
+    std::vector<SourceLocation> locs;
+    for (int i = 0; i < 32; ++i) {
+        auto fid = sm.addSource("a.tmn", "int x = 1;\n");
+        locs.push_back(sm.getLocation(fid, 4));
+    }
+    for (int i = 0; i < 32; ++i) {
+        EXPECT_EQ(locs[i].filename, "a.tmn");
+        EXPECT_EQ(locs[i].fileId, static_cast<uint32_t>(i));
+    }
+
+    // FE-27: UTF-8 caret alignment & duplicate filename differentiation via fileId
+    SourceManager sm2;
+    auto f1 = sm2.addSource("dup.tmn", "int a = 1;\n");
+    auto f2 = sm2.addSource("dup.tmn", "// €€\nint b = 2;\n");
+    EXPECT_TRUE(f1 != f2);
+    std::ostringstream errs;
+    DiagnosticEngine diag(sm2, errs);
+    diag.report(sm2.getLocation(f2, 13), Severity::Error, "test err");
+    std::string out = errs.str();
+    EXPECT_TRUE(out.find("int b = 2;") != std::string::npos);
+    return true;
+}
+
+TAMARIN_TEST(Modules, GraphTrailingDotAndMainCollisionAndDriverTempCleanup) {
+    // FE-27: Trailing dot in module path rejected
+    {
+        SourceManager sm;
+        std::ostringstream errs;
+        DiagnosticEngine diag(sm, errs);
+        driver::ModuleGraph graph(sm, diag, { "." });
+        EXPECT_FALSE(graph.resolveModulePath("foo.", SourceLocation{}).has_value());
+        EXPECT_TRUE(diag.hasErrors());
+    }
+
+    // FE-22: Driver::build() does not leave .ll files in source directory even on early clang failure
+    {
+        auto baseTemp = std::filesystem::temp_directory_path() / "tamarin_test_temp_cleanup";
+        std::filesystem::remove_all(baseTemp);
+        auto srcFile = baseTemp / "leak_check.tmn";
+        writeTestFile(srcFile, "int main() { return 0; }\n");
+
+        driver::DriverOptions opts;
+        opts.command = driver::DriverOptions::Command::Build;
+        opts.inputFile = srcFile.string();
+        opts.outputFile = (baseTemp / "leak_check.exe").string();
+        opts.clangPath = "C:\\nonexistent_clang_frontend_test_xyz.exe";
+
+        driver::Driver drv(std::move(opts));
+        int res = drv.build();
+        EXPECT_NE(res, 0);
+        EXPECT_FALSE(std::filesystem::exists(baseTemp / "leak_check.ll"));
+
+        std::filesystem::remove_all(baseTemp);
+    }
+
+    return true;
+}

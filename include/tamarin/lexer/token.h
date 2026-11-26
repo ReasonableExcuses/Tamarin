@@ -185,6 +185,7 @@ enum class TokenKind : uint16_t {
   FatArrow,   // =>
   Dot,        // .
   DotDot,     // ..
+  Ellipsis,   // ...
   ColonColon, // ::
   Colon,      // :
 

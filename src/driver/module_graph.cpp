@@ -21,26 +21,37 @@ std::shared_ptr<Module> ModuleGraph::findByCanonicalPath(const std::string& path
 
 std::shared_ptr<Module> ModuleGraph::findByLogicalName(const std::string& name) const {
     auto it = modulesByName_.find(name);
-    return it != modulesByName_.end() ? it->second : nullptr;
+    if (it != modulesByName_.end()) return it->second;
+    if (name == "main") return entryModule_;
+    return nullptr;
 }
 
 std::optional<std::string> ModuleGraph::resolveModulePath(const std::string& dottedName, SourceLocation loc) {
-    // 1. Validate dotted components
+    if (dottedName.empty()) {
+        diag_.report(loc, Severity::Error, "empty module path in import");
+        return std::nullopt;
+    }
+
+    // 1. Validate dotted components (including trailing dot detection)
     std::vector<std::string> parts;
-    std::string current;
-    std::istringstream stream(dottedName);
-    while (std::getline(stream, current, '.')) {
+    size_t start = 0;
+    while (true) {
+        size_t dotPos = dottedName.find('.', start);
+        std::string current = (dotPos == std::string::npos)
+            ? dottedName.substr(start)
+            : dottedName.substr(start, dotPos - start);
         if (current.empty() || current == "." || current == ".." ||
             current.find('/') != std::string::npos || current.find('\\') != std::string::npos) {
             diag_.report(loc, Severity::Error, "invalid module path: '" + dottedName + "'");
             return std::nullopt;
         }
-        parts.push_back(current);
+        parts.push_back(std::move(current));
+        if (dotPos == std::string::npos) break;
+        start = dotPos + 1;
     }
 
-    if (parts.empty()) {
-        diag_.report(loc, Severity::Error, "empty module path in import");
-        return std::nullopt;
+    if (auto cacheIt = resolvedPathCache_.find(dottedName); cacheIt != resolvedPathCache_.end()) {
+        return cacheIt->second;
     }
 
     // 2. Build relative path components
@@ -63,10 +74,20 @@ std::optional<std::string> ModuleGraph::resolveModulePath(const std::string& dot
         };
         if (rootPath.filename() == parts.back()) {
             candidates.push_back(rootPath / "src" / "lib.tam");
+            candidates.push_back(rootPath / "src" / "lib.tmn");
             candidates.push_back(rootPath / "lib.tam");
+            candidates.push_back(rootPath / "lib.tmn");
         } else if (rootPath.filename() == "src" && rootPath.parent_path().filename() == parts.back()) {
             candidates.push_back(rootPath / "lib.tam");
             candidates.push_back(rootPath / "lib.tmn");
+        }
+
+        std::error_code rootEc;
+        if (!std::filesystem::exists(rootPath, rootEc)) {
+            for (const auto& candidate : candidates) {
+                attemptedPaths.push_back(candidate.string());
+            }
+            continue;
         }
 
         for (const auto& candidate : candidates) {
@@ -74,7 +95,9 @@ std::optional<std::string> ModuleGraph::resolveModulePath(const std::string& dot
             if (std::filesystem::exists(candidate, ec) && std::filesystem::is_regular_file(candidate, ec)) {
                 auto canonical = std::filesystem::canonical(candidate, ec);
                 if (!ec) {
-                    return canonical.string();
+                    auto res = canonical.string();
+                    resolvedPathCache_.emplace(dottedName, res);
+                    return res;
                 }
             }
             attemptedPaths.push_back(candidate.string());
@@ -92,7 +115,8 @@ std::optional<std::string> ModuleGraph::resolveModulePath(const std::string& dot
 
 std::shared_ptr<Module> ModuleGraph::loadModule(const std::string& canonicalPath,
                                                 const std::string& logicalName,
-                                                SourceLocation importLoc) {
+                                                SourceLocation importLoc,
+                                                bool isEntry) {
     // Return cached module if already loaded
     auto it = modulesByPath_.find(canonicalPath);
     if (it != modulesByPath_.end()) {
@@ -125,7 +149,9 @@ std::shared_ptr<Module> ModuleGraph::loadModule(const std::string& canonicalPath
     mod->ast = std::make_unique<ast::Program>(std::move(prog));
 
     modulesByPath_[canonicalPath] = mod;
-    modulesByName_[logicalName] = mod;
+    if (!isEntry) {
+        modulesByName_[logicalName] = mod;
+    }
 
     // Process imports
     for (const auto& imp : mod->ast->imports) {
@@ -176,7 +202,7 @@ bool ModuleGraph::buildGraph(const std::string& entryFilePath) {
         return false;
     }
 
-    entryModule_ = loadModule(canonicalEntry, "main", SourceLocation{});
+    entryModule_ = loadModule(canonicalEntry, "main", SourceLocation{}, /*isEntry=*/true);
     if (!entryModule_ || diag_.hasErrors()) {
         return false;
     }

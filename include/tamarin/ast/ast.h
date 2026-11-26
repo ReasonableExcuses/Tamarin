@@ -151,6 +151,7 @@ struct TupleTypeNode : TypeNode {
 struct FunctionTypeNode : TypeNode {
   std::vector<TypePtr> paramTypes;
   TypePtr returnType;
+  bool isVariadic = false;
   FunctionTypeNode(std::vector<TypePtr> params, TypePtr ret, SourceLocation l)
       : TypeNode(TypeNodeKind::Function, l), paramTypes(std::move(params)),
         returnType(std::move(ret)) {}
@@ -397,6 +398,7 @@ struct ThisExpr : Expr {
 struct ConstructExpr : Expr {
   std::string typeName;
   std::vector<ExprPtr> args;
+  std::vector<TypePtr> typeArgs;
   ConstructExpr(std::string name, std::vector<ExprPtr> a, SourceLocation l)
       : Expr(ExprKind::Construct, l), typeName(std::move(name)),
         args(std::move(a)) {}
@@ -794,6 +796,8 @@ struct Decl {
   SourceLocation loc;
   bool isPublic = false;
   std::shared_ptr<CfgExpr> cfg = nullptr;
+  SourceLocation nameLoc{};
+  SourceLocation endLoc{};
   virtual ~Decl() = default;
 
 protected:
@@ -816,6 +820,7 @@ struct FunctionDecl : Decl {
   std::string linkage = "";
   bool isExported = false;
   bool isAsync = false;
+  bool isVariadic = false;
   FunctionDecl(TypePtr ret, std::string n, std::vector<ParamDecl> p,
                std::unique_ptr<BlockStmt> b, SourceLocation l, bool pub = false,
                bool noInline = false, bool alwaysInline = false)
@@ -870,6 +875,8 @@ struct MethodDecl {
   AccessSpecifier access = AccessSpecifier::Public;
   SourceLocation loc;
   bool isAsync = false;
+  std::vector<std::string> typeParams;
+  std::vector<std::pair<std::string, std::string>> traitBounds;
 };
 
 struct ConstructorDecl {
@@ -892,6 +899,7 @@ struct BaseClassSpec {
   std::string name;
   AccessSpecifier access = AccessSpecifier::Public;
   SourceLocation loc;
+  std::vector<TypePtr> typeArgs;
 };
 
 struct StructDecl : Decl {
@@ -948,6 +956,7 @@ struct ImplDecl : Decl {
   TypePtr targetType;
   std::vector<std::string> typeParams;
   std::vector<MethodDecl> methods;
+  std::vector<TypePtr> traitTypeArgs;
   ImplDecl(std::string trName, TypePtr target, std::vector<MethodDecl> m,
            SourceLocation l)
       : Decl(DeclKind::Impl, l, false), traitName(std::move(trName)),
@@ -1001,6 +1010,8 @@ struct GlobalVarDecl : Decl {
   bool isArray = false;
   ExprPtr arraySize;               // nullptr for inferred or unsized
   int64_t evaluatedArraySize = -1; // compile-time evaluated constant size
+  bool isExtern = false;
+  std::string linkage;
   GlobalVarDecl(TypePtr ty, std::string n, ExprPtr init, bool cnst, bool arr,
                 ExprPtr arrSize, SourceLocation l, bool pub = false)
       : Decl(DeclKind::Var, l, pub), type(std::move(ty)), name(std::move(n)),

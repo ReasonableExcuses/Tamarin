@@ -4,6 +4,7 @@
 
 #include "tamarin/driver/driver.h"
 #include "tamarin/config.h"
+#include "tamarin/target/target_triple.h"
 #include "troop/cli.h"
 #include "bindgen/cli.h"
 #include "lsp/cli.h"
@@ -14,7 +15,7 @@
 static void printVersion() {
     std::cout << "Tamarin compiler version " << TAMARIN_VERSION_STRING
               << " (TAMARIN v" << TAMARIN_VERSION_STRING << ")\n"
-              << "Target: x86_64-pc-windows-msvc\n";
+              << "Target: " << tamarin::target::TargetTriple::getHost().str() << "\n";
 }
 
 static void printHelp() {
@@ -34,6 +35,7 @@ static void printHelp() {
               << "  -Wl,<arg>, -Xlinker <arg> Pass argument directly to the linker\n"
               << "  -O0, -O1, -O2, -O3    Optimization levels (-O0: debug, -O2: release)\n"
               << "  --fast-math           Enable aggressive floating-point reassociation and SIMD vectorization\n"
+              << "  --dump-ast            Dump parsed Abstract Syntax Tree (AST)\n"
               << "  --emit-tir, --emit-ir Dump Tamarin Intermediate Representation (TIR)\n"
               << "  --emit-llvm           Dump raw unoptimized LLVM IR\n"
               << "  --emit-optimized-llvm Dump optimized LLVM IR\n"
@@ -45,13 +47,18 @@ static void printHelp() {
               << "  --emit=<format>       Output format: exe, obj, lib, shared\n"
               << "  --lib                 Emit static library archive\n"
               << "  --shared              Emit dynamic/shared library\n"
-              << "  --emit-header <path>  Emit C99/C++ header (.h) for exported symbols\n"
+              << "  --emit-header[=<path>] Emit C99/C++ header (.h) for exported symbols\n"
+              << "  --emit-auto-header    Emit C99/C++ header with auto-derived filename\n"
               << "  --static, --crt=static   Statically link C runtime (/MT on MSVC, -static on POSIX)\n"
               << "  --dynamic, --crt=dynamic Dynamically link C runtime (default: /MD on MSVC, dynamic on POSIX)\n"
               << "  --clang <path>        Specify path to the clang executable\n"
               << "  --verbose             Enable verbose compiler output\n"
               << "  --version             Display version information\n"
               << "  --help                Display this help message\n";
+}
+
+static bool hasHeaderExtension(std::string_view path) noexcept {
+    return path.ends_with(".h") || path.ends_with(".hpp") || path.ends_with(".hh");
 }
 
 int main(int argc, char* argv[]) {
@@ -73,6 +80,15 @@ int main(int argc, char* argv[]) {
     }
 
     tamarin::driver::DriverOptions opts;
+    bool hasExplicitCommand = false;
+
+    auto requireNextArg = [&](int& idx, std::string_view flag) -> const char* {
+        if (idx + 1 >= argc) {
+            std::cerr << "tamarin: error: missing argument after '" << flag << "'\n";
+            return nullptr;
+        }
+        return argv[++idx];
+    };
 
     for (int i = 1; i < argc; ++i) {
         std::string_view arg = argv[i];
@@ -83,6 +99,8 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--help" || arg == "-h") {
             printHelp();
             return 0;
+        } else if (arg == "--dump-ast") {
+            opts.dumpAST = true;
         } else if (arg == "--emit-ir" || arg == "--emit-tir") {
             opts.emitTIR = true;
             opts.emitIR = true;
@@ -98,12 +116,16 @@ int main(int argc, char* argv[]) {
             opts.memoryStats = true;
         } else if (arg == "--emit-memory-report") {
             opts.emitMemoryReport = true;
-        } else if (arg == "--target-cpu" && i + 1 < argc) {
-            opts.targetCPU = argv[++i];
+        } else if (arg == "--target-cpu") {
+            const char* val = requireNextArg(i, arg);
+            if (!val) return 1;
+            opts.targetCPU = val;
         } else if (arg.starts_with("--target-cpu=") && arg.size() > 13) {
             opts.targetCPU = std::string(arg.substr(13));
-        } else if (arg == "--target" && i + 1 < argc) {
-            opts.targetTriple = argv[++i];
+        } else if (arg == "--target") {
+            const char* val = requireNextArg(i, arg);
+            if (!val) return 1;
+            opts.targetTriple = val;
         } else if (arg.starts_with("--target=") && arg.size() > 9) {
             opts.targetTriple = std::string(arg.substr(9));
         } else if (arg == "--emit=exe") {
@@ -118,8 +140,10 @@ int main(int argc, char* argv[]) {
             opts.outputKind = tamarin::driver::DriverOptions::OutputKind::StaticLib;
         } else if (arg == "--shared") {
             opts.outputKind = tamarin::driver::DriverOptions::OutputKind::SharedLib;
+        } else if (arg == "--emit-auto-header") {
+            opts.headerPath = "__AUTO__";
         } else if (arg == "--emit-header") {
-            if (i + 1 < argc && argv[i + 1][0] != '-') {
+            if (i + 1 < argc && argv[i + 1][0] != '-' && hasHeaderExtension(argv[i + 1])) {
                 opts.headerPath = argv[++i];
             } else {
                 opts.headerPath = "__AUTO__";
@@ -140,45 +164,70 @@ int main(int argc, char* argv[]) {
             opts.optLevel = 2;
         } else if (arg == "-O3") {
             opts.optLevel = 3;
-        } else if (arg == "-o" && i + 1 < argc) {
-            opts.outputFile = argv[++i];
-        } else if (arg == "-I" && i + 1 < argc) {
-            opts.includeDirs.push_back(argv[++i]);
+        } else if (arg == "-o") {
+            const char* val = requireNextArg(i, arg);
+            if (!val) return 1;
+            opts.outputFile = val;
+        } else if (arg == "-I") {
+            const char* val = requireNextArg(i, arg);
+            if (!val) return 1;
+            opts.includeDirs.push_back(val);
         } else if (arg.starts_with("-I") && arg.size() > 2) {
             opts.includeDirs.push_back(std::string(arg.substr(2)));
-        } else if (arg == "-l" && i + 1 < argc) {
-            opts.linkLibs.push_back(argv[++i]);
+        } else if (arg == "-l") {
+            const char* val = requireNextArg(i, arg);
+            if (!val) return 1;
+            opts.linkLibs.push_back(val);
         } else if (arg.starts_with("-l") && arg.size() > 2) {
             opts.linkLibs.push_back(std::string(arg.substr(2)));
-        } else if (arg == "--link" && i + 1 < argc) {
-            opts.linkLibs.push_back(argv[++i]);
+        } else if (arg == "--link") {
+            const char* val = requireNextArg(i, arg);
+            if (!val) return 1;
+            opts.linkLibs.push_back(val);
         } else if (arg.starts_with("--link=") && arg.size() > 7) {
             opts.linkLibs.push_back(std::string(arg.substr(7)));
-        } else if (arg == "-L" && i + 1 < argc) {
-            opts.linkDirs.push_back(argv[++i]);
+        } else if (arg == "-L") {
+            const char* val = requireNextArg(i, arg);
+            if (!val) return 1;
+            opts.linkDirs.push_back(val);
         } else if (arg.starts_with("-L") && arg.size() > 2) {
             opts.linkDirs.push_back(std::string(arg.substr(2)));
-        } else if (arg == "--lib-dir" && i + 1 < argc) {
-            opts.linkDirs.push_back(argv[++i]);
+        } else if (arg == "--lib-dir") {
+            const char* val = requireNextArg(i, arg);
+            if (!val) return 1;
+            opts.linkDirs.push_back(val);
         } else if (arg.starts_with("--lib-dir=") && arg.size() > 10) {
             opts.linkDirs.push_back(std::string(arg.substr(10)));
-        } else if (arg == "-Xlinker" && i + 1 < argc) {
+        } else if (arg == "-Xlinker") {
+            const char* val = requireNextArg(i, arg);
+            if (!val) return 1;
             opts.linkerFlags.push_back("-Xlinker");
-            opts.linkerFlags.push_back(argv[++i]);
+            opts.linkerFlags.push_back(val);
         } else if (arg.starts_with("-Wl,")) {
             opts.linkerFlags.push_back(std::string(arg));
-        } else if (arg == "-framework" && i + 1 < argc) {
-            opts.linkLibs.push_back("-framework " + std::string(argv[++i]));
-        } else if (arg == "--clang" && i + 1 < argc) {
-            opts.clangPath = argv[++i];
-        } else if (arg == "check") {
+        } else if (arg == "-framework") {
+            const char* val = requireNextArg(i, arg);
+            if (!val) return 1;
+            opts.linkLibs.push_back("-framework " + std::string(val));
+        } else if (arg == "--clang") {
+            const char* val = requireNextArg(i, arg);
+            if (!val) return 1;
+            opts.clangPath = val;
+        } else if (!hasExplicitCommand && opts.inputFile.empty() && arg == "check") {
             opts.command = tamarin::driver::DriverOptions::Command::Check;
-        } else if (arg == "build") {
+            hasExplicitCommand = true;
+        } else if (!hasExplicitCommand && opts.inputFile.empty() && arg == "build") {
             opts.command = tamarin::driver::DriverOptions::Command::Build;
-        } else if (arg == "run") {
+            hasExplicitCommand = true;
+        } else if (!hasExplicitCommand && opts.inputFile.empty() && arg == "run") {
             opts.command = tamarin::driver::DriverOptions::Command::Run;
+            hasExplicitCommand = true;
         } else if (arg.starts_with("-")) {
             std::cerr << "tamarin: unknown option: " << arg << "\n";
+            return 1;
+        } else if (!opts.inputFile.empty()) {
+            std::cerr << "tamarin: error: multiple input files specified ('"
+                      << opts.inputFile << "' and '" << arg << "')\n";
             return 1;
         } else {
             opts.inputFile = arg;
@@ -193,4 +242,3 @@ int main(int argc, char* argv[]) {
     tamarin::driver::Driver driver(std::move(opts));
     return driver.run();
 }
-

@@ -4,6 +4,7 @@
 
 #include "tamarin/driver/driver.h"
 #include "tamarin/driver/module_graph.h"
+#include "tamarin/ast/ast_printer.h"
 #include "tamarin/lexer/lexer.h"
 #include "tamarin/parser/parser.h"
 #include "tamarin/sema/sema.h"
@@ -15,6 +16,7 @@
 #include "tamarin/target/target_triple.h"
 #include "tamarin/target/process_util.h"
 
+#include <atomic>
 #include <iostream>
 #include <fstream>
 #include <cstdlib>
@@ -86,9 +88,14 @@ static std::vector<std::string> gatherSearchRoots(const DriverOptions& options) 
 
     if (const char* envPath = std::getenv("TAMARIN_PATH")) {
         std::string envStr(envPath);
+#ifdef _WIN32
+        constexpr char kPathSep = ';';
+#else
+        constexpr char kPathSep = ':';
+#endif
         std::string item;
         for (char c : envStr) {
-            if (c == ';' || c == ':') {
+            if (c == kPathSep) {
                 if (!item.empty()) {
                     searchRoots.push_back(item);
                     item.clear();
@@ -157,6 +164,15 @@ int Driver::check() {
         return 1;
     }
 
+    if (options_.dumpAST) {
+        ast::ASTPrinter printer(std::cout);
+        for (const auto& m : graph.getTopologicalOrder()) {
+            if (m && m->ast) {
+                printer.print(*m->ast);
+            }
+        }
+    }
+
     sema::Sema sema(diag_);
     sema.setTargetTriple(triple);
     sema.setLibraryMode(options_.outputKind != DriverOptions::OutputKind::Exe);
@@ -183,6 +199,15 @@ int Driver::build() {
     if (!graph.buildGraph(options_.inputFile) || diag_.hasErrors()) {
         std::cerr << "TAMARIN compilation failed.\n";
         return 1;
+    }
+
+    if (options_.dumpAST) {
+        ast::ASTPrinter printer(std::cout);
+        for (const auto& m : graph.getTopologicalOrder()) {
+            if (m && m->ast) {
+                printer.print(*m->ast);
+            }
+        }
     }
 
     sema::Sema sema(diag_);
@@ -258,8 +283,35 @@ int Driver::build() {
     codegen.setLinkDirectories(options_.linkDirs);
     codegen.setLinkerFlags(options_.linkerFlags);
 
-    auto llPath = inputPath;
-    llPath.replace_extension(".ll");
+    // Use unique temp directory paths so source dirs stay clean and parallel builds do not race
+    static std::atomic<uint64_t> tempCounter{0};
+    auto uniqueId = std::to_string(tempCounter.fetch_add(1, std::memory_order_relaxed));
+#ifdef _WIN32
+    auto pidStr = std::to_string(GetCurrentProcessId());
+#else
+    auto pidStr = std::to_string(getpid());
+#endif
+    std::error_code tempEc;
+    auto tempBaseDir = std::filesystem::temp_directory_path(tempEc);
+    if (tempEc) tempBaseDir = inputPath.parent_path();
+    std::string tempPrefix = "tamarin_" + moduleName + "_" + pidStr + "_" + uniqueId;
+
+    auto llPath = tempBaseDir / (tempPrefix + ".ll");
+    std::filesystem::path optLLPath;
+    std::filesystem::path asmPath;
+
+    struct TempFileGuard {
+        std::vector<std::filesystem::path> paths;
+        ~TempFileGuard() {
+            std::error_code ec;
+            for (const auto& p : paths) {
+                if (!p.empty()) {
+                    std::filesystem::remove(p, ec);
+                }
+            }
+        }
+    } tempGuard;
+    tempGuard.paths.push_back(llPath);
 
     if (!codegen.emitLLVMIRToFile(llPath)) return 1;
 
@@ -276,13 +328,12 @@ int Driver::build() {
     }
 
     std::filesystem::path finalLLPath = llPath;
-    std::filesystem::path optLLPath;
 
     // 6. Optimization pipeline
     if (options_.optLevel > 0 || options_.emitOptimizedLLVM) {
         int effOpt = options_.optLevel > 0 ? options_.optLevel : 2;
-        optLLPath = inputPath;
-        optLLPath.replace_filename(inputPath.stem().string() + "_opt.ll");
+        optLLPath = tempBaseDir / (tempPrefix + "_opt.ll");
+        tempGuard.paths.push_back(optLLPath);
         if (!codegen.optimizeLLVMIR(llPath, optLLPath, effOpt)) {
             return 1;
         }
@@ -302,8 +353,8 @@ int Driver::build() {
     }
 
     if (options_.emitAsm) {
-        auto asmPath = inputPath;
-        asmPath.replace_extension(".s");
+        asmPath = tempBaseDir / (tempPrefix + ".s");
+        tempGuard.paths.push_back(asmPath);
         if (!codegen.compileToAssembly(finalLLPath, asmPath, options_.optLevel)) {
             return 1;
         }
@@ -312,16 +363,6 @@ int Driver::build() {
             std::cout << asmIn.rdbuf();
         }
     }
-
-    auto cleanupTemps = [&]() {
-        std::error_code ec;
-        if (!options_.emitLLVM) {
-            std::filesystem::remove(llPath, ec);
-        }
-        if (!optLLPath.empty() && !options_.emitOptimizedLLVM) {
-            std::filesystem::remove(optLLPath, ec);
-        }
-    };
 
     // 7. Output emission based on OutputKind
     int exitCode = 0;
@@ -360,11 +401,16 @@ int Driver::build() {
         }
     }
 
-    cleanupTemps();
     return exitCode;
 }
 
 int Driver::execute() {
+    if (options_.outputKind != DriverOptions::OutputKind::Exe) {
+        diag_.report(Severity::Error,
+                     "'run' command only supports executable output (cannot execute library or object output)");
+        return 1;
+    }
+
     int buildResult = build();
     if (buildResult != 0) return buildResult;
 

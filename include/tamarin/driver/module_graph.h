@@ -67,7 +67,7 @@ public:
     const target::TargetTriple& getTargetTriple() const { return targetTriple_; }
 
 private:
-    std::shared_ptr<Module> loadModule(const std::string& canonicalPath, const std::string& logicalName, SourceLocation importLoc);
+    std::shared_ptr<Module> loadModule(const std::string& canonicalPath, const std::string& logicalName, SourceLocation importLoc, bool isEntry = false);
     bool checkCyclesAndOrder();
 
     SourceManager& sm_;
@@ -78,6 +78,7 @@ private:
     std::shared_ptr<Module> entryModule_;
     std::unordered_map<std::string, std::shared_ptr<Module>> modulesByPath_;
     std::unordered_map<std::string, std::shared_ptr<Module>> modulesByName_;
+    std::unordered_map<std::string, std::string> resolvedPathCache_;
     std::vector<std::shared_ptr<Module>> topologicalOrder_;
 };
 
