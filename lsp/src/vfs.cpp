@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <filesystem>
 #include <sstream>
 
 namespace tamarin::lsp {
@@ -404,16 +405,36 @@ void Vfs::closeDocument(const std::string& uri) {
     docs_.erase(normalizeUri(uri));
 }
 
+static std::string canonicalNormalizedFileUri(const std::string& uri) {
+    std::string_view sv(uri);
+    if (sv.size() < 7) return "";
+    // Case-insensitive "file://" prefix check
+    if (normalizeUri(uri).rfind("file://", 0) != 0) return "";
+    std::error_code ec;
+    std::filesystem::path raw(uriToPath(uri));
+    auto canon = std::filesystem::weakly_canonical(raw, ec);
+    if (ec || canon.empty()) return "";
+    return normalizeUri(pathToUri(canon.string()));
+}
+
 bool Vfs::hasDocument(const std::string& uri) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return docs_.find(normalizeUri(uri)) != docs_.end();
+    return getDocument(uri).has_value();
 }
 
 std::optional<VfsDocument> Vfs::getDocument(const std::string& uri) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = docs_.find(normalizeUri(uri));
+    std::string norm = normalizeUri(uri);
+    auto it = docs_.find(norm);
     if (it != docs_.end()) {
         return it->second;
+    }
+    std::string canonQuery = canonicalNormalizedFileUri(norm);
+    if (!canonQuery.empty()) {
+        for (const auto& [k, doc] : docs_) {
+            if (canonicalNormalizedFileUri(k) == canonQuery) {
+                return doc;
+            }
+        }
     }
     return std::nullopt;
 }

@@ -1191,6 +1191,10 @@ TAMARIN_TEST(Lsp, MultiFileImportAndVfsOverlay) {
         EXPECT_LT(d.range.start.line, 4);
     }
 
+    // Also verify Vfs::getDocument resolves canonical vs uncanonicalized paths (e.g. Windows 8.3 / Darwin /var symlink)
+    std::string dotdotHelperUri = pathToUri((tempDir / "src" / ".." / "src" / "helper.tmn").string());
+    EXPECT_TRUE(vfs.getDocument(dotdotHelperUri).has_value());
+
     std::filesystem::remove_all(tempDir, ec);
     return true;
 }

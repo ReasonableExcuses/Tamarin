@@ -235,7 +235,16 @@ bool isSameDocumentFile(std::string_view diagFilename, const std::string& mainPa
                         const std::string& normTargetUri) {
     if (diagFilename.empty()) return true;
     if (diagFilename == mainPath) return true;
-    return normalizeUri(pathToUri(std::string(diagFilename))) == normTargetUri;
+    if (normalizeUri(pathToUri(std::string(diagFilename))) == normTargetUri) {
+        return true;
+    }
+    std::error_code ec1, ec2;
+    auto cDiag = std::filesystem::weakly_canonical(std::filesystem::path(diagFilename), ec1);
+    auto cMain = std::filesystem::weakly_canonical(std::filesystem::path(mainPath), ec2);
+    if (!ec1 && !ec2 && !cDiag.empty() && !cMain.empty()) {
+        return normalizeUri(pathToUri(cDiag.string())) == normalizeUri(pathToUri(cMain.string()));
+    }
+    return false;
 }
 
 } // namespace
