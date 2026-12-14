@@ -44,7 +44,11 @@ public:
 
     static TargetTriple getHost() {
 #if defined(_WIN32)
+#  if defined(_M_ARM64) || defined(__aarch64__)
+        return TargetTriple(Arch::AArch64, Vendor::PC, OS::Windows, Environment::MSVC, "aarch64-pc-windows-msvc");
+#  else
         return TargetTriple(Arch::X86_64, Vendor::PC, OS::Windows, Environment::MSVC, "x86_64-pc-windows-msvc");
+#  endif
 #elif defined(__APPLE__)
 #  if defined(__aarch64__) || defined(__arm64__)
         return TargetTriple(Arch::AArch64, Vendor::Apple, OS::Darwin, Environment::None, "aarch64-apple-darwin");
@@ -88,18 +92,26 @@ public:
             v = Vendor::Apple;
             o = OS::Darwin;
             e = Environment::None;
-        } else if (lowerS.find("windows") != std::string::npos || lowerS.find("win32") != std::string::npos) {
+        } else if (lowerS.find("windows") != std::string::npos || lowerS.find("win32") != std::string::npos ||
+                   lowerS.find("msvc") != std::string::npos || lowerS.find("mingw") != std::string::npos) {
             v = Vendor::PC;
             o = OS::Windows;
-            e = lowerS.find("gnu") != std::string::npos ? Environment::GNU : Environment::MSVC;
+            e = (lowerS.find("gnu") != std::string::npos || lowerS.find("mingw") != std::string::npos) ? Environment::GNU : Environment::MSVC;
         } else if (lowerS.find("linux") != std::string::npos) {
             v = Vendor::Unknown;
             o = OS::Linux;
             e = Environment::GNU;
         }
 
-        if (a == Arch::Unknown) a = Arch::X86_64;
-        if (o == OS::Unknown) o = OS::Windows;
+        if (a == Arch::Unknown) a = getHost().arch();
+        if (o == OS::Unknown && s.find('-') == std::string::npos) {
+            // Bare arch specifier (e.g. "aarch64") inherits host OS and regenerates canonical triple
+            auto hostTriple = getHost();
+            o = hostTriple.os();
+            v = hostTriple.vendor();
+            e = hostTriple.env();
+            s.clear();
+        }
 
         return TargetTriple(a, v, o, e, s);
     }
@@ -133,6 +145,9 @@ public:
 
     [[nodiscard]] std::string llvmDataLayout() const {
         if (isWindows()) {
+            if (isAArch64()) {
+                return "e-m:w-p270:32:32-p271:32:32-p272:64:64-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32";
+            }
             return "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128";
         }
         if (isDarwin()) {
@@ -141,11 +156,8 @@ public:
             }
             return "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128";
         }
-        if (isLinux()) {
-            if (isAArch64()) {
-                return "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128";
-            }
-            return "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128";
+        if (isAArch64()) {
+            return "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128";
         }
         return "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128";
     }

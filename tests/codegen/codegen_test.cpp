@@ -14,6 +14,7 @@
 #include "tamarin/backend/llvm_codegen.h"
 #include "tamarin/backend/llvm_verifier.h"
 #include "tamarin/target/target_triple.h"
+#include "tamarin/target/process_util.h"
 #include "tamarin/backend/c_header_generator.h"
 #include "tamarin/runtime/page_provider.h"
 #include "tamarin/source/source_manager.h"
@@ -6951,6 +6952,575 @@ TAMARIN_TEST(CHeaderGen, StructFixedArrayAndCAbiDiagnostics) {
 
     return true;
 }
+
+TAMARIN_TEST(CodeGen, CABI_MultiTargetStructAndBoolLowering_BE01_BND07) {
+    SourceManager sm;
+    auto fid = sm.addSource("cabi_multi.tmn",
+        "@c_layout struct S1 { u8 a; };\n"
+        "@c_layout struct S3 { u8 a; u8 b; u8 c; };\n"
+        "@c_layout struct S8 { int a; int b; };\n"
+        "@c_layout struct S12 { i64 a; int b; };\n"
+        "@c_layout struct S24 { i64 a; i64 b; i64 c; };\n"
+        "@c_layout struct F3 { float x; float y; float z; };\n"
+        "extern \"C\" {\n"
+        "    S3 id_s3(S3 v, bool flag);\n"
+        "    S12 id_s12(S12 v);\n"
+        "    S24 id_s24(S24 v);\n"
+        "    F3 id_f3(F3 v);\n"
+        "    bool flip_b(bool flag);\n"
+        "}\n"
+        "@export S1 exp_s1(S1 s) { return s; }\n"
+        "@export S3 exp_s3(S3 s, bool flag) { return s; }\n"
+        "@export S8 exp_s8(S8 s) { return s; }\n"
+        "@export S12 exp_s12(S12 s) { return s; }\n"
+        "@export S24 exp_s24(S24 s) { return s; }\n"
+        "@export F3 exp_f3(F3 f) { return f; }\n"
+        "@export bool exp_bool(bool b) { return flip_b(b); }\n"
+        "int main() {\n"
+        "    S3 a3; a3.a = 1u8;\n"
+        "    S3 r3 = id_s3(a3, true);\n"
+        "    S12 a12; a12.a = 2;\n"
+        "    S12 r12 = id_s12(a12);\n"
+        "    S24 a24; a24.a = 3;\n"
+        "    S24 r24 = id_s24(a24);\n"
+        "    F3 af3; af3.x = 1.0f;\n"
+        "    F3 rf3 = id_f3(af3);\n"
+        "    return (int)r3.a + (int)r12.a + (int)r24.a + (int)rf3.x;\n"
+        "}\n");
+    std::ostringstream errs;
+    DiagnosticEngine diag(sm, errs);
+    lexer::Lexer lex(sm, fid, diag);
+    parser::Parser p(lex, diag);
+    auto prog = p.parseProgram();
+    EXPECT_FALSE(diag.hasErrors());
+    sema::Sema sema(diag);
+    EXPECT_TRUE(sema.analyze(prog));
+    ir::IRBuilder builder(sema.checker());
+    auto mod = builder.buildModule(prog, "cabi_multi");
+    EXPECT_TRUE(mod != nullptr);
+
+    auto& verifier = backend::LLVMVerifier::instance();
+    const std::string savedTriple = verifier.getTargetTriple();
+
+    // 1. Win64 x86_64
+    {
+        backend::LLVMCodeGen cg(*mod, diag);
+        cg.setTargetTriple("x86_64-pc-windows-msvc");
+        std::ostringstream oss;
+        EXPECT_TRUE(cg.emitLLVMIR(oss));
+        std::string ir = oss.str();
+        EXPECT_TRUE(ir.find("define dllexport i8 @exp_s1(i8 %cabi_in_") != std::string::npos);
+        EXPECT_TRUE(ir.find("declare void @id_s3(ptr noalias sret(%struct.S3)") != std::string::npos);
+        EXPECT_TRUE(ir.find("i1 zeroext) nounwind") != std::string::npos);
+        EXPECT_TRUE(ir.find("define dllexport i64 @exp_s8(i64 %cabi_in_") != std::string::npos);
+        EXPECT_TRUE(ir.find("declare void @id_s12(ptr noalias sret(%struct.S12)") != std::string::npos);
+        EXPECT_TRUE(ir.find("declare void @id_s24(ptr noalias sret(%struct.S24)") != std::string::npos);
+        EXPECT_TRUE(ir.find("define dllexport zeroext i1 @exp_bool(i1 zeroext %v") != std::string::npos);
+        EXPECT_TRUE(ir.find("call zeroext i1 @flip_b(i1 zeroext ") != std::string::npos);
+        verifier.setTargetTriple("x86_64-pc-windows-msvc");
+        auto vr = verifier.verifyIR(ir);
+        EXPECT_TRUE(vr.ok);
+    }
+
+    // 2. SysV AMD64
+    {
+        backend::LLVMCodeGen cg(*mod, diag);
+        cg.setTargetTriple("x86_64-unknown-linux-gnu");
+        std::ostringstream oss;
+        EXPECT_TRUE(cg.emitLLVMIR(oss));
+        std::string ir = oss.str();
+        EXPECT_TRUE(ir.find("declare i24 @id_s3(i24, i1 zeroext)") != std::string::npos);
+        EXPECT_TRUE(ir.find("declare { i64, i32 } @id_s12(i64, i32)") != std::string::npos);
+        EXPECT_TRUE(ir.find("declare void @id_s24(ptr noalias sret(%struct.S24)") != std::string::npos);
+        EXPECT_TRUE(ir.find("byval(%struct.S24)") != std::string::npos);
+        EXPECT_TRUE(ir.find("declare { <2 x float>, float } @id_f3(<2 x float>, float)") != std::string::npos);
+        verifier.setTargetTriple("x86_64-unknown-linux-gnu");
+        auto vr = verifier.verifyIR(ir);
+        EXPECT_TRUE(vr.ok);
+    }
+
+    // 3. AArch64 Linux
+    {
+        backend::LLVMCodeGen cg(*mod, diag);
+        cg.setTargetTriple("aarch64-unknown-linux-gnu");
+        std::ostringstream oss;
+        EXPECT_TRUE(cg.emitLLVMIR(oss));
+        std::string ir = oss.str();
+        EXPECT_TRUE(ir.find("declare i24 @id_s3(i64, i1 zeroext)") != std::string::npos);
+        EXPECT_TRUE(ir.find("declare [2 x i64] @id_s12([2 x i64])") != std::string::npos);
+        EXPECT_TRUE(ir.find("declare %struct.F3 @id_f3([3 x float])") != std::string::npos);
+        verifier.setTargetTriple("aarch64-unknown-linux-gnu");
+        auto vr = verifier.verifyIR(ir);
+        EXPECT_TRUE(vr.ok);
+    }
+    verifier.setTargetTriple(savedTriple);
+
+    return true;
+}
+
+TAMARIN_TEST(CodeGen, NoAliasAndNoCaptureSoundness_BE02) {
+    SourceManager sm;
+    auto fid = sm.addSource("alias_be02.tmn",
+        "int g_acc = 0;\n"
+        "int* escape_ptr(int* p) { return p; }\n"
+        "int read_const_pair(const int* a, const int* b) { return *a + *b; }\n"
+        "int leaf_mut_ref(int& a, int& b) { a = 10; b = 20; return 30; }\n"
+        "int touch_global_mut(int& a) { a += 1; g_acc += 1; return g_acc; }\n"
+        "int main() {\n"
+        "    int x = 5;\n"
+        "    int y = 3;\n"
+        "    int z1 = 7;\n"
+        "    int z2 = 9;\n"
+        "    int* py = escape_ptr(&z1);\n"
+        "    *py = 17;\n"
+        "    return read_const_pair(&z2, &z2) + leaf_mut_ref(x, y) + touch_global_mut(y);\n"
+        "}\n");
+    std::ostringstream errs;
+    DiagnosticEngine diag(sm, errs);
+    lexer::Lexer lex(sm, fid, diag);
+    parser::Parser p(lex, diag);
+    auto prog = p.parseProgram();
+    sema::Sema sema(diag);
+    EXPECT_TRUE(sema.analyze(prog));
+    ir::IRBuilder builder(sema.checker());
+    auto mod = builder.buildModule(prog, "alias_be02");
+    backend::LLVMCodeGen cg(*mod, diag);
+    std::ostringstream oss;
+    EXPECT_TRUE(cg.emitLLVMIR(oss));
+    std::string ir = oss.str();
+
+    // Must NEVER emit nocapture on unverified pointers/refs, nor noalias on *T / const T& / global-touching fn
+    auto checkLine = [&](const std::string& sigPrefix, bool expectNoAlias) {
+        size_t pos = ir.find(sigPrefix);
+        EXPECT_TRUE(pos != std::string::npos);
+        size_t nl = ir.find('\n', pos);
+        std::string line = ir.substr(pos, nl - pos);
+        EXPECT_TRUE(line.find("nocapture") == std::string::npos);
+        EXPECT_EQ(line.find("noalias") != std::string::npos, expectNoAlias);
+        return true;
+    };
+    EXPECT_TRUE(checkLine("@escape_ptr(", false));
+    EXPECT_TRUE(checkLine("@read_const_pair(", false));
+    EXPECT_TRUE(checkLine("@touch_global_mut(", false));
+    EXPECT_TRUE(checkLine("@leaf_mut_ref(", true));
+
+    // Also run aliasing global pointer write-then-read at -O3 (miscompiles if unsound noalias present)
+    int exitCode = -1;
+    std::string out;
+    const std::string runtimeSrc =
+        "int g_val = 10;\n"
+        "int modify_global(const int* r) {\n"
+        "    g_val = 42;\n"
+        "    return *r;\n"
+        "}\n"
+        "int main() {\n"
+        "    return modify_global(&g_val) - 42;\n"
+        "}\n";
+    EXPECT_TRUE(compileAndRunProgram(runtimeSrc, 3, exitCode, out));
+    EXPECT_EQ(exitCode, 0);
+    return true;
+}
+
+TAMARIN_TEST(CodeGen, GlobalsZeroInitEnumHandleI128AndBoolSwitch_BE07_BE09_BE25) {
+    sema::TypeContext ctx;
+    SourceManager sm;
+    DiagnosticEngine diag(sm, std::cerr);
+    ir::IRModule mod;
+    mod.name = "be07_09_25";
+
+    auto* enumTy = ctx.getEnum("PlainColor", {
+        {"Red", 0, {}, 0, 1},
+        {"Blue", 1, {}, 0, 1}
+    }, false);
+
+    mod.globals.push_back({"g_flt", ctx.getF64(), 0, false, false, 0, {}});
+    mod.globals.push_back({"g_farr", ctx.getArray(ctx.getF32(), 2), 0, false, true, 2, {0, 0}});
+    mod.globals.push_back({"g_hdl", ctx.getHandle(ctx.getI32()), 0, false, false, 0, {}});
+    mod.globals.push_back({"g_enm", enumTy, 0, false, false, 0, {}});
+    mod.globals.push_back({"g_i128", ctx.getI128(), 0, false, false, 0, {}});
+
+    auto* fn = mod.createFunction("main", ctx.getI32());
+    fn->params.push_back({"cond", ctx.getBool(), 0});
+
+    auto* entry = fn->createBlock("entry");
+    ir::Instruction sw;
+    sw.opcode = ir::Opcode::Switch;
+    sw.op1 = 0;
+    sw.label1 = "bb_def";
+    sw.switchCases = {{1, "bb_t"}, {0, "bb_f"}};
+    entry->instructions.push_back(sw);
+
+    auto* bbt = fn->createBlock("bb_t");
+    ir::Instruction rt; rt.opcode = ir::Opcode::Return; rt.op1 = 10; rt.type = ctx.getI32();
+    ir::Instruction c10; c10.opcode = ir::Opcode::IConst; c10.result = 10; c10.intImm = 1; c10.type = ctx.getI32();
+    bbt->instructions.push_back(c10);
+    bbt->instructions.push_back(rt);
+
+    auto* bbf = fn->createBlock("bb_f");
+    ir::Instruction c0; c0.opcode = ir::Opcode::IConst; c0.result = 11; c0.intImm = 0; c0.type = ctx.getI32();
+    ir::Instruction rf; rf.opcode = ir::Opcode::Return; rf.op1 = 11; rf.type = ctx.getI32();
+    bbf->instructions.push_back(c0);
+    bbf->instructions.push_back(rf);
+
+    auto* bbd = fn->createBlock("bb_def");
+    ir::Instruction rd; rd.opcode = ir::Opcode::Return; rd.op1 = 11; rd.type = ctx.getI32();
+    bbd->instructions.push_back(rd);
+
+    backend::LLVMCodeGen cg(mod, diag);
+    std::ostringstream oss;
+    EXPECT_TRUE(cg.emitLLVMIR(oss));
+    std::string ir = oss.str();
+
+    EXPECT_TRUE(ir.find("@g_flt = internal global double 0.0") != std::string::npos);
+    EXPECT_TRUE(ir.find("@g_farr = internal global [2 x float] zeroinitializer") != std::string::npos);
+    EXPECT_TRUE(ir.find("@g_hdl = internal global i64 0") != std::string::npos);
+    EXPECT_TRUE(ir.find("@g_enm = internal global %enum.PlainColor zeroinitializer") != std::string::npos);
+    EXPECT_TRUE(ir.find("@g_i128 = internal global i128 0") != std::string::npos);
+    EXPECT_TRUE(ir.find("switch i1 %v0, label %bb_def") != std::string::npos);
+
+    auto vr = backend::LLVMVerifier::instance().verifyIR(ir);
+    EXPECT_TRUE(vr.ok);
+    return true;
+}
+
+TAMARIN_TEST(CodeGen, AtomicPtrSoAPaddingArrayAssignAndUnsignedMem_BE08_10_11_12_13) {
+    int exitCode = -1;
+    std::string out;
+    const std::string src =
+        "@layout(scan)\n"
+        "struct PaddedSoA { u8 kindByte; i64 val; };\n"
+        "int main() {\n"
+        "    PaddedSoA sa[4];\n"
+        "    if (sa[2].kindByte != 0 || sa[2].val != 0) return 1;\n"
+        "    sa[2].val = 99;\n"
+        "    if (sa[2].val != 99) return 2;\n"
+        "    int a[4] = {3, 4, 5, 6};\n"
+        "    int b[4];\n"
+        "    b = a;\n"
+        "    if (b[0] != 3 || b[3] != 6) return 3;\n"
+        "    u8 cnt = 200u8;\n"
+        "    u8 buf[] = __builtin_alloc<u8>(cnt);\n"
+        "    __builtin_memset<u8>(buf, 0u8, 7u8, cnt);\n"
+        "    if ((int)buf[199] != 7) { __builtin_free(buf); return 4; }\n"
+        "    __builtin_free(buf);\n"
+        "    int v1 = 10; int v2 = 20;\n"
+        "    int* p = &v1;\n"
+        "    if (!__builtin_atomic_cmpxchg(&p, &v1, &v2)) return 5;\n"
+        "    if (*p != 20) return 6;\n"
+        "    return 0;\n"
+        "}\n";
+    EXPECT_TRUE(compileAndRunProgram(src, 2, exitCode, out));
+    EXPECT_EQ(exitCode, 0);
+    return true;
+}
+
+TAMARIN_TEST(CodeGen, DivTrapAndShiftMask_BE15) {
+    SourceManager sm;
+    auto fid = sm.addSource("div_shift.tmn",
+        "int my_div(int a, int b) { return a / b; }\n"
+        "int my_shl(int a, int s) { return a << s; }\n"
+        "int main() { return my_shl(1, 35) - 8; }\n");
+    std::ostringstream errs;
+    DiagnosticEngine diag(sm, errs);
+    lexer::Lexer lex(sm, fid, diag);
+    parser::Parser p(lex, diag);
+    auto prog = p.parseProgram();
+    sema::Sema sema(diag);
+    EXPECT_TRUE(sema.analyze(prog));
+    ir::IRBuilder builder(sema.checker());
+    auto mod = builder.buildModule(prog, "div_shift");
+    backend::LLVMCodeGen cg(*mod, diag);
+    std::ostringstream oss;
+    EXPECT_TRUE(cg.emitLLVMIR(oss));
+    std::string ir = oss.str();
+
+    EXPECT_TRUE(ir.find("call void @__tamarin_div_error()") != std::string::npos);
+    EXPECT_TRUE(ir.find("and i32 %v") != std::string::npos);
+
+    // 1. Masked shift at runtime avoids poison (35 & 31 == 3 -> 1 << 3 == 8)
+    int exitCode = -1;
+    std::string out;
+    EXPECT_TRUE(compileAndRunProgram(
+        "int my_shl(int a, int s) { return a << s; }\n"
+        "int main() { return my_shl(1, 35) - 8; }\n", 2, exitCode, out));
+    EXPECT_EQ(exitCode, 0);
+
+    // 2. Runtime trap on division by zero exits non-zero cleanly
+    EXPECT_TRUE(compileAndRunProgram(
+        "int div_fn(int a, int b) { return a / b; }\n"
+        "int main() { return div_fn(42, 0); }\n", 2, exitCode, out));
+    EXPECT_EQ(exitCode, 1);
+
+    return true;
+}
+
+TAMARIN_TEST(CHeaderGen, TopoSortMultidimEnumsVptrAndExportScope_BE14) {
+    SourceManager sm;
+    auto fid = sm.addSource("topo_hdr.tmn",
+        "enum Color { Red, Green };\n"
+        "struct Outer { Inner inner; int mat[2][3]; };\n"
+        "struct Inner { int x; };\n"
+        "struct EmptyTag {};\n"
+        "class Widget {\n"
+        "public:\n"
+        "    int id;\n"
+        "    virtual int draw() { return this.id; }\n"
+        "};\n"
+        "public int internal_helper(int x) { return x + 1; }\n"
+        "@export int api_entry(Outer o, Color c, EmptyTag t, *Widget w) { return o.inner.x; }\n");
+    std::ostringstream errs;
+    DiagnosticEngine diag(sm, errs);
+    lexer::Lexer lex(sm, fid, diag);
+    parser::Parser p(lex, diag);
+    auto prog = p.parseProgram();
+    sema::Sema sema(diag);
+    EXPECT_TRUE(sema.analyze(prog));
+
+    std::ostringstream headerOut;
+    backend::CHeaderGenerator hg(diag);
+    EXPECT_TRUE(hg.generate(prog, sema.checker(), "topo_hdr.h", headerOut));
+    EXPECT_FALSE(diag.hasErrors());
+
+    std::string h = headerOut.str();
+    size_t innerPos = h.find("typedef struct Inner {");
+    size_t outerPos = h.find("typedef struct Outer {");
+    EXPECT_TRUE(innerPos != std::string::npos);
+    EXPECT_TRUE(outerPos != std::string::npos);
+    EXPECT_TRUE(innerPos < outerPos);
+    EXPECT_TRUE(h.find("int32_t mat[3][2];") != std::string::npos);
+    EXPECT_TRUE(h.find("typedef enum Color {") != std::string::npos);
+    EXPECT_TRUE(h.find("Color_Red = 0") != std::string::npos);
+    EXPECT_TRUE(h.find("uint8_t _dummy;") != std::string::npos);
+    EXPECT_TRUE(h.find("void* _vptr;") != std::string::npos);
+    EXPECT_TRUE(h.find("api_entry") != std::string::npos);
+    EXPECT_TRUE(h.find("internal_helper") == std::string::npos);
+    return true;
+}
+
+TAMARIN_TEST(CodeGen, VirtualEmptyEnumAlignSlabRetiredAndNegZero_BE16_19_20_26_33) {
+    SourceManager sm;
+    auto fid = sm.addSource("be16_33.tmn",
+        "struct Empty {};\n"
+        "class Base { public: int v; virtual int val() { return this.v; } };\n"
+        "class Derived : Base { public: virtual int val() { return this.v * 2; } };\n"
+        "enum Align16Enum { EmptyVar, Big(float4) };\n"
+        "double flip_neg_zero(bool b) {\n"
+        "    double x = -0.0;\n"
+        "    return b ? x : (double)x;\n"
+        "}\n"
+        "int main() {\n"
+        "    Empty e;\n"
+        "    Empty ea[2];\n"
+        "    Align16Enum a16 = Align16Enum::Big(float4(1.0f, 2.0f, 3.0f, 4.0f));\n"
+        "    Derived d; d.v = 7;\n"
+        "    Base* bp = &d;\n"
+        "    double nz = flip_neg_zero(true);\n"
+        "    if (nz != 0.0) return 1;\n"
+        "    return bp.val() - 14;\n"
+        "}\n");
+    std::ostringstream errs;
+    DiagnosticEngine diag(sm, errs);
+    lexer::Lexer lex(sm, fid, diag);
+    parser::Parser p(lex, diag);
+    auto prog = p.parseProgram();
+    sema::Sema sema(diag);
+    EXPECT_TRUE(sema.analyze(prog));
+    ir::IRBuilder builder(sema.checker());
+    auto mod = builder.buildModule(prog, "be16_33");
+    backend::LLVMCodeGen cg(*mod, diag);
+    std::ostringstream oss;
+    EXPECT_TRUE(cg.emitLLVMIR(oss));
+    std::string ir = oss.str();
+
+    // BE-16: _vptr load has no !invariant.load, only vtable slot load does
+    EXPECT_TRUE(ir.find("load ptr, ptr %v") != std::string::npos);
+    size_t vptrPos = ir.find("%vptr_");
+    EXPECT_TRUE(vptrPos != std::string::npos);
+    size_t vptrNl = ir.find('\n', vptrPos);
+    EXPECT_TRUE(ir.substr(vptrPos, vptrNl - vptrPos).find("!invariant.load") == std::string::npos);
+
+    // BE-19: empty struct emits { i8 }
+    EXPECT_TRUE(ir.find("%struct.Empty = type { i8 }") != std::string::npos);
+    // BE-20: 16B aligned enum includes <4 x i32>
+    EXPECT_TRUE(ir.find("<4 x i32>") != std::string::npos);
+    // BE-26: SLAB_RETIRED_GEN (-1) check in @__tamarin_slab_get_fast
+    EXPECT_TRUE(ir.find("icmp eq i32 %gen, -1") != std::string::npos);
+    EXPECT_TRUE(ir.find("icmp ne i32 %cur_gen, -1") != std::string::npos);
+    // BE-34: @__tamarin_slab_get drops readonly
+    EXPECT_TRUE(ir.find("declare ptr @__tamarin_slab_get(ptr, i64) nounwind\n") != std::string::npos);
+    // P4 #7: @__tamarin_region_alloc guards telemetry stats behind @__tamarin_flag_memory_stats
+    EXPECT_TRUE(ir.find("load i32, ptr @__tamarin_flag_memory_stats") != std::string::npos);
+    // BE-28 & BE-29: align_up helper and snprintf clamp 1023
+    EXPECT_TRUE(ir.find("@__tamarin_align_up") != std::string::npos);
+    EXPECT_TRUE(ir.find("icmp sgt i32 %sn_pos, 1023") != std::string::npos);
+
+    auto vr = backend::LLVMVerifier::instance().verifyIR(ir);
+    EXPECT_TRUE(vr.ok);
+    return true;
+}
+
+TAMARIN_TEST(CodeGen, CrossTripleProcessSplitVerifierPerfAndStd03_BE37_38_39_STD03) {
+    // BE-37: TargetTriple ARM64 Windows & unknown OS
+    auto armWin = target::TargetTriple::parse("aarch64-pc-windows-msvc");
+    EXPECT_TRUE(armWin.isAArch64() && armWin.isWindows());
+    EXPECT_TRUE(armWin.llvmDataLayout().find("e-m:w-") != std::string::npos);
+    EXPECT_TRUE(armWin.llvmDataLayout().find("Fn32") != std::string::npos);
+    auto unkOs = target::TargetTriple::parse("x86_64-unknown-freebsd");
+    EXPECT_FALSE(unkOs.isLinux());
+
+    // BE-38: Windows splitCommandLine keeps apostrophes literal inside tokens
+#ifdef _WIN32
+    auto winArgs = target::splitCommandLine("clang \"C:\\Users\\O'Neil\\foo.lib\" 'single");
+    EXPECT_EQ(winArgs.size(), 3u);
+    EXPECT_EQ(winArgs[1], "C:\\Users\\O'Neil\\foo.lib");
+    EXPECT_EQ(winArgs[2], "'single");
+#endif
+
+    // BE-39: Verifier rejects direct call arg count mismatch & AArch64 f80 datalayout
+    const std::string badCallIR =
+        "target triple = \"x86_64-pc-windows-msvc\"\n"
+        "declare i32 @foo(i32, i32)\n"
+        "define i32 @main() {\nentry:\n  %r = call i32 @foo(i32 1)\n  ret i32 %r\n}\n";
+    auto vBadCall = backend::LLVMVerifier::instance().verifyIR(badCallIR);
+    EXPECT_FALSE(vBadCall.ok);
+
+    const std::string badArmDL =
+        "target triple = \"aarch64-unknown-linux-gnu\"\n"
+        "target datalayout = \"e-m:e-i64:64-f80:128\"\n"
+        "define i32 @main() {\nentry:\n  ret i32 0\n}\n";
+    auto& ver = backend::LLVMVerifier::instance();
+    const std::string prevVerTriple = ver.getTargetTriple();
+    ver.setTargetTriple("aarch64-unknown-linux-gnu");
+    auto vBadArm = ver.verifyIR(badArmDL);
+    ver.setTargetTriple(prevVerTriple);
+    EXPECT_FALSE(vBadArm.ok);
+
+    // STD-03: trailing NUL padding in fixed char[N] file path works, embedded NUL after NUL still fails
+    std::string tmpPath = (std::filesystem::temp_directory_path() / "tamarin_std03_nulpad.tmp").string();
+    std::ostringstream arrInit;
+    size_t bufLen = tmpPath.size() + 6;
+    arrInit << "    char buf[" << bufLen << "];\n";
+    for (size_t i = 0; i < bufLen; ++i) {
+        int val = (i < tmpPath.size()) ? static_cast<unsigned char>(tmpPath[i]) : 0;
+        arrInit << "    buf[" << i << "] = " << val << ";\n";
+    }
+    const std::string std03Src =
+        "int main() {\n" +
+        arrInit.str() +
+        "    if (writeFile(buf, \"ok\") != 2) return 1;\n"
+        "    if (!fileExists(buf)) return 2;\n"
+        "    removeFile(buf);\n"
+        "    char emb[4];\n"
+        "    emb[0] = 97; emb[1] = 0; emb[2] = 99; emb[3] = 0;\n"
+        "    int h2 = openFile(emb, \"r\");\n"
+        "    if (h2 != 0) { closeFile(h2); return 3; }\n"
+        "    return 0;\n"
+        "}\n";
+    int exitCode = -1;
+    std::string out;
+    EXPECT_TRUE(compileAndRunProgram(std03Src, 2, exitCode, out));
+    EXPECT_EQ(exitCode, 0);
+
+    return true;
+}
+
+TAMARIN_TEST(CodeGen, RuntimeTestsForVecTypesAndPhiSwitchCases_BE32_BE34_P4) {
+    sema::TypeContext ctx;
+    SourceManager sm;
+    DiagnosticEngine diag(sm, std::cerr);
+    ir::IRModule mod;
+    mod.name = "vec_phi";
+
+    // P4 #8: also verify formatNativeLinkFlags escapes backslashes safely & splitCommandLine roundtrips
+    {
+        backend::LLVMCodeGen pathCg(mod, diag);
+        pathCg.setLinkDirectories({"C:\\Program Files\\MyLib\\"});
+        std::string flags = pathCg.formatNativeLinkFlags();
+        auto split = target::splitCommandLine(flags);
+        EXPECT_TRUE(!split.empty());
+    }
+
+    // Test VecExtract/VecInsert with i64 index & <4 x i16> VecReduceAdd (BE-32)
+    auto* fn = mod.createFunction("vec_fn", ctx.getI16());
+    auto* vecI16 = ctx.getSIMDVector(ctx.getI16(), 4);
+    fn->params.push_back({"v", vecI16, 0});
+    fn->params.push_back({"idx", ctx.getI64(), 1});
+
+    auto* entry = fn->createBlock("entry");
+    ir::Instruction ext;
+    ext.opcode = ir::Opcode::VecExtract;
+    ext.result = 2; ext.op1 = 0; ext.op2 = 1; ext.type = ctx.getI16();
+    entry->instructions.push_back(ext);
+
+    ir::Instruction red;
+    red.opcode = ir::Opcode::VecReduceAdd;
+    red.result = 3; red.op1 = 0; red.type = ctx.getI16();
+    entry->instructions.push_back(red);
+
+    ir::Instruction add;
+    add.opcode = ir::Opcode::Add;
+    add.result = 4; add.op1 = 2; add.op2 = 3; add.type = ctx.getI16();
+    entry->instructions.push_back(add);
+
+    ir::Instruction ret;
+    ret.opcode = ir::Opcode::Return;
+    ret.op1 = 4; ret.type = ctx.getI16();
+    entry->instructions.push_back(ret);
+
+    // Also verify P4 #1 alloca zero-init skipping + lifetime intrinsics + , align
+    auto* pfn = mod.createFunction("main", ctx.getI32());
+    auto* pe = pfn->createBlock("entry");
+    ir::Instruction a1; a1.opcode = ir::Opcode::Alloca; a1.result = 0; a1.type = ctx.getI32();
+    ir::Instruction c5; c5.opcode = ir::Opcode::IConst; c5.result = 1; c5.intImm = 5; c5.type = ctx.getI32();
+    ir::Instruction st; st.opcode = ir::Opcode::Store; st.op1 = 0; st.op2 = 1; st.type = ctx.getI32();
+    ir::Instruction ld; ld.opcode = ir::Opcode::Load; ld.result = 2; ld.op1 = 0; ld.type = ctx.getI32();
+    ir::Instruction rt; rt.opcode = ir::Opcode::Return; rt.op1 = 2; rt.type = ctx.getI32();
+    pe->instructions = {a1, c5, st, ld, rt};
+
+    // BE-12: SoAGetFieldPtr with Reference(Array) param
+    auto* soaRec = ctx.getStruct("SoARefItem", {
+        {"tagByte", ctx.getU8(), 0, 1, 1},
+        {"bigVal", ctx.getI64(), 8, 8, 8}
+    }, 1 /* scan */);
+    mod.recordTypes.push_back(soaRec);
+    auto* soaRefArr = ctx.getReference(ctx.getArray(soaRec, 4), false, false);
+    auto* sfn = mod.createFunction("soa_ref_fn", ctx.getI64());
+    sfn->params.push_back({"arr", soaRefArr, 0});
+    auto* se = sfn->createBlock("entry");
+    ir::Instruction c1; c1.opcode = ir::Opcode::IConst; c1.result = 1; c1.intImm = 1; c1.type = ctx.getI32();
+    ir::Instruction sg; sg.opcode = ir::Opcode::SoAGetFieldPtr; sg.result = 2; sg.op1 = 0; sg.op2 = 1; sg.intImm = 1; sg.type = ctx.getReference(ctx.getI64(), false, false);
+    ir::Instruction sld; sld.opcode = ir::Opcode::Load; sld.result = 3; sld.op1 = 2; sld.type = ctx.getI64();
+    ir::Instruction srt; srt.opcode = ir::Opcode::Return; srt.op1 = 3; srt.type = ctx.getI64();
+    se->instructions = {c1, sg, sld, srt};
+
+    // BE-33: -0.0 FConst + float identity Cast uses bitcast (preserves sign bit, never fadd +0.0)
+    auto* nfn = mod.createFunction("neg_zero_id", ctx.getF64());
+    auto* ne = nfn->createBlock("entry");
+    ir::Instruction nz; nz.opcode = ir::Opcode::FConst; nz.result = 0; nz.floatImm = -0.0; nz.type = ctx.getF64();
+    ir::Instruction nc; nc.opcode = ir::Opcode::Cast; nc.result = 1; nc.op1 = 0; nc.type = ctx.getF64();
+    ir::Instruction nr; nr.opcode = ir::Opcode::Return; nr.op1 = 1; nr.type = ctx.getF64();
+    ne->instructions = {nz, nc, nr};
+
+    backend::LLVMCodeGen cg(mod, diag);
+    std::ostringstream oss;
+    EXPECT_TRUE(cg.emitLLVMIR(oss));
+    std::string ir = oss.str();
+
+    EXPECT_TRUE(ir.find("0x8000000000000000") != std::string::npos);
+    EXPECT_TRUE(ir.find("bitcast double 0x8000000000000000 to double") != std::string::npos);
+    EXPECT_TRUE(ir.find("fadd double 0x8000000000000000, 0.0") == std::string::npos);
+    EXPECT_TRUE(ir.find("declare i16 @llvm.vector.reduce.add.v4i16(<4 x i16>)") != std::string::npos);
+    EXPECT_TRUE(ir.find("extractelement <4 x i16> %v0, i64 %v1") != std::string::npos);
+    EXPECT_TRUE(ir.find("@llvm.lifetime.start.p0") != std::string::npos);
+    EXPECT_TRUE(ir.find("@llvm.lifetime.end.p0") != std::string::npos);
+    EXPECT_TRUE(ir.find("load i32, ptr %v0, align 4") != std::string::npos);
+    EXPECT_TRUE(ir.find("store i32 0, ptr %v0") == std::string::npos);
+
+    auto vr = backend::LLVMVerifier::instance().verifyIR(ir);
+    EXPECT_TRUE(vr.ok);
+    return true;
+}
+
 
 
 

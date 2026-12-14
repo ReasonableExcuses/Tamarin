@@ -41,6 +41,19 @@ inline std::vector<std::string> splitCommandLine(std::string_view cmd) {
             continue;
         }
 
+        // Inside POSIX single quotes, backslashes and double quotes are literal
+        if (inQuotes && quoteChar == '\'') {
+            if (cmd[i] == '\'') {
+                inQuotes = false;
+                quoteChar = 0;
+            } else {
+                current += cmd[i];
+            }
+            hasToken = true;
+            ++i;
+            continue;
+        }
+
         // Count backslashes
         size_t backslashes = 0;
         while (i < cmd.size() && cmd[i] == '\\') {
@@ -48,7 +61,12 @@ inline std::vector<std::string> splitCommandLine(std::string_view cmd) {
             i++;
         }
 
-        if (i < cmd.size() && (cmd[i] == '"' || (cmd[i] == '\'' && (!inQuotes || quoteChar == '\'')))) {
+#ifdef _WIN32
+        const bool isQuoteDelim = (i < cmd.size() && cmd[i] == '"');
+#else
+        const bool isQuoteDelim = (i < cmd.size() && (cmd[i] == '"' || (cmd[i] == '\'' && !inQuotes)));
+#endif
+        if (isQuoteDelim) {
             char q = cmd[i];
             current.append(backslashes / 2, '\\');
             if (backslashes % 2 == 1) {
@@ -242,8 +260,15 @@ inline std::string runProcessWithCapture(const std::vector<std::string>& args, i
     std::string output;
     char buf[1024];
     ssize_t n;
-    while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
-        output.append(buf, static_cast<size_t>(n));
+    for (;;) {
+        n = read(pipefd[0], buf, sizeof(buf));
+        if (n > 0) {
+            output.append(buf, static_cast<size_t>(n));
+        } else if (n == 0) {
+            break;
+        } else if (errno != EINTR) {
+            break;
+        }
     }
     close(pipefd[0]);
 

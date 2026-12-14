@@ -11,12 +11,16 @@
 #include <windows.h>
 #endif
 
+#include <algorithm>
+#include <cctype>
+#include <charconv>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iomanip>
+#include <set>
 #include <sstream>
 #include <unordered_set>
 #include <vector>
@@ -58,10 +62,6 @@ static std::filesystem::path getCurrentExecutableDir() {
     }
 #endif
     return std::filesystem::current_path();
-}
-
-static int runSystemCommand(const std::string& cmd) {
-    return tamarin::target::executeCommand(cmd);
 }
 
 static std::string findRuntimeLibrary(bool isStatic = false) {
@@ -162,6 +162,7 @@ LLVMCodeGen::LLVMCodeGen(const ir::IRModule& module, DiagnosticEngine& diag, std
 void LLVMCodeGen::setClangPath(std::string path) {
     if (!path.empty()) {
         clangPath_ = std::move(path);
+        cachedClangMajorVersion_ = -1;
     }
 }
 
@@ -180,7 +181,7 @@ std::string LLVMCodeGen::formatOperand(ir::ValueId id, const sema::Type* ty) con
     }
     auto it = intConstants_.find(id);
     if (it != intConstants_.end()) {
-        if (ty && (ty->isReference() || isPointerValue_.count(id)) && it->second == 0) {
+        if (ty && (ty->isReference() || ty->isPointer() || ty->isTask() || isPointerValue_.count(id)) && it->second == 0) {
             return "null";
         }
         return std::to_string(it->second);
@@ -188,9 +189,6 @@ std::string LLVMCodeGen::formatOperand(ir::ValueId id, const sema::Type* ty) con
     auto fIt = floatConstants_.find(id);
     if (fIt != floatConstants_.end()) {
         double d = fIt->second;
-        if (d == 0.0) {
-            return "0.0";
-        }
         auto vTy = getValueType(id);
         const sema::Type* actualTy = ty ? ty : vTy;
         if (actualTy && actualTy->isFloat() && actualTy->kind == sema::TypeKind::F32) {
@@ -198,6 +196,9 @@ std::string LLVMCodeGen::formatOperand(ir::ValueId id, const sema::Type* ty) con
         }
         uint64_t bits = 0;
         std::memcpy(&bits, &d, sizeof(bits));
+        if (bits == 0) {
+            return "0.0";
+        }
         char buf[32];
         std::snprintf(buf, sizeof(buf), "0x%016llX", static_cast<unsigned long long>(bits));
         return std::string(buf);
@@ -258,6 +259,8 @@ std::string LLVMCodeGen::llvmType(const sema::Type* ty) const {
         case sema::TypeKind::U64:
         case sema::TypeKind::Usize:
         case sema::TypeKind::Isize:    return "i64";
+        case sema::TypeKind::I128:
+        case sema::TypeKind::U128:     return "i128";
         case sema::TypeKind::F32:      return "float";
         case sema::TypeKind::F64:      return "double";
         case sema::TypeKind::Struct:
@@ -294,7 +297,7 @@ std::string LLVMCodeGen::llvmType(const sema::Type* ty) const {
             return "%__tamarin_slab";
         case sema::TypeKind::SIMDVector: {
             uint32_t w = ty->vectorWidth > 0 ? ty->vectorWidth : 4;
-            std::string elem = (ty->elementType && ty->elementType->isFloat()) ? "float" : "i32";
+            std::string elem = ty->elementType ? llvmType(ty->elementType) : "i32";
             return "<" + std::to_string(w) + " x " + elem + ">";
         }
         default:
@@ -356,17 +359,24 @@ void LLVMCodeGen::emitHeader(std::ostream& os) {
             emitStruct(f.type);
         }
 
-        os << "%struct." << ty->structName << " = type { ";
-        for (size_t i = 0; i < ty->structFields.size(); ++i) {
-            if (i > 0) os << ", ";
-            os << llvmType(ty->structFields[i].type);
+        if (ty->structFields.empty()) {
+            os << "%struct." << ty->structName << " = type { i8 }\n";
+        } else {
+            os << "%struct." << ty->structName << " = type { ";
+            for (size_t i = 0; i < ty->structFields.size(); ++i) {
+                if (i > 0) os << ", ";
+                os << llvmType(ty->structFields[i].type);
+            }
+            os << " }\n";
         }
-        os << " }\n";
     };
 
-    // First emit all record types in module_.recordTypes
+    // First emit all record types in module_.recordTypes and globals/functions
     for (const auto* recTy : module_.recordTypes) {
         emitStruct(recTy);
+    }
+    for (const auto& g : module_.globals) {
+        if (g.type) emitStruct(g.type);
     }
 
     for (const auto& fn : module_.functions) {
@@ -395,7 +405,17 @@ void LLVMCodeGen::emitHeader(std::ostream& os) {
             os << "%enum." << eName << " = type { i32 }\n";
         } else {
             size_t align = std::max((size_t)4, ty->maxPayloadAlignment);
-            if (align >= 8) {
+            if (align >= 16) {
+                size_t padToVec = align - 4;
+                std::string vecTy = (align >= 64) ? "<16 x i32>" : (align >= 32 ? "<8 x i32>" : "<4 x i32>");
+                size_t vecBytes = (align >= 64) ? 64 : (align >= 32 ? 32 : 16);
+                size_t covered = align + vecBytes;
+                os << "%enum." << eName << " = type { i32, [" << padToVec << " x i8], " << vecTy;
+                if (ty->size() > covered) {
+                    os << ", [" << (ty->size() - covered) << " x i8]";
+                }
+                os << " }\n";
+            } else if (align >= 8) {
                 size_t rem = ty->size() > 8 ? (ty->size() - 8) : 0;
                 if (rem == 0) {
                     os << "%enum." << eName << " = type { i32, i32 }\n";
@@ -436,6 +456,9 @@ void LLVMCodeGen::emitHeader(std::ostream& os) {
 
     for (const auto* enumTy : module_.enumTypes) {
         emitEnumDef(enumTy);
+    }
+    for (const auto& g : module_.globals) {
+        if (g.type) emitEnumDef(g.type);
     }
     for (const auto& fn : module_.functions) {
         if (fn->returnType) emitEnumDef(fn->returnType);
@@ -480,15 +503,25 @@ void LLVMCodeGen::emitHeader(std::ostream& os) {
     // Emit module global variables
     for (const auto& g : module_.globals) {
         if (g.isArray) {
-            std::string elemStr = (g.type && g.type->elementType) ? llvmType(g.type->elementType) : "i32";
+            const sema::Type* elemTy = (g.type && g.type->elementType) ? g.type->elementType : nullptr;
+            std::string elemStr = elemTy ? llvmType(elemTy) : "i32";
             int64_t arrCount = g.arraySize > 0 ? g.arraySize : (g.type ? g.type->arraySize : 0);
             if (arrCount <= 0) arrCount = 1;
-            if (!g.arrayInitializers.empty()) {
+            bool allZeroInit = g.arrayInitializers.empty() ||
+                std::all_of(g.arrayInitializers.begin(), g.arrayInitializers.end(),
+                            [](int64_t v) { return v == 0; });
+            if (!allZeroInit && !(elemTy && elemTy->isFloat())) {
                 os << "@" << g.name << " = internal global [" << arrCount << " x " << elemStr << "] [";
                 for (int64_t i = 0; i < arrCount; ++i) {
                     if (i > 0) os << ", ";
-                    int64_t val = (i < (int64_t)g.arrayInitializers.size()) ? g.arrayInitializers[i] : 0;
-                    os << elemStr << " " << val;
+                    int64_t val = (i < static_cast<int64_t>(g.arrayInitializers.size())) ? g.arrayInitializers[i] : 0;
+                    if (elemTy && elemTy->isBool()) {
+                        os << elemStr << " " << (val != 0 ? "1" : "0");
+                    } else if (elemTy && (elemTy->isPointer() || elemTy->isReference() || elemTy->isTask())) {
+                        os << elemStr << " null";
+                    } else {
+                        os << elemStr << " " << val;
+                    }
                 }
                 os << "], align 64\n";
             } else {
@@ -499,12 +532,18 @@ void LLVMCodeGen::emitHeader(std::ostream& os) {
             std::string tyStr = g.type ? llvmType(g.type) : "i32";
             std::string valStr = std::to_string(g.initialValue);
             if (g.type) {
-                if (g.type->isArrayView() || g.type->isRecord() || g.type->isTuple() || g.type->isSIMDVector()) {
+                if (g.type->isArray() || g.type->isArrayView() || g.type->isRecord() ||
+                    g.type->isTuple() || g.type->isSIMDVector() || g.type->isFunction() ||
+                    g.type->isSlab()) {
                     valStr = "zeroinitializer";
-                } else if (g.type->isPointer() || g.type->isReference() || g.type->isHandle() || g.type->isTask()) {
+                } else if (g.type->isEnum()) {
+                    valStr = g.type->isNicheOptimized ? std::to_string(g.initialValue) : "zeroinitializer";
+                } else if (g.type->isPointer() || g.type->isReference() || g.type->isTask()) {
                     valStr = "null";
                 } else if (g.type->isFloat()) {
                     valStr = "0.0";
+                } else if (g.type->isBool()) {
+                    valStr = (g.initialValue != 0) ? "1" : "0";
                 }
             }
             size_t align = 8;
@@ -587,23 +626,63 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "declare i64 @llvm.bswap.i64(i64)\n";
     os << "declare float @llvm.sqrt.f32(float)\n";
     os << "declare double @llvm.sqrt.f64(double)\n";
-    os << "declare float @llvm.vector.reduce.fadd.v4f32(float, <4 x float>)\n";
-    os << "declare float @llvm.vector.reduce.fadd.v8f32(float, <8 x float>)\n";
-    os << "declare float @llvm.vector.reduce.fadd.v16f32(float, <16 x float>)\n";
-    os << "declare double @llvm.vector.reduce.fadd.v2f64(double, <2 x double>)\n";
-    os << "declare double @llvm.vector.reduce.fadd.v4f64(double, <4 x double>)\n";
-    os << "declare double @llvm.vector.reduce.fadd.v8f64(double, <8 x double>)\n";
-    os << "declare i32 @llvm.vector.reduce.add.v4i32(<4 x i32>)\n";
-    os << "declare i32 @llvm.vector.reduce.add.v8i32(<8 x i32>)\n";
-    os << "declare i32 @llvm.vector.reduce.add.v16i32(<16 x i32>)\n";
-    os << "declare i64 @llvm.vector.reduce.add.v2i64(<2 x i64>)\n";
-    os << "declare i64 @llvm.vector.reduce.add.v4i64(<4 x i64>)\n";
-    os << "declare i64 @llvm.vector.reduce.add.v8i64(<8 x i64>)\n\n";
+    if (getClangMajorVersion() >= 22) {
+        os << "declare void @llvm.lifetime.start.p0(ptr nocapture)\n";
+        os << "declare void @llvm.lifetime.end.p0(ptr nocapture)\n";
+    } else {
+        os << "declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture)\n";
+        os << "declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture)\n";
+    }
+    // Emit vector reduction intrinsic declarations only for vector types used in this module (BE-32)
+    {
+        std::set<std::string> vecReduceDecls;
+        for (const auto& fn : module_.functions) {
+            std::unordered_map<ir::ValueId, const sema::Type*> localTypes;
+            for (const auto& p : fn->params) {
+                if (p.type) localTypes[p.valueId] = p.type;
+            }
+            for (const auto& b : fn->blocks) {
+                for (const auto& inst : b->instructions) {
+                    if (inst.result != ir::InvalidValue && inst.type) {
+                        localTypes[inst.result] = inst.type;
+                    }
+                    if (inst.opcode != ir::Opcode::VecReduceAdd && inst.opcode != ir::Opcode::VecDot) {
+                        continue;
+                    }
+                    const sema::Type* vecTy = nullptr;
+                    if (auto it = localTypes.find(inst.op1); it != localTypes.end()) vecTy = it->second;
+                    if (!vecTy && inst.opcode == ir::Opcode::VecDot) {
+                        if (auto it = localTypes.find(inst.op2); it != localTypes.end()) vecTy = it->second;
+                    }
+                    if (!vecTy) vecTy = inst.type;
+                    uint32_t width = (vecTy && vecTy->isSIMDVector() && vecTy->vectorWidth > 0) ? vecTy->vectorWidth : 4;
+                    const sema::Type* elemTy = (vecTy && vecTy->elementType) ? vecTy->elementType : inst.type;
+                    std::string elemLL = elemTy ? llvmType(elemTy) : "i32";
+                    bool isF = elemTy ? elemTy->isFloat() : (elemLL == "float" || elemLL == "double");
+                    std::string wStr = std::to_string(width);
+                    if (isF) {
+                        bool isD = (elemLL == "double");
+                        std::string elemName = isD ? "double" : "float";
+                        std::string suf = isD ? "f64" : "f32";
+                        vecReduceDecls.insert("declare " + elemName + " @llvm.vector.reduce.fadd.v" + wStr + suf +
+                                              "(" + elemName + ", <" + wStr + " x " + elemName + ">)");
+                    } else {
+                        vecReduceDecls.insert("declare " + elemLL + " @llvm.vector.reduce.add.v" + wStr + elemLL +
+                                              "(<" + wStr + " x " + elemLL + ">)");
+                    }
+                }
+            }
+        }
+        for (const auto& d : vecReduceDecls) {
+            os << d << "\n";
+        }
+    }
+    os << "\n";
 
     // --- Tamarin Generational Slab Runtime API ---
     os << "declare void @__tamarin_slab_init(ptr, i64, i64, i64)\n";
     os << "declare i64 @__tamarin_slab_insert(ptr, ptr)\n";
-    os << "declare ptr @__tamarin_slab_get(ptr, i64) nounwind readonly\n";
+    os << "declare ptr @__tamarin_slab_get(ptr, i64) nounwind\n";
     os << "declare i32 @__tamarin_slab_is_valid(ptr, i64) nounwind readonly\n";
     os << "declare i32 @__tamarin_slab_try_get(ptr, i64, ptr)\n";
     os << "declare i32 @__tamarin_slab_remove(ptr, i64, ptr)\n";
@@ -634,7 +713,9 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "  %gen = trunc i64 %gen64 to i32\n";
     os << "  %slab_null = icmp eq ptr %slab, null\n";
     os << "  %gen_zero = icmp eq i32 %gen, 0\n";
-    os << "  %bad_hdr = or i1 %slab_null, %gen_zero\n";
+    os << "  %gen_retired = icmp eq i32 %gen, -1\n";
+    os << "  %bad_gen = or i1 %gen_zero, %gen_retired\n";
+    os << "  %bad_hdr = or i1 %slab_null, %bad_gen\n";
     os << "  br i1 %bad_hdr, label %fallback, label %check_cap\n";
     os << "check_cap:\n";
     os << "  %cap_ptr = getelementptr inbounds i8, ptr %slab, i64 16\n";
@@ -652,9 +733,11 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "  %gen_ptr = getelementptr inbounds i32, ptr %gens_base, i64 %slot64\n";
     os << "  %cur_gen = load i32, ptr %gen_ptr, align 4\n";
     os << "  %gen_match = icmp eq i32 %cur_gen, %gen\n";
+    os << "  %cur_not_retired = icmp ne i32 %cur_gen, -1\n";
     os << "  %active_bit = and i32 %cur_gen, 1\n";
     os << "  %is_active = icmp ne i32 %active_bit, 0\n";
-    os << "  %valid = and i1 %gen_match, %is_active\n";
+    os << "  %valid0 = and i1 %gen_match, %is_active\n";
+    os << "  %valid = and i1 %valid0, %cur_not_retired\n";
     os << "  br i1 %valid, label %slot_ok, label %do_panic\n";
     os << "slot_ok:\n";
     os << "  %stride_ptr = getelementptr inbounds i8, ptr %slab, i64 48\n";
@@ -674,6 +757,7 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
 
     // String constant for bounds error (43 characters + 1 newline = 44 bytes)
     os << "@__tamarin_str_bounds_err = private unnamed_addr constant [44 x i8] c\"TAMARIN runtime error: index out of bounds\\0A\\00\"\n";
+    os << "@__tamarin_str_div_err = private unnamed_addr constant [48 x i8] c\"TAMARIN runtime error: arithmetic divide error\\0A\\00\"\n";
     os << "@__tamarin_str_alloc_err = private unnamed_addr constant [42 x i8] c\"TAMARIN runtime error: allocation failed\\0A\\00\"\n";
     os << "@__tamarin_str_region_oom = private unnamed_addr constant [45 x i8] c\"TAMARIN runtime error: region out of memory\\0A\\00\"\n";
     os << "@__tamarin_str_region_stats_hdr = private unnamed_addr constant [42 x i8] c\"[TAMARIN MEMORY STATS] Region destroyed:\\0A\\00\"\n";
@@ -937,6 +1021,13 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "  unreachable\n";
     os << "}\n\n";
 
+    os << "define private void @__tamarin_div_error() cold noreturn nounwind {\n";
+    os << "entry:\n";
+    os << "  %call = call i32 @__tamarin_raw_write(i32 2, ptr @__tamarin_str_div_err, i32 47)\n";
+    os << "  call void @exit(i32 1)\n";
+    os << "  unreachable\n";
+    os << "}\n\n";
+
     os << "define private void @__tamarin_alloc_error() cold noreturn nounwind {\n";
     os << "entry:\n";
     os << "  %call = call i32 @__tamarin_raw_write(i32 2, ptr @__tamarin_str_alloc_err, i32 41)\n";
@@ -1060,7 +1151,7 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "  ret void\n";
     os << "}\n\n";
 
-    // Safe bounded view to null-terminated C string helper
+    // Safe bounded view to null-terminated C string helper (STD-03: allow trailing NUL padding, reject embedded NULs)
     os << "define private ptr @__tamarin_view_to_cstr({ ptr, i64 } %view) {\n";
     os << "entry:\n";
     os << "  %p = extractvalue { ptr, i64 } %view, 0\n";
@@ -1086,20 +1177,42 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "  br i1 %is_done, label %finish, label %loop_body\n";
     os << "loop_body:\n";
     os << "  %src_ptr = getelementptr inbounds i8, ptr %p, i64 %i\n";
-    os << "  %b = load i8, ptr %src_ptr\n";
+    os << "  %b = load i8, ptr %src_ptr, align 1\n";
     os << "  %is_null_byte = icmp eq i8 %b, 0\n";
-    os << "  br i1 %is_null_byte, label %fail_embedded_null, label %store_byte\n";
+    os << "  br i1 %is_null_byte, label %found_nul, label %store_byte\n";
     os << "store_byte:\n";
     os << "  %dst_ptr = getelementptr inbounds i8, ptr %mem, i64 %i\n";
-    os << "  store i8 %b, ptr %dst_ptr\n";
+    os << "  store i8 %b, ptr %dst_ptr, align 1\n";
     os << "  %i_next = add i64 %i, 1\n";
     os << "  br label %check_loop\n";
+    os << "found_nul:\n";
+    os << "  %leading_nul = icmp eq i64 %i, 0\n";
+    os << "  br i1 %leading_nul, label %fail_embedded_null, label %nul_term_and_check\n";
+    os << "nul_term_and_check:\n";
+    os << "  %nul_term_ptr = getelementptr inbounds i8, ptr %mem, i64 %i\n";
+    os << "  store i8 0, ptr %nul_term_ptr, align 1\n";
+    os << "  %j_start = add i64 %i, 1\n";
+    os << "  br label %check_trailing_nul\n";
+    os << "check_trailing_nul:\n";
+    os << "  %j = phi i64 [ %j_start, %nul_term_and_check ], [ %j_next, %trailing_step ]\n";
+    os << "  %j_done = icmp eq i64 %j, %len\n";
+    os << "  br i1 %j_done, label %ret_mem, label %trailing_body\n";
+    os << "trailing_body:\n";
+    os << "  %tr_ptr = getelementptr inbounds i8, ptr %p, i64 %j\n";
+    os << "  %tr_b = load i8, ptr %tr_ptr, align 1\n";
+    os << "  %tr_is_nul = icmp eq i8 %tr_b, 0\n";
+    os << "  br i1 %tr_is_nul, label %trailing_step, label %fail_embedded_null\n";
+    os << "trailing_step:\n";
+    os << "  %j_next = add i64 %j, 1\n";
+    os << "  br label %check_trailing_nul\n";
     os << "fail_embedded_null:\n";
     os << "  call void @free(ptr %mem)\n";
     os << "  br label %ret_null\n";
     os << "finish:\n";
     os << "  %term_ptr = getelementptr inbounds i8, ptr %mem, i64 %len\n";
-    os << "  store i8 0, ptr %term_ptr\n";
+    os << "  store i8 0, ptr %term_ptr, align 1\n";
+    os << "  br label %ret_mem\n";
+    os << "ret_mem:\n";
     os << "  ret ptr %mem\n";
     os << "ret_null:\n";
     os << "  ret ptr null\n";
@@ -1110,6 +1223,9 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "entry:\n";
     os << "  %b_ptr = extractvalue { ptr, i64 } %buf, 0\n";
     os << "  %b_len = extractvalue { ptr, i64 } %buf, 1\n";
+    os << "  %b_null = icmp eq ptr %b_ptr, null\n";
+    os << "  br i1 %b_null, label %ret_zero, label %check_cap\n";
+    os << "check_cap:\n";
     os << "  %mb_i64 = sext i32 %maxBytes to i64\n";
     os << "  %limit = icmp slt i64 %mb_i64, %b_len\n";
     os << "  %cap = select i1 %limit, i64 %mb_i64, i64 %b_len\n";
@@ -1333,7 +1449,9 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "  br i1 %no_write, label %write_zero, label %perform_write\n";
     os << "perform_write:\n";
     os << "  %n = call i64 @fwrite(ptr %t_ptr, i64 1, i64 %t_len, ptr %fp)\n";
-    os << "  %ret = trunc i64 %n to i32\n";
+    os << "  %ovf = icmp ugt i64 %n, 2147483647\n";
+    os << "  %n_clamp = select i1 %ovf, i64 2147483647, i64 %n\n";
+    os << "  %ret = trunc i64 %n_clamp to i32\n";
     os << "  ret i32 %ret\n";
     os << "write_zero:\n";
     os << "  ret i32 0\n";
@@ -1437,7 +1555,9 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "perform_write:\n";
     os << "  %n = call i64 @fwrite(ptr %t_ptr, i64 1, i64 %t_len, ptr %fp)\n";
     os << "  call i32 @fclose(ptr %fp)\n";
-    os << "  %ret = trunc i64 %n to i32\n";
+    os << "  %ovf = icmp ugt i64 %n, 2147483647\n";
+    os << "  %n_clamp = select i1 %ovf, i64 2147483647, i64 %n\n";
+    os << "  %ret = trunc i64 %n_clamp to i32\n";
     os << "  ret i32 %ret\n";
     os << "write_zero:\n";
     os << "  call i32 @fclose(ptr %fp)\n";
@@ -1466,7 +1586,9 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "perform_append:\n";
     os << "  %n = call i64 @fwrite(ptr %t_ptr, i64 1, i64 %t_len, ptr %fp)\n";
     os << "  call i32 @fclose(ptr %fp)\n";
-    os << "  %ret = trunc i64 %n to i32\n";
+    os << "  %ovf = icmp ugt i64 %n, 2147483647\n";
+    os << "  %n_clamp = select i1 %ovf, i64 2147483647, i64 %n\n";
+    os << "  %ret = trunc i64 %n_clamp to i32\n";
     os << "  ret i32 %ret\n";
     os << "append_zero:\n";
     os << "  call i32 @fclose(ptr %fp)\n";
@@ -1501,6 +1623,29 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "}\n\n";
 
     // --- Tamarin Region Allocator Runtime ---
+    os << "define private i64 @__tamarin_align_up(i64 %val, i64 %align) alwaysinline nounwind {\n";
+    os << "entry:\n";
+    os << "  %bad_a = icmp ule i64 %align, 1\n";
+    os << "  br i1 %bad_a, label %ret_val, label %check_pow2\n";
+    os << "check_pow2:\n";
+    os << "  %m1 = sub i64 %align, 1\n";
+    os << "  %andp = and i64 %align, %m1\n";
+    os << "  %is_pow2 = icmp eq i64 %andp, 0\n";
+    os << "  br i1 %is_pow2, label %fast_pow2, label %slow_mod\n";
+    os << "fast_pow2:\n";
+    os << "  %inv = xor i64 %m1, -1\n";
+    os << "  %added = add i64 %val, %m1\n";
+    os << "  %res_fast = and i64 %added, %inv\n";
+    os << "  ret i64 %res_fast\n";
+    os << "slow_mod:\n";
+    os << "  %sum_m1 = add i64 %val, %m1\n";
+    os << "  %rem = urem i64 %sum_m1, %align\n";
+    os << "  %res_slow = sub i64 %sum_m1, %rem\n";
+    os << "  ret i64 %res_slow\n";
+    os << "ret_val:\n";
+    os << "  ret i64 %val\n";
+    os << "}\n\n";
+
     os << "define private void @__tamarin_region_oom_error() {\n";
     os << "entry:\n";
     os << "  %call = call i32 @__tamarin_raw_write(i32 2, ptr @__tamarin_str_region_oom, i32 44)\n";
@@ -1565,95 +1710,99 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "  %needed_header_and_size = add i64 64, %size\n";
     os << "  %cmp_def = icmp ugt i64 %needed_header_and_size, %def_cap\n";
     os << "  %initial_res_raw = select i1 %cmp_def, i64 %needed_header_and_size, i64 %def_cap\n";
-    os << "  %gran = call i64 @__tamarin_runtime_allocation_granularity()\n";
-    os << "  %gran_mask = sub i64 %gran, 1\n";
-    os << "  %gran_inv = xor i64 %gran_mask, -1\n";
-    os << "  %res_add = add i64 %initial_res_raw, %gran_mask\n";
-    os << "  %initial_res = and i64 %res_add, %gran_inv\n";
-    os << "  store i64 0, ptr %p_out_res, align 8\n";
-    os << "  store i64 0, ptr %p_out_com, align 8\n";
-    os << "  %is_small_init = icmp ule i64 %initial_res, %gran\n";
-    os << "  br i1 %is_small_init, label %try_small_cache, label %try_chunk_cache\n";
-    os << "try_small_cache:\n";
-    os << "  %sc_base = call ptr @__tamarin_runtime_rcache_acquire(i64 %initial_res, ptr %p_out_res, ptr %p_out_com)\n";
-    os << "  br label %check_first_cached\n";
-    os << "try_chunk_cache:\n";
-    os << "  %cc_base = call ptr @__tamarin_runtime_chunk_cache_acquire(i64 %initial_res, ptr %p_out_res, ptr %p_out_com)\n";
-    os << "  br label %check_first_cached\n";
-    os << "check_first_cached:\n";
-    os << "  %cached_base = phi ptr [ %sc_base, %try_small_cache ], [ %cc_base, %try_chunk_cache ]\n";
-    os << "  %has_cache = icmp ne ptr %cached_base, null\n";
-    os << "  br i1 %has_cache, label %cache_hit, label %do_sys_reserve\n";
-    os << "cache_hit:\n";
-    os << "  %c_res = load i64, ptr %p_out_res, align 8\n";
-    os << "  %c_com = load i64, ptr %p_out_com, align 8\n";
-    os << "  br label %prepare_first_commit\n";
-    os << "do_sys_reserve:\n";
-    os << "  %first_base_sys = call ptr @__tamarin_page_reserve(i64 %initial_res)\n";
-    os << "  %p_r_rc_init = getelementptr inbounds %__tamarin_region, ptr %region, i32 0, i32 14\n";
-    os << "  %cur_rc_init = load i64, ptr %p_r_rc_init, align 8\n";
-    os << "  %next_rc_init = add i64 %cur_rc_init, 1\n";
-    os << "  store i64 %next_rc_init, ptr %p_r_rc_init, align 8\n";
-    os << "  br label %prepare_first_commit\n";
-    os << "prepare_first_commit:\n";
-    os << "  %first_base = phi ptr [ %cached_base, %cache_hit ], [ %first_base_sys, %do_sys_reserve ]\n";
-    os << "  %eff_res = phi i64 [ %c_res, %cache_hit ], [ %initial_res, %do_sys_reserve ]\n";
-    os << "  %already_com = phi i64 [ %c_com, %cache_hit ], [ 0, %do_sys_reserve ]\n";
-    os << "  %fb_null = icmp eq ptr %first_base, null\n";
-    os << "  br i1 %fb_null, label %oom, label %calc_first_commit\n";
-    os << "calc_first_commit:\n";
-    os << "  %page_sz = call i64 @__tamarin_runtime_page_size()\n";
-    os << "  %page_mask = sub i64 %page_sz, 1\n";
-    os << "  %page_inv = xor i64 %page_mask, -1\n";
-    os << "  %com_add = add i64 %needed_header_and_size, %page_mask\n";
-    os << "  %com_round = and i64 %com_add, %page_inv\n";
-    os << "  %is_large_eff = icmp ugt i64 %eff_res, 65536\n";
-    os << "  %init_min = select i1 %is_large_eff, i64 65536, i64 %com_round\n";
-    os << "  %cmp_cand = icmp ugt i64 %init_min, %com_round\n";
-    os << "  %com_cand = select i1 %cmp_cand, i64 %init_min, i64 %com_round\n";
-    os << "  %cmp_com_res = icmp ugt i64 %com_cand, %eff_res\n";
-    os << "  %target_commit = select i1 %cmp_com_res, i64 %eff_res, i64 %com_cand\n";
-    os << "  %has_enough_com = icmp uge i64 %already_com, %target_commit\n";
-    os << "  br i1 %has_enough_com, label %first_alloc_setup_cached, label %do_commit_first\n";
-    os << "first_alloc_setup_cached:\n";
-    os << "  br label %first_alloc_setup\n";
-    os << "do_commit_first:\n";
-    os << "  %missing_size = sub i64 %target_commit, %already_com\n";
-    os << "  %com_res = call ptr @__tamarin_page_commit(ptr %first_base, i64 %already_com, i64 %missing_size)\n";
-    os << "  %com_null = icmp eq ptr %com_res, null\n";
-    os << "  br i1 %com_null, label %first_alloc_cleanup, label %first_alloc_setup_committed\n";
-    os << "first_alloc_setup_committed:\n";
-    os << "  br label %first_alloc_setup\n";
-    os << "first_alloc_cleanup:\n";
-    os << "  call i32 @__tamarin_page_release(ptr %first_base)\n";
-    os << "  br label %oom\n";
-    os << "first_alloc_setup:\n";
-    os << "  %final_commit = phi i64 [ %already_com, %first_alloc_setup_cached ], [ %target_commit, %first_alloc_setup_committed ]\n";
-    os << "  %cmc_inc = phi i64 [ 0, %first_alloc_setup_cached ], [ 1, %first_alloc_setup_committed ]\n";
-    os << "  store ptr null, ptr %first_base, align 8\n";
-    os << "  %p_fc_res = getelementptr inbounds %__tamarin_region_chunk, ptr %first_base, i32 0, i32 1\n";
-    os << "  store i64 %eff_res, ptr %p_fc_res, align 8\n";
-    os << "  %p_fc_com = getelementptr inbounds %__tamarin_region_chunk, ptr %first_base, i32 0, i32 2\n";
-    os << "  store i64 %final_commit, ptr %p_fc_com, align 8\n";
-    os << "  %first_used = add i64 64, %size\n";
-    os << "  %p_fc_usd = getelementptr inbounds %__tamarin_region_chunk, ptr %first_base, i32 0, i32 3\n";
-    os << "  store i64 %first_used, ptr %p_fc_usd, align 8\n";
-    os << "  store ptr %first_base, ptr %region, align 8\n";
-    os << "  store ptr %first_base, ptr %p_cur, align 8\n";
-    os << "  %p_r_res = getelementptr inbounds %__tamarin_region, ptr %region, i32 0, i32 3\n";
-    os << "  store i64 %eff_res, ptr %p_r_res, align 8\n";
-    os << "  %p_r_com = getelementptr inbounds %__tamarin_region, ptr %region, i32 0, i32 4\n";
-    os << "  store i64 %final_commit, ptr %p_r_com, align 8\n";
-    os << "  %p_r_usd = getelementptr inbounds %__tamarin_region, ptr %region, i32 0, i32 5\n";
-    os << "  store i64 %size, ptr %p_r_usd, align 8\n";
-    os << "  %p_r_ac = getelementptr inbounds %__tamarin_region, ptr %region, i32 0, i32 9\n";
-    os << "  store i64 1, ptr %p_r_ac, align 8\n";
-    os << "  %p_r_cc = getelementptr inbounds %__tamarin_region, ptr %region, i32 0, i32 10\n";
-    os << "  store i64 1, ptr %p_r_cc, align 8\n";
-    os << "  %p_r_cmc = getelementptr inbounds %__tamarin_region, ptr %region, i32 0, i32 11\n";
-    os << "  store i64 %cmc_inc, ptr %p_r_cmc, align 8\n";
-    os << "  %p_first_payload = getelementptr inbounds i8, ptr %first_base, i64 64\n";
-    os << "  ret ptr %p_first_payload\n";
+  os << "  %gran = call i64 @__tamarin_runtime_allocation_granularity()\n";
+  os << "  %initial_res = call i64 @__tamarin_align_up(i64 %initial_res_raw, i64 %gran)\n";
+  os << "  store i64 0, ptr %p_out_res, align 8\n";
+  os << "  store i64 0, ptr %p_out_com, align 8\n";
+  os << "  %is_small_init = icmp ule i64 %initial_res, %gran\n";
+  os << "  br i1 %is_small_init, label %try_small_cache, label %try_chunk_cache\n";
+  os << "try_small_cache:\n";
+  os << "  %sc_base = call ptr @__tamarin_runtime_rcache_acquire(i64 %initial_res, ptr %p_out_res, ptr %p_out_com)\n";
+  os << "  br label %check_first_cached\n";
+  os << "try_chunk_cache:\n";
+  os << "  %cc_base = call ptr @__tamarin_runtime_chunk_cache_acquire(i64 %initial_res, ptr %p_out_res, ptr %p_out_com)\n";
+  os << "  br label %check_first_cached\n";
+  os << "check_first_cached:\n";
+  os << "  %cached_base = phi ptr [ %sc_base, %try_small_cache ], [ %cc_base, %try_chunk_cache ]\n";
+  os << "  %has_cache = icmp ne ptr %cached_base, null\n";
+  os << "  br i1 %has_cache, label %cache_hit, label %do_sys_reserve\n";
+  os << "cache_hit:\n";
+  os << "  %c_res = load i64, ptr %p_out_res, align 8\n";
+  os << "  %c_com = load i64, ptr %p_out_com, align 8\n";
+  os << "  br label %prepare_first_commit\n";
+  os << "do_sys_reserve:\n";
+  os << "  %first_base_sys = call ptr @__tamarin_page_reserve(i64 %initial_res)\n";
+  os << "  %init_rc_stats_f = load i32, ptr @__tamarin_flag_memory_stats, align 4\n";
+  os << "  %init_rc_stats_on = icmp ne i32 %init_rc_stats_f, 0\n";
+  os << "  br i1 %init_rc_stats_on, label %init_rc_stats, label %prepare_first_commit\n";
+  os << "init_rc_stats:\n";
+  os << "  %p_r_rc_init = getelementptr inbounds %__tamarin_region, ptr %region, i32 0, i32 14\n";
+  os << "  %cur_rc_init = load i64, ptr %p_r_rc_init, align 8\n";
+  os << "  %next_rc_init = add i64 %cur_rc_init, 1\n";
+  os << "  store i64 %next_rc_init, ptr %p_r_rc_init, align 8\n";
+  os << "  br label %prepare_first_commit\n";
+  os << "prepare_first_commit:\n";
+  os << "  %first_base = phi ptr [ %cached_base, %cache_hit ], [ %first_base_sys, %do_sys_reserve ], [ %first_base_sys, %init_rc_stats ]\n";
+  os << "  %eff_res = phi i64 [ %c_res, %cache_hit ], [ %initial_res, %do_sys_reserve ], [ %initial_res, %init_rc_stats ]\n";
+  os << "  %already_com = phi i64 [ %c_com, %cache_hit ], [ 0, %do_sys_reserve ], [ 0, %init_rc_stats ]\n";
+  os << "  %fb_null = icmp eq ptr %first_base, null\n";
+  os << "  br i1 %fb_null, label %oom, label %calc_first_commit\n";
+  os << "calc_first_commit:\n";
+  os << "  %page_sz = call i64 @__tamarin_runtime_page_size()\n";
+  os << "  %com_round = call i64 @__tamarin_align_up(i64 %needed_header_and_size, i64 %page_sz)\n";
+  os << "  %is_large_eff = icmp ugt i64 %eff_res, 65536\n";
+  os << "  %init_min = select i1 %is_large_eff, i64 65536, i64 %com_round\n";
+  os << "  %cmp_cand = icmp ugt i64 %init_min, %com_round\n";
+  os << "  %com_cand = select i1 %cmp_cand, i64 %init_min, i64 %com_round\n";
+  os << "  %cmp_com_res = icmp ugt i64 %com_cand, %eff_res\n";
+  os << "  %target_commit = select i1 %cmp_com_res, i64 %eff_res, i64 %com_cand\n";
+  os << "  %has_enough_com = icmp uge i64 %already_com, %target_commit\n";
+  os << "  br i1 %has_enough_com, label %first_alloc_setup_cached, label %do_commit_first\n";
+  os << "first_alloc_setup_cached:\n";
+  os << "  br label %first_alloc_setup\n";
+  os << "do_commit_first:\n";
+  os << "  %missing_size = sub i64 %target_commit, %already_com\n";
+  os << "  %com_res = call ptr @__tamarin_page_commit(ptr %first_base, i64 %already_com, i64 %missing_size)\n";
+  os << "  %com_null = icmp eq ptr %com_res, null\n";
+  os << "  br i1 %com_null, label %first_alloc_cleanup, label %first_alloc_setup_committed\n";
+  os << "first_alloc_setup_committed:\n";
+  os << "  br label %first_alloc_setup\n";
+  os << "first_alloc_cleanup:\n";
+  os << "  call i32 @__tamarin_page_release(ptr %first_base)\n";
+  os << "  br label %oom\n";
+  os << "first_alloc_setup:\n";
+  os << "  %final_commit = phi i64 [ %already_com, %first_alloc_setup_cached ], [ %target_commit, %first_alloc_setup_committed ]\n";
+  os << "  %cmc_inc = phi i64 [ 0, %first_alloc_setup_cached ], [ 1, %first_alloc_setup_committed ]\n";
+  os << "  store ptr null, ptr %first_base, align 8\n";
+  os << "  %p_fc_res = getelementptr inbounds %__tamarin_region_chunk, ptr %first_base, i32 0, i32 1\n";
+  os << "  store i64 %eff_res, ptr %p_fc_res, align 8\n";
+  os << "  %p_fc_com = getelementptr inbounds %__tamarin_region_chunk, ptr %first_base, i32 0, i32 2\n";
+  os << "  store i64 %final_commit, ptr %p_fc_com, align 8\n";
+  os << "  %first_used = add i64 64, %size\n";
+  os << "  %p_fc_usd = getelementptr inbounds %__tamarin_region_chunk, ptr %first_base, i32 0, i32 3\n";
+  os << "  store i64 %first_used, ptr %p_fc_usd, align 8\n";
+  os << "  store ptr %first_base, ptr %region, align 8\n";
+  os << "  store ptr %first_base, ptr %p_cur, align 8\n";
+  os << "  %first_stats_f = load i32, ptr @__tamarin_flag_memory_stats, align 4\n";
+  os << "  %first_stats_on = icmp ne i32 %first_stats_f, 0\n";
+  os << "  br i1 %first_stats_on, label %first_alloc_stats, label %first_alloc_ret\n";
+  os << "first_alloc_stats:\n";
+  os << "  %p_r_res = getelementptr inbounds %__tamarin_region, ptr %region, i32 0, i32 3\n";
+  os << "  store i64 %eff_res, ptr %p_r_res, align 8\n";
+  os << "  %p_r_com = getelementptr inbounds %__tamarin_region, ptr %region, i32 0, i32 4\n";
+  os << "  store i64 %final_commit, ptr %p_r_com, align 8\n";
+  os << "  %p_r_usd = getelementptr inbounds %__tamarin_region, ptr %region, i32 0, i32 5\n";
+  os << "  store i64 %size, ptr %p_r_usd, align 8\n";
+  os << "  %p_r_ac = getelementptr inbounds %__tamarin_region, ptr %region, i32 0, i32 9\n";
+  os << "  store i64 1, ptr %p_r_ac, align 8\n";
+  os << "  %p_r_cc = getelementptr inbounds %__tamarin_region, ptr %region, i32 0, i32 10\n";
+  os << "  store i64 1, ptr %p_r_cc, align 8\n";
+  os << "  %p_r_cmc = getelementptr inbounds %__tamarin_region, ptr %region, i32 0, i32 11\n";
+  os << "  store i64 %cmc_inc, ptr %p_r_cmc, align 8\n";
+  os << "  br label %first_alloc_ret\n";
+  os << "first_alloc_ret:\n";
+  os << "  %p_first_payload = getelementptr inbounds i8, ptr %first_base, i64 64\n";
+  os << "  ret ptr %p_first_payload\n";
     os << "check_fit:\n";
     os << "  %mask = sub i64 %align, 1\n";
     os << "  %inv_mask = xor i64 %mask, -1\n";
@@ -1696,10 +1845,7 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "  br i1 %fits_res, label %page_commit_path, label %chunk_growth_path\n";
     os << "page_commit_path:\n";
     os << "  %page_sz_pc = call i64 @__tamarin_runtime_page_size()\n";
-    os << "  %page_mask_pc = sub i64 %page_sz_pc, 1\n";
-    os << "  %page_inv_pc = xor i64 %page_mask_pc, -1\n";
-    os << "  %need_page_add = add i64 %needed, %page_mask_pc\n";
-    os << "  %need_page_round = and i64 %need_page_add, %page_inv_pc\n";
+    os << "  %need_page_round = call i64 @__tamarin_align_up(i64 %needed, i64 %page_sz_pc)\n";
     os << "  %double_com = shl i64 %cur_com, 1\n";
     os << "  %cmp_double = icmp ugt i64 %double_com, %need_page_round\n";
     os << "  %cand_com = select i1 %cmp_double, i64 %double_com, i64 %need_page_round\n";
@@ -1712,6 +1858,10 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "page_commit_done:\n";
     os << "  store i64 %target_com, ptr %p_cur_com, align 8\n";
     os << "  store i64 %needed, ptr %p_cur_usd, align 8\n";
+    os << "  %pc_stats_f = load i32, ptr @__tamarin_flag_memory_stats, align 4\n";
+    os << "  %pc_stats_on = icmp ne i32 %pc_stats_f, 0\n";
+    os << "  br i1 %pc_stats_on, label %page_commit_stats, label %page_commit_ret\n";
+    os << "page_commit_stats:\n";
     os << "  %pc_pad = sub i64 %aligned_usd, %cur_usd\n";
     os << "  %p_rc_pad = getelementptr inbounds %__tamarin_region, ptr %region, i32 0, i32 13\n";
     os << "  %rc_pad = load i64, ptr %p_rc_pad, align 8\n";
@@ -1733,6 +1883,8 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "  %rc_cmc = load i64, ptr %p_rc_cmc, align 8\n";
     os << "  %new_rc_cmc = add i64 %rc_cmc, 1\n";
     os << "  store i64 %new_rc_cmc, ptr %p_rc_cmc, align 8\n";
+    os << "  br label %page_commit_ret\n";
+    os << "page_commit_ret:\n";
     os << "  %pc_alloc_ptr = getelementptr inbounds i8, ptr %cur, i64 %aligned_usd\n";
     os << "  ret ptr %pc_alloc_ptr\n";
     os << "chunk_growth_path:\n";
@@ -1741,10 +1893,7 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "  %cmp_grow = icmp ugt i64 %needed_new_raw, %doubled\n";
     os << "  %grow_cand = select i1 %cmp_grow, i64 %needed_new_raw, i64 %doubled\n";
     os << "  %gran_cg = call i64 @__tamarin_runtime_allocation_granularity()\n";
-    os << "  %gran_mask_cg = sub i64 %gran_cg, 1\n";
-    os << "  %gran_inv_cg = xor i64 %gran_mask_cg, -1\n";
-    os << "  %grow_add = add i64 %grow_cand, %gran_mask_cg\n";
-    os << "  %new_chunk_res = and i64 %grow_add, %gran_inv_cg\n";
+    os << "  %new_chunk_res = call i64 @__tamarin_align_up(i64 %grow_cand, i64 %gran_cg)\n";
     os << "  store i64 0, ptr %p_out_res, align 8\n";
     os << "  store i64 0, ptr %p_out_com, align 8\n";
     os << "  %cached_cg_base = call ptr @__tamarin_runtime_chunk_cache_acquire(i64 %new_chunk_res, ptr %p_out_res, ptr %p_out_com)\n";
@@ -1756,23 +1905,24 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "  br label %cg_prepare_commit\n";
     os << "cg_do_sys_reserve:\n";
     os << "  %new_chunk_base_sys = call ptr @__tamarin_page_reserve(i64 %new_chunk_res)\n";
+    os << "  %cg_rc_stats_f = load i32, ptr @__tamarin_flag_memory_stats, align 4\n";
+    os << "  %cg_rc_stats_on = icmp ne i32 %cg_rc_stats_f, 0\n";
+    os << "  br i1 %cg_rc_stats_on, label %cg_rc_stats, label %cg_prepare_commit\n";
+    os << "cg_rc_stats:\n";
     os << "  %p_r_rc_cg = getelementptr inbounds %__tamarin_region, ptr %region, i32 0, i32 14\n";
     os << "  %cur_rc_cg = load i64, ptr %p_r_rc_cg, align 8\n";
     os << "  %next_rc_cg = add i64 %cur_rc_cg, 1\n";
     os << "  store i64 %next_rc_cg, ptr %p_r_rc_cg, align 8\n";
     os << "  br label %cg_prepare_commit\n";
     os << "cg_prepare_commit:\n";
-    os << "  %new_chunk_base = phi ptr [ %cached_cg_base, %cg_cache_hit ], [ %new_chunk_base_sys, %cg_do_sys_reserve ]\n";
-    os << "  %eff_cg_res = phi i64 [ %cg_c_res, %cg_cache_hit ], [ %new_chunk_res, %cg_do_sys_reserve ]\n";
-    os << "  %already_cg_com = phi i64 [ %cg_c_com, %cg_cache_hit ], [ 0, %cg_do_sys_reserve ]\n";
+    os << "  %new_chunk_base = phi ptr [ %cached_cg_base, %cg_cache_hit ], [ %new_chunk_base_sys, %cg_do_sys_reserve ], [ %new_chunk_base_sys, %cg_rc_stats ]\n";
+    os << "  %eff_cg_res = phi i64 [ %cg_c_res, %cg_cache_hit ], [ %new_chunk_res, %cg_do_sys_reserve ], [ %new_chunk_res, %cg_rc_stats ]\n";
+    os << "  %already_cg_com = phi i64 [ %cg_c_com, %cg_cache_hit ], [ 0, %cg_do_sys_reserve ], [ 0, %cg_rc_stats ]\n";
     os << "  %ncb_null = icmp eq ptr %new_chunk_base, null\n";
     os << "  br i1 %ncb_null, label %oom, label %commit_new_chunk\n";
     os << "commit_new_chunk:\n";
     os << "  %page_sz_cg = call i64 @__tamarin_runtime_page_size()\n";
-    os << "  %page_mask_cg = sub i64 %page_sz_cg, 1\n";
-    os << "  %page_inv_cg = xor i64 %page_mask_cg, -1\n";
-    os << "  %nc_com_add = add i64 %needed_new_raw, %page_mask_cg\n";
-    os << "  %nc_com_round = and i64 %nc_com_add, %page_inv_cg\n";
+    os << "  %nc_com_round = call i64 @__tamarin_align_up(i64 %needed_new_raw, i64 %page_sz_cg)\n";
     os << "  %cmp_nc_com = icmp ugt i64 %nc_com_round, %eff_cg_res\n";
     os << "  %target_cg_commit = select i1 %cmp_nc_com, i64 %eff_cg_res, i64 %nc_com_round\n";
     os << "  %has_enough_cg_com = icmp uge i64 %already_cg_com, %target_cg_commit\n";
@@ -1802,6 +1952,10 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "  store i64 %nc_used, ptr %p_nc_usd, align 8\n";
     os << "  store ptr %new_chunk_base, ptr %cur, align 8\n";
     os << "  store ptr %new_chunk_base, ptr %p_cur, align 8\n";
+    os << "  %cg_stats_f = load i32, ptr @__tamarin_flag_memory_stats, align 4\n";
+    os << "  %cg_stats_on = icmp ne i32 %cg_stats_f, 0\n";
+    os << "  br i1 %cg_stats_on, label %cg_alloc_stats, label %cg_alloc_ret\n";
+    os << "cg_alloc_stats:\n";
     os << "  %p_rg_res = getelementptr inbounds %__tamarin_region, ptr %region, i32 0, i32 3\n";
     os << "  %rg_res = load i64, ptr %p_rg_res, align 8\n";
     os << "  %new_rg_res = add i64 %rg_res, %eff_cg_res\n";
@@ -1826,6 +1980,8 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "  %rg_cmc = load i64, ptr %p_rg_cmc, align 8\n";
     os << "  %new_rg_cmc = add i64 %rg_cmc, %cg_cmc_inc\n";
     os << "  store i64 %new_rg_cmc, ptr %p_rg_cmc, align 8\n";
+    os << "  br label %cg_alloc_ret\n";
+    os << "cg_alloc_ret:\n";
     os << "  %new_alloc_ptr = getelementptr inbounds i8, ptr %new_chunk_base, i64 64\n";
     os << "  ret ptr %new_alloc_ptr\n";
     os << "oom:\n";
@@ -1926,6 +2082,10 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "  %head = load ptr, ptr %p_dtor_head, align 8\n";
     os << "  store ptr %head, ptr %slot, align 8\n";
     os << "  store ptr %slot, ptr %p_dtor_head, align 8\n";
+    os << "  %dt_stats_f = load i32, ptr @__tamarin_flag_memory_stats, align 4\n";
+    os << "  %dt_stats_on = icmp ne i32 %dt_stats_f, 0\n";
+    os << "  br i1 %dt_stats_on, label %record_dtor_stat, label %done\n";
+    os << "record_dtor_stat:\n";
     os << "  %p_r_dc = getelementptr inbounds %__tamarin_region, ptr %region, i32 0, i32 12\n";
     os << "  %r_dc = load i64, ptr %p_r_dc, align 8\n";
     os << "  %new_r_dc = add i64 %r_dc, 1\n";
@@ -2103,7 +2263,11 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "  %w1 = call i32 @__tamarin_raw_write(i32 2, ptr @__tamarin_str_region_stats_hdr, i32 41)\n";
     os << "  %buf = alloca [1024 x i8], align 1\n";
     os << "  %w_sn = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 1024, ptr @__tamarin_str_region_stats_fmt, i64 %stat_def, i64 %stat_res, i64 %stat_com, i64 %stat_ws, i64 %stat_usd, i64 %stat_pad, i64 %unused_com, i64 %stat_cc, i64 %stat_rc, i64 %stat_cmc, i64 %sc_cap_acc, i64 %sc_usd_acc, i64 %stat_dc, i64 %stat_ac)\n";
-    os << "  %w2 = call i32 @__tamarin_raw_write(i32 2, ptr %buf, i32 %w_sn)\n";
+    os << "  %sn_pos_ok = icmp sgt i32 %w_sn, 0\n";
+    os << "  %sn_pos = select i1 %sn_pos_ok, i32 %w_sn, i32 0\n";
+    os << "  %sn_too_big = icmp sgt i32 %sn_pos, 1023\n";
+    os << "  %sn_clamped = select i1 %sn_too_big, i32 1023, i32 %sn_pos\n";
+    os << "  %w2 = call i32 @__tamarin_raw_write(i32 2, ptr %buf, i32 %sn_clamped)\n";
     os << "  br label %cleanup_done\n";
     os << "cleanup_done:\n";
     os << "  store ptr null, ptr %region, align 8\n";
@@ -2127,6 +2291,97 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "}\n\n";
 }
 
+static size_t llvmTypeByteSize(const std::string& ty) {
+    if (ty == "i1" || ty == "i8") return 1;
+    if (ty == "i16") return 2;
+    if (ty == "i24" || ty == "i32" || ty == "float") return 4;
+    if (ty == "i40" || ty == "i48" || ty == "i56" || ty == "i64" || ty == "double" ||
+        ty == "ptr" || ty == "<2 x float>") {
+        return 8;
+    }
+    if (ty == "[2 x i64]" || ty == "i128") return 16;
+    if (ty.starts_with("[") && ty.find(" x float]") != std::string::npos) {
+        size_t n = std::stoull(ty.substr(1));
+        return n * 4;
+    }
+    if (ty.starts_with("[") && ty.find(" x double]") != std::string::npos) {
+        size_t n = std::stoull(ty.substr(1));
+        return n * 8;
+    }
+    return 8;
+}
+
+static size_t allocaStorageBytes(const ir::Instruction& inst, const sema::Type* elemTy) {
+    if (inst.opcode == ir::Opcode::Alloca) {
+        if (inst.strImm == "__tamarin_region") return 120;
+        return inst.type ? std::max<size_t>(1, inst.type->size()) : 4;
+    }
+    if (inst.opcode == ir::Opcode::ArrayAlloc) {
+        int64_t count = inst.intImm >= 0 ? inst.intImm : 0;
+        return static_cast<size_t>(count) * (elemTy ? elemTy->size() : 4);
+    }
+    if (inst.opcode == ir::Opcode::SoAArrayAlloc) {
+        int64_t count = inst.intImm >= 0 ? inst.intImm : 0;
+        size_t offset = 0;
+        size_t maxAlign = 1;
+        if (elemTy && elemTy->isRecord()) {
+            for (const auto& f : elemTy->structFields) {
+                size_t fAlign = f.type ? std::max<size_t>(1, f.type->alignment()) : 4;
+                size_t fSize = f.type ? f.type->size() : 4;
+                maxAlign = std::max(maxAlign, fAlign);
+                offset = (offset + fAlign - 1) & ~(fAlign - 1);
+                offset += static_cast<size_t>(count) * fSize;
+            }
+        }
+        return (offset + maxAlign - 1) & ~(maxAlign - 1);
+    }
+    return 0;
+}
+
+static void emitLifetimeCall(std::ostream& os, bool isStart, int clangMajor,
+                             size_t bytes, const std::string& ptrExpr) {
+    const char* fn = isStart ? "@llvm.lifetime.start.p0" : "@llvm.lifetime.end.p0";
+    if (clangMajor >= 22) {
+        os << "  call void " << fn << "(ptr " << ptrExpr << ")\n";
+    } else {
+        os << "  call void " << fn << "(i64 " << bytes << ", ptr " << ptrExpr << ")\n";
+    }
+}
+
+static std::string computeIntMinLiteral(const std::string& tyStr) {
+    if (tyStr == "i8") return "-128";
+    if (tyStr == "i16") return "-32768";
+    if (tyStr == "i32") return "-2147483648";
+    if (tyStr == "i128") return "-170141183460469231731687303715884105728";
+    return "-9223372036854775808";
+}
+
+static int integerTypeBitWidth(const sema::Type* ty, const std::string& tyStr) {
+    if (ty && ty->bitWidth() > 0) return ty->bitWidth();
+    if (tyStr == "i8") return 8;
+    if (tyStr == "i16") return 16;
+    if (tyStr == "i32") return 32;
+    if (tyStr == "i64") return 64;
+    if (tyStr == "i128") return 128;
+    return 32;
+}
+
+template <typename Fn>
+static void forEachInstOperandId(const ir::Instruction& inst, Fn&& cb) {
+    if (inst.op1 != ir::InvalidValue && inst.opcode != ir::Opcode::StringConst) cb(inst.op1);
+    if (inst.op2 != ir::InvalidValue) cb(inst.op2);
+    if (inst.op3 != ir::InvalidValue) cb(inst.op3);
+    for (ir::ValueId a : inst.callArgs) {
+        if (a != ir::InvalidValue) cb(a);
+    }
+    if (inst.opcode == ir::Opcode::Phi) {
+        for (const auto& sc : inst.switchCases) {
+            auto valId = static_cast<ir::ValueId>(sc.first);
+            if (valId != ir::InvalidValue) cb(valId);
+        }
+    }
+}
+
 void LLVMCodeGen::emitFunction(const ir::IRFunction& fn, std::ostream& os) {
     currentFn_ = &fn;
     valueTypes_.clear();
@@ -2134,6 +2389,32 @@ void LLVMCodeGen::emitFunction(const ir::IRFunction& fn, std::ostream& os) {
     floatConstants_.clear();
     boolConstants_.clear();
     isPointerValue_.clear();
+    aligned64Pointers_.clear();
+    skipAllocaZero_.clear();
+    singleBlockAllocas_.clear();
+    allocaLLVMTypes_.clear();
+    blockEndLabels_.clear();
+    currentBlockEndLabel_.clear();
+
+    const bool isCABI = isCABIFunction(fn);
+    const CABIArgSpec retSpec = isCABI ? classifyCABIReturn(fn.returnType) : CABIArgSpec{};
+    std::vector<CABIArgSpec> paramSpecs(fn.params.size());
+    for (size_t i = 0; i < fn.params.size(); ++i) {
+        paramSpecs[i] = isCABI ? classifyCABIParam(fn.params[i].type) : CABIArgSpec{};
+    }
+
+    auto formatCABIRetType = [&](const CABIArgSpec& spec, const sema::Type* retTy) -> std::string {
+        switch (spec.kind) {
+            case CABIKind::SRet:        return "void";
+            case CABIKind::ZeroExtBool: return "zeroext i1";
+            case CABIKind::CoerceSingle:return spec.primaryType;
+            case CABIKind::CoercePair:  return "{ " + spec.primaryType + ", " + spec.secondaryType + " }";
+            default: {
+                if (retTy && (retTy->isReference() || retTy->isPointer() || retTy->isTask())) return "ptr";
+                return llvmType(retTy);
+            }
+        }
+    };
 
     if (fn.isExtern || fn.blocks.empty()) {
         static const std::unordered_set<std::string> preludeBuiltins = {
@@ -2141,21 +2422,49 @@ void LLVMCodeGen::emitFunction(const ir::IRFunction& fn, std::ostream& os) {
             "_write", "write", "getchar", "snprintf", "QueryPerformanceCounter", "QueryPerformanceFrequency",
             "clock_gettime"
         };
-        if (preludeBuiltins.count(fn.name)) {
+        if (preludeBuiltins.count(fn.name) || definedFunctions_.count(fn.name)) {
+            return;
+        }
+        if (!emittedExternDecls_.insert(fn.name).second) {
             return;
         }
 
-        os << "declare " << llvmType(fn.returnType) << " @" << fn.name << "(";
+        os << "declare " << formatCABIRetType(retSpec, fn.returnType) << " @" << fn.name << "(";
+        bool firstArg = true;
+        auto pushComma = [&]() {
+            if (!firstArg) os << ", ";
+            firstArg = false;
+        };
+        if (retSpec.kind == CABIKind::SRet) {
+            pushComma();
+            os << "ptr noalias sret(" << retSpec.structIRType << ") align " << retSpec.structAlign;
+        }
         for (size_t i = 0; i < fn.params.size(); ++i) {
-            if (i > 0) os << ", ";
             auto pTy = fn.params[i].type;
-            if (pTy && pTy->isReference()) {
+            const auto& pSpec = paramSpecs[i];
+            if (pSpec.kind == CABIKind::CoercePair) {
+                pushComma();
+                os << pSpec.primaryType;
+                pushComma();
+                os << pSpec.secondaryType;
+            } else if (pSpec.kind == CABIKind::CoerceSingle) {
+                pushComma();
+                os << pSpec.primaryType;
+            } else if (pSpec.kind == CABIKind::IndirectPtr) {
+                pushComma();
+                if (pSpec.useByVal) {
+                    os << "ptr byval(" << pSpec.structIRType << ") align " << pSpec.structAlign;
+                } else {
+                    os << "ptr";
+                }
+            } else if (pSpec.kind == CABIKind::ZeroExtBool) {
+                pushComma();
+                os << "i1 zeroext";
+            } else if (pTy && (pTy->isReference() || pTy->isPointer() || pTy->isTask())) {
+                pushComma();
                 os << "ptr";
-            } else if (fn.linkage == "C" && isStructPassedByPointerInCABI(pTy)) {
-                os << "ptr";
-            } else if (fn.linkage == "C" && !getCABISmallStructIntType(pTy).empty()) {
-                os << getCABISmallStructIntType(pTy);
             } else {
+                pushComma();
                 os << llvmType(pTy);
             }
         }
@@ -2177,51 +2486,46 @@ void LLVMCodeGen::emitFunction(const ir::IRFunction& fn, std::ostream& os) {
         return;
     }
 
-    std::string linkagePrefix;
-    if (fn.isExported && targetTriple_.isWindows()) {
-        linkagePrefix = "dllexport ";
-    } else if (fn.isLinkOnceODR) {
-        linkagePrefix = "linkonce_odr ";
-    }
-
-    os << "define " << linkagePrefix << llvmType(fn.returnType) << " @" << fn.name << "(";
-
+    // Pre-pass: collect types and pointer values for all instructions (BE-10, BE-33, BE-34)
     for (size_t i = 0; i < fn.params.size(); ++i) {
-        if (i > 0) os << ", ";
-        auto pTy = fn.params[i].type;
-        auto pVal = fn.params[i].valueId;
-        valueTypes_[pVal] = pTy;
-        if (pTy && pTy->isReference()) {
-            isPointerValue_.insert(pVal);
-            if (fn.linkage != "C" && !fn.name.ends_with("_destructor")) {
-                os << "ptr noalias nocapture %v" << pVal;
-            } else {
-                os << "ptr %v" << pVal;
+        if (fn.params[i].type) {
+            valueTypes_[fn.params[i].valueId] = fn.params[i].type;
+            if (fn.params[i].type->isReference() || fn.params[i].type->isPointer() || fn.params[i].type->isTask()) {
+                isPointerValue_.insert(fn.params[i].valueId);
             }
-        } else {
-            os << llvmType(pTy) << " %v" << pVal;
         }
     }
-    std::string fnAttrs = "mustprogress nounwind";
-    if (fn.isAlwaysInline) fnAttrs += " alwaysinline";
-    if (fn.isNoInline) fnAttrs += " noinline";
-    os << ") " << fnAttrs << " {\n";
-
-    // Pre-pass: collect types and pointer values for all instructions
-    for (auto& block : fn.blocks) {
-        for (auto& inst : block->instructions) {
+    for (const auto& block : fn.blocks) {
+        for (const auto& inst : block->instructions) {
             if (inst.result != ir::InvalidValue && inst.type) {
                 valueTypes_[inst.result] = inst.type;
             }
         }
     }
+
+    bool hasAliasEscapeRisks = (fn.returnType && (fn.returnType->isReference() || fn.returnType->isPointer() || fn.returnType->isTask()));
+    std::unordered_map<std::string, size_t> globalAligns;
+    for (const auto& g : module_.globals) {
+        size_t ga = 8;
+        if (g.isArray) {
+            ga = 64;
+        } else if (g.type) {
+            ga = std::max<size_t>(8, g.type->alignment());
+            if (g.type->isRecord() || g.type->isStruct()) {
+                if (g.type->size() >= 64) ga = std::max<size_t>(ga, 64);
+                else if (g.type->size() >= 32) ga = std::max<size_t>(ga, 32);
+            }
+        }
+        globalAligns[g.name] = ga;
+    }
+
     bool ptrSetChanged = true;
     while (ptrSetChanged) {
         ptrSetChanged = false;
-        for (auto& block : fn.blocks) {
-            for (auto& inst : block->instructions) {
+        for (const auto& block : fn.blocks) {
+            for (const auto& inst : block->instructions) {
                 if (inst.result == ir::InvalidValue || isPointerValue_.count(inst.result)) continue;
-                bool isPtr = (inst.type && (inst.type->isReference() || inst.type->isPointer()));
+                bool isPtr = (inst.type && (inst.type->isReference() || inst.type->isPointer() || inst.type->isTask()));
                 if (!isPtr) {
                     if (inst.opcode == ir::Opcode::Alloca ||
                         inst.opcode == ir::Opcode::ArrayAlloc ||
@@ -2240,14 +2544,21 @@ void LLVMCodeGen::emitFunction(const ir::IRFunction& fn, std::ostream& os) {
                         inst.opcode == ir::Opcode::AsyncTaskAwait) {
                         isPtr = true;
                     } else if (inst.opcode == ir::Opcode::Phi) {
-                        isPtr = (inst.type && (inst.type->isReference() || inst.type->isPointer()));
-                        if (!isPtr && inst.type == nullptr) {
+                        if (!inst.type) {
                             if (isPointerValue_.count(inst.op1) || isPointerValue_.count(inst.op2)) {
                                 isPtr = true;
+                            } else {
+                                for (const auto& sc : inst.switchCases) {
+                                    if (isPointerValue_.count(static_cast<ir::ValueId>(sc.first))) {
+                                        isPtr = true;
+                                        break;
+                                    }
+                                }
                             }
                         }
-                    } else if (inst.opcode == ir::Opcode::Cast || inst.opcode == ir::Opcode::Load || inst.opcode == ir::Opcode::ArrayLoad) {
-                        isPtr = (inst.type && (inst.type->isReference() || inst.type->isPointer()));
+                    } else if (inst.opcode == ir::Opcode::Cast || inst.opcode == ir::Opcode::Load ||
+                               inst.opcode == ir::Opcode::ArrayLoad || inst.opcode == ir::Opcode::AtomicLoad) {
+                        isPtr = (inst.type && (inst.type->isReference() || inst.type->isPointer() || inst.type->isTask()));
                     }
                 }
                 if (isPtr) {
@@ -2258,59 +2569,391 @@ void LLVMCodeGen::emitFunction(const ir::IRFunction& fn, std::ostream& os) {
         }
     }
 
-    bool isFirstBlock = true;
-    for (auto& block : fn.blocks) {
-        os << block->label << ":\n";
-        if (isFirstBlock) {
-            isFirstBlock = false;
-            // Hoist all stack allocations to entry block to prevent loop stack growth
-            for (auto& b : fn.blocks) {
-                for (auto& inst : b->instructions) {
-                    if (inst.opcode == ir::Opcode::Alloca) {
-                        std::string tyStr = (inst.strImm == "__tamarin_region") ? "%__tamarin_region" : llvmType(inst.type);
-                        size_t align = 8;
-                        if (inst.type) {
-                            align = std::max((size_t)8, inst.type->alignment());
-                            if (inst.type->isArray()) {
-                                align = std::max((size_t)64, align);
-                            } else if (inst.type->isRecord() || inst.type->isStruct()) {
-                                if (inst.type->size() >= 64) align = std::max(align, (size_t)64);
-                                else if (inst.type->size() >= 32) align = std::max(align, (size_t)32);
-                            }
+    // Track 64B-aligned pointers and escape risks for BE-02 and P4 #2
+    bool alignChanged = true;
+    while (alignChanged) {
+        alignChanged = false;
+        for (const auto& block : fn.blocks) {
+            for (const auto& inst : block->instructions) {
+                if (inst.opcode == ir::Opcode::GlobalPtr || inst.opcode == ir::Opcode::Call ||
+                    inst.opcode == ir::Opcode::CallVirtual || inst.opcode == ir::Opcode::ParallelFor ||
+                    inst.opcode == ir::Opcode::TaskSpawn || inst.opcode == ir::Opcode::AsyncTaskCreate) {
+                    hasAliasEscapeRisks = true;
+                } else if (inst.opcode == ir::Opcode::Cast) {
+                    bool fromPtr = isPointerValue_.count(inst.op1) || (getValueType(inst.op1) && (getValueType(inst.op1)->isReference() || getValueType(inst.op1)->isPointer() || getValueType(inst.op1)->isTask()));
+                    bool toPtr = inst.type && (inst.type->isReference() || inst.type->isPointer() || inst.type->isTask());
+                    if (fromPtr != toPtr) hasAliasEscapeRisks = true;
+                }
+
+                if (inst.result == ir::InvalidValue || aligned64Pointers_.count(inst.result)) continue;
+                bool isA64 = false;
+                if (inst.opcode == ir::Opcode::ArrayAlloc || inst.opcode == ir::Opcode::SoAArrayAlloc) {
+                    isA64 = true;
+                } else if (inst.opcode == ir::Opcode::Alloca) {
+                    size_t a = 8;
+                    if (inst.type) {
+                        a = std::max<size_t>(8, inst.type->alignment());
+                        if (inst.type->isArray()) a = std::max<size_t>(64, a);
+                        else if (inst.type->isRecord() || inst.type->isStruct()) {
+                            if (inst.type->size() >= 64) a = std::max<size_t>(a, 64);
+                            else if (inst.type->size() >= 32) a = std::max<size_t>(a, 32);
                         }
-                        os << "  %v" << inst.result << " = alloca " << tyStr << ", align " << align << "\n";
-                    } else if (inst.opcode == ir::Opcode::ArrayAlloc) {
-                        auto elemTy = inst.type && inst.type->elementType ? inst.type->elementType : nullptr;
-                        std::string elemStr = elemTy ? llvmType(elemTy) : "i32";
-                        int64_t count = inst.intImm >= 0 ? inst.intImm : 0;
-                        os << "  %v" << inst.result << " = alloca [" << count << " x " << elemStr << "], align 64\n";
-                    } else if (inst.opcode == ir::Opcode::SoAArrayAlloc) {
-                        auto elemTy = inst.type && inst.type->elementType ? inst.type->elementType : nullptr;
-                        int64_t count = inst.intImm >= 0 ? inst.intImm : 0;
-                        std::string bundleTy = "{ ";
-                        if (elemTy && elemTy->isRecord()) {
-                            for (size_t i = 0; i < elemTy->structFields.size(); ++i) {
-                                if (i > 0) bundleTy += ", ";
-                                bundleTy += "[" + std::to_string(count) + " x " + llvmType(elemTy->structFields[i].type) + "]";
-                            }
+                    }
+                    isA64 = (a >= 64);
+                } else if (inst.opcode == ir::Opcode::GlobalPtr) {
+                    auto gIt = globalAligns.find(inst.strImm);
+                    if (gIt != globalAligns.end() && gIt->second >= 64) isA64 = true;
+                } else if (inst.opcode == ir::Opcode::GetFieldPtr && inst.intImm == 0 && aligned64Pointers_.count(inst.op1)) {
+                    isA64 = true;
+                }
+                if (isA64) {
+                    aligned64Pointers_.insert(inst.result);
+                    alignChanged = true;
+                }
+            }
+        }
+    }
+
+    // P4 #1: Analyze entry-block allocas safe to skip zeroinitializer & single-block allocas for lifetime intrinsics
+    struct AllocaInfo {
+        size_t blockIdx = 0;
+        size_t instIdx = 0;
+        size_t byteSize = 0;
+        const ir::Instruction* inst = nullptr;
+    };
+    std::unordered_map<ir::ValueId, AllocaInfo> allocasById;
+    for (size_t bIdx = 0; bIdx < fn.blocks.size(); ++bIdx) {
+        const auto& insts = fn.blocks[bIdx]->instructions;
+        for (size_t iIdx = 0; iIdx < insts.size(); ++iIdx) {
+            const auto& inst = insts[iIdx];
+            if (inst.result != ir::InvalidValue &&
+                (inst.opcode == ir::Opcode::Alloca || inst.opcode == ir::Opcode::ArrayAlloc || inst.opcode == ir::Opcode::SoAArrayAlloc)) {
+                const sema::Type* elemTy = (inst.type && inst.type->elementType) ? inst.type->elementType : nullptr;
+                allocasById[inst.result] = AllocaInfo{bIdx, iIdx, allocaStorageBytes(inst, elemTy), &inst};
+            }
+        }
+    }
+
+    // Skip redundant zeroinit in entry block when unconditionally overwritten by matching Store before any branch/read
+    if (!fn.blocks.empty()) {
+        const auto& entryInsts = fn.blocks[0]->instructions;
+        for (size_t i = 0; i < entryInsts.size(); ++i) {
+            const auto& ai = entryInsts[i];
+            if (ai.opcode != ir::Opcode::Alloca || ai.result == ir::InvalidValue || ai.strImm == "__tamarin_region") {
+                continue;
+            }
+            if (!ai.type || ai.type->isSlab() || ai.type->isArray() || ai.type->isRecord() || ai.type->isTuple() || ai.type->isEnum()) {
+                continue;
+            }
+            const std::string targetLLVM = llvmType(ai.type);
+            for (size_t j = i + 1; j < entryInsts.size(); ++j) {
+                const auto& use = entryInsts[j];
+                if (use.opcode == ir::Opcode::Jump || use.opcode == ir::Opcode::Branch ||
+                    use.opcode == ir::Opcode::Switch || use.opcode == ir::Opcode::Return) {
+                    break;
+                }
+                if (use.opcode == ir::Opcode::Store && use.op1 == ai.result && use.op2 != ai.result) {
+                    auto vTy = getValueType(use.op2);
+                    bool valIsPtr = isPointerValue_.count(use.op2) || (vTy && (vTy->isReference() || vTy->isPointer() || vTy->isTask()));
+                    std::string srcLLVM = valIsPtr ? "ptr" : (vTy ? llvmType(vTy) : "");
+                    if (!srcLLVM.empty() && srcLLVM == targetLLVM) {
+                        skipAllocaZero_.insert(ai.result);
+                    }
+                    break;
+                }
+                bool usesAlloc = false;
+                forEachInstOperandId(use, [&](ir::ValueId op) {
+                    if (op == ai.result) usesAlloc = true;
+                });
+                if (usesAlloc) break;
+            }
+        }
+    }
+
+    // Identify single-block non-escaping allocas for lifetime.start / lifetime.end
+    {
+        std::unordered_map<ir::ValueId, ir::ValueId> derivedRoot;
+        for (const auto& [aid, _] : allocasById) derivedRoot[aid] = aid;
+        bool prop = true;
+        while (prop) {
+            prop = false;
+            for (const auto& block : fn.blocks) {
+                for (const auto& inst : block->instructions) {
+                    if (inst.result == ir::InvalidValue || derivedRoot.count(inst.result)) continue;
+                    if (inst.opcode == ir::Opcode::GetFieldPtr || inst.opcode == ir::Opcode::GetArrayElemPtr ||
+                        inst.opcode == ir::Opcode::VariantPayloadPtr || inst.opcode == ir::Opcode::SoAGetFieldPtr) {
+                        auto it = derivedRoot.find(inst.op1);
+                        if (it != derivedRoot.end()) {
+                            derivedRoot[inst.result] = it->second;
+                            prop = true;
                         }
-                        bundleTy += " }";
-                        os << "  %v" << inst.result << " = alloca " << bundleTy << ", align 64\n";
                     }
                 }
             }
         }
-        // Emit PHI instructions first to satisfy LLVM SSA requirement
-        for (auto& inst : block->instructions) {
+
+        std::unordered_set<ir::ValueId> disqualified;
+        for (const auto& [aid, info] : allocasById) {
+            if (info.byteSize == 0 || (info.inst->strImm == "__tamarin_region") ||
+                (info.inst->type && info.inst->type->isSlab())) {
+                disqualified.insert(aid);
+            }
+        }
+        for (size_t bIdx = 0; bIdx < fn.blocks.size(); ++bIdx) {
+            for (const auto& inst : fn.blocks[bIdx]->instructions) {
+                forEachInstOperandId(inst, [&](ir::ValueId op) {
+                    auto it = derivedRoot.find(op);
+                    if (it == derivedRoot.end()) return;
+                    ir::ValueId rootId = it->second;
+                    if (disqualified.count(rootId)) return;
+                    if (allocasById[rootId].blockIdx != bIdx || inst.opcode == ir::Opcode::Phi) {
+                        disqualified.insert(rootId);
+                        return;
+                    }
+                    bool safeOp = false;
+                    if (inst.opcode == ir::Opcode::Load || inst.opcode == ir::Opcode::GetFieldPtr ||
+                        inst.opcode == ir::Opcode::GetArrayElemPtr || inst.opcode == ir::Opcode::VariantPayloadPtr ||
+                        inst.opcode == ir::Opcode::SoAGetFieldPtr || inst.opcode == ir::Opcode::ArrayLoad ||
+                        inst.opcode == ir::Opcode::BoundsCheck || inst.opcode == ir::Opcode::GetLen ||
+                        inst.opcode == ir::Opcode::TagGet || inst.opcode == ir::Opcode::TagSet) {
+                        safeOp = true;
+                    } else if (inst.opcode == ir::Opcode::Store && inst.op1 == op && inst.op2 != op) {
+                        safeOp = true;
+                    } else if (inst.opcode == ir::Opcode::ArrayStore && inst.op1 == op && inst.op3 != op) {
+                        safeOp = true;
+                    }
+                    if (!safeOp) {
+                        disqualified.insert(rootId);
+                    }
+                });
+            }
+        }
+        for (const auto& [aid, _] : allocasById) {
+            if (!disqualified.count(aid)) {
+                singleBlockAllocas_.insert(aid);
+            }
+        }
+        // Only treat Store of a pointer value as escape risk if target isn't an unescaped local alloca slot
+        for (const auto& block : fn.blocks) {
+            for (const auto& inst : block->instructions) {
+                if (inst.opcode == ir::Opcode::Store && isPointerValue_.count(inst.op2) &&
+                    !singleBlockAllocas_.count(inst.op1)) {
+                    hasAliasEscapeRisks = true;
+                }
+            }
+        }
+    }
+
+    std::string linkagePrefix;
+    if (fn.isExported && targetTriple_.isWindows()) {
+        linkagePrefix = "dllexport ";
+    } else if (fn.isLinkOnceODR) {
+        linkagePrefix = "linkonce_odr ";
+    }
+
+    os << "define " << linkagePrefix << formatCABIRetType(retSpec, fn.returnType) << " @" << fn.name << "(";
+    {
+        bool firstArg = true;
+        auto pushComma = [&]() {
+            if (!firstArg) os << ", ";
+            firstArg = false;
+        };
+        if (retSpec.kind == CABIKind::SRet) {
+            pushComma();
+            os << "ptr noalias sret(" << retSpec.structIRType << ") align " << retSpec.structAlign << " %cabi_sret_out";
+        }
+        for (size_t i = 0; i < fn.params.size(); ++i) {
+            auto pTy = fn.params[i].type;
+            auto pVal = fn.params[i].valueId;
+            const auto& pSpec = paramSpecs[i];
+            if (pSpec.kind == CABIKind::CoercePair) {
+                pushComma();
+                os << pSpec.primaryType << " %cabi_in_" << pVal << "_lo";
+                pushComma();
+                os << pSpec.secondaryType << " %cabi_in_" << pVal << "_hi";
+            } else if (pSpec.kind == CABIKind::CoerceSingle) {
+                pushComma();
+                os << pSpec.primaryType << " %cabi_in_" << pVal;
+            } else if (pSpec.kind == CABIKind::IndirectPtr) {
+                pushComma();
+                if (pSpec.useByVal) {
+                    os << "ptr byval(" << pSpec.structIRType << ") align " << pSpec.structAlign << " %cabi_in_" << pVal;
+                } else {
+                    os << "ptr %cabi_in_" << pVal;
+                }
+            } else if (pSpec.kind == CABIKind::ZeroExtBool) {
+                pushComma();
+                os << "i1 zeroext %v" << pVal;
+            } else if (pTy && (pTy->isReference() || pTy->isPointer() || pTy->isTask())) {
+                pushComma();
+                // BE-02: never emit nocapture without escape proof; emit noalias only on exclusive &T when safe
+                bool canNoAlias = !isCABI && !fn.name.ends_with("_destructor") &&
+                                  pTy->isRef() && !pTy->isConstRef &&
+                                  fn.params[i].name != "this" && !hasAliasEscapeRisks;
+                os << "ptr" << (canNoAlias ? " noalias" : "") << " %v" << pVal;
+            } else {
+                pushComma();
+                os << llvmType(pTy) << " %v" << pVal;
+            }
+        }
+    }
+    std::string fnAttrs = "mustprogress nounwind";
+    if (fn.isAlwaysInline) fnAttrs += " alwaysinline";
+    if (fn.isNoInline) fnAttrs += " noinline";
+    os << ") " << fnAttrs << " {\n";
+
+    std::ostringstream entryAllocaStream;
+    std::ostringstream entryParamUnboxStream;
+    if (retSpec.kind == CABIKind::CoerceSingle || retSpec.kind == CABIKind::CoercePair) {
+        size_t retBufBytes = std::max<size_t>(16, std::max(retSpec.structSize, llvmTypeByteSize(retSpec.primaryType)));
+        size_t retBufAlign = std::max<size_t>(8, retSpec.structAlign);
+        entryAllocaStream << "  %cabi_ret_tmp = alloca [" << retBufBytes << " x i8], align " << retBufAlign << "\n";
+    }
+
+    for (size_t i = 0; i < fn.params.size(); ++i) {
+        const auto& pSpec = paramSpecs[i];
+        auto pVal = fn.params[i].valueId;
+        if (pSpec.kind == CABIKind::IndirectPtr) {
+            entryParamUnboxStream << "  %v" << pVal << " = load " << pSpec.structIRType
+                                  << ", ptr %cabi_in_" << pVal << ", align " << pSpec.structAlign << "\n";
+        } else if (pSpec.kind == CABIKind::CoerceSingle || pSpec.kind == CABIKind::CoercePair) {
+            size_t bufBytes = std::max<size_t>(16, std::max(pSpec.structSize, llvmTypeByteSize(pSpec.primaryType)));
+            size_t bufAlign = std::max<size_t>(8, pSpec.structAlign);
+            std::string bufName = "%cabi_pbuf_" + std::to_string(pVal);
+            entryAllocaStream << "  " << bufName << " = alloca [" << bufBytes << " x i8], align " << bufAlign << "\n";
+            if (pSpec.kind == CABIKind::CoercePair) {
+                entryParamUnboxStream << "  store " << pSpec.primaryType << " %cabi_in_" << pVal << "_lo, ptr " << bufName << ", align " << bufAlign << "\n";
+                entryParamUnboxStream << "  %cabi_pbuf_hi_" << pVal << " = getelementptr inbounds i8, ptr " << bufName << ", i64 8\n";
+                entryParamUnboxStream << "  store " << pSpec.secondaryType << " %cabi_in_" << pVal << "_hi, ptr %cabi_pbuf_hi_" << pVal << ", align 8\n";
+            } else {
+                entryParamUnboxStream << "  store " << pSpec.primaryType << " %cabi_in_" << pVal << ", ptr " << bufName << ", align " << bufAlign << "\n";
+            }
+            entryParamUnboxStream << "  %v" << pVal << " = load " << pSpec.structIRType
+                                  << ", ptr " << bufName << ", align " << pSpec.structAlign << "\n";
+        }
+    }
+
+    // Hoist all IR stack allocations into entry block to prevent loop stack growth
+    for (const auto& b : fn.blocks) {
+        for (const auto& inst : b->instructions) {
+            if (inst.opcode == ir::Opcode::Alloca) {
+                std::string tyStr = (inst.strImm == "__tamarin_region") ? "%__tamarin_region" : llvmType(inst.type);
+                size_t align = 8;
+                if (inst.type) {
+                    align = std::max<size_t>(8, inst.type->alignment());
+                    if (inst.type->isArray()) {
+                        align = std::max<size_t>(64, align);
+                    } else if (inst.type->isRecord() || inst.type->isStruct()) {
+                        if (inst.type->size() >= 64) align = std::max<size_t>(align, 64);
+                        else if (inst.type->size() >= 32) align = std::max<size_t>(align, 32);
+                    }
+                }
+                entryAllocaStream << "  %v" << inst.result << " = alloca " << tyStr << ", align " << align << "\n";
+                allocaLLVMTypes_[inst.result] = tyStr;
+            } else if (inst.opcode == ir::Opcode::ArrayAlloc) {
+                auto elemTy = inst.type && inst.type->elementType ? inst.type->elementType : nullptr;
+                std::string elemStr = elemTy ? llvmType(elemTy) : "i32";
+                int64_t count = inst.intImm >= 0 ? inst.intImm : 0;
+                std::string tyStr = "[" + std::to_string(count) + " x " + elemStr + "]";
+                entryAllocaStream << "  %v" << inst.result << " = alloca " << tyStr << ", align 64\n";
+                allocaLLVMTypes_[inst.result] = tyStr;
+            } else if (inst.opcode == ir::Opcode::SoAArrayAlloc) {
+                auto elemTy = inst.type && inst.type->elementType ? inst.type->elementType : nullptr;
+                int64_t count = inst.intImm >= 0 ? inst.intImm : 0;
+                std::string bundleTy = "{ ";
+                if (elemTy && elemTy->isRecord()) {
+                    for (size_t i = 0; i < elemTy->structFields.size(); ++i) {
+                        if (i > 0) bundleTy += ", ";
+                        bundleTy += "[" + std::to_string(count) + " x " + llvmType(elemTy->structFields[i].type) + "]";
+                    }
+                }
+                bundleTy += " }";
+                entryAllocaStream << "  %v" << inst.result << " = alloca " << bundleTy << ", align 64\n";
+                allocaLLVMTypes_[inst.result] = bundleTy;
+            }
+        }
+    }
+
+    const int clangMaj = getClangMajorVersion();
+    struct EmittedBlock {
+        std::string label;
+        std::vector<const ir::Instruction*> phis;
+        std::string body;
+    };
+    std::vector<EmittedBlock> emittedBlocks;
+    emittedBlocks.reserve(fn.blocks.size());
+
+    std::ostringstream* prevEntryAllocas = nullptr;
+    (void)prevEntryAllocas;
+    // Note: store entryAllocaStream pointer via member? Better pass or hold temporary member: wait, single-threaded emitter!
+    // We'll emit cabi allocas directly if not inside a loop? Wait: we have member currentFn_; let's check if we have entryAllocaStream member. No need: post-process or track! Actually putting cabi temp allocas inline WITH lifetime.start/end is O(1) inside non-loop calls; wait in loops we WANT alloca hoisted to entry! Can we prefix `;;ALLOCA:` markers in blockBody and hoist them cleanly into entryAllocaStream when assembling? YES!! Zero extra header member needed, 6 lines of code, 100% loop-stack-safe!
+
+    for (size_t bIdx = 0; bIdx < fn.blocks.size(); ++bIdx) {
+        const auto& block = fn.blocks[bIdx];
+        EmittedBlock eb;
+        eb.label = block->label;
+        currentBlockEndLabel_ = block->label;
+        std::ostringstream bodyStream;
+
+        std::vector<std::pair<ir::ValueId, size_t>> blockLifetimes;
+        for (const auto& inst : block->instructions) {
             if (inst.opcode == ir::Opcode::Phi) {
-                emitInstruction(inst, os);
+                eb.phis.push_back(&inst);
+                continue;
             }
-        }
-        for (auto& inst : block->instructions) {
-            if (inst.opcode != ir::Opcode::Phi) {
-                emitInstruction(inst, os);
+            bool isTerm = (inst.opcode == ir::Opcode::Jump || inst.opcode == ir::Opcode::Branch ||
+                           inst.opcode == ir::Opcode::Switch || inst.opcode == ir::Opcode::Return);
+            if (isTerm) {
+                for (auto it = blockLifetimes.rbegin(); it != blockLifetimes.rend(); ++it) {
+                    emitLifetimeCall(bodyStream, false, clangMaj, it->second, "%v" + std::to_string(it->first));
+                }
+                blockLifetimes.clear();
             }
+            if ((inst.opcode == ir::Opcode::Alloca || inst.opcode == ir::Opcode::ArrayAlloc ||
+                 inst.opcode == ir::Opcode::SoAArrayAlloc) &&
+                inst.result != ir::InvalidValue && singleBlockAllocas_.count(inst.result)) {
+                const sema::Type* elemTy = (inst.type && inst.type->elementType) ? inst.type->elementType : nullptr;
+                size_t bytes = allocaStorageBytes(inst, elemTy);
+                emitLifetimeCall(bodyStream, true, clangMaj, bytes, "%v" + std::to_string(inst.result));
+                blockLifetimes.emplace_back(inst.result, bytes);
+            }
+            emitInstruction(inst, bodyStream);
         }
+
+        // Extract any hoisted `;ALLOCA:` lines emitted by C ABI calls into entryAllocaStream
+        std::string rawBody = bodyStream.str();
+        std::string cleanBody;
+        cleanBody.reserve(rawBody.size());
+        size_t pos = 0;
+        while (pos < rawBody.size()) {
+            size_t nl = rawBody.find('\n', pos);
+            std::string_view line = (nl == std::string::npos)
+                ? std::string_view(rawBody).substr(pos)
+                : std::string_view(rawBody).substr(pos, nl - pos + 1);
+            if (line.starts_with(";ALLOCA:")) {
+                entryAllocaStream << "  " << line.substr(8);
+            } else {
+                cleanBody.append(line);
+            }
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+        }
+        eb.body = std::move(cleanBody);
+        blockEndLabels_[block->label] = currentBlockEndLabel_;
+        emittedBlocks.push_back(std::move(eb));
+    }
+
+    for (size_t bIdx = 0; bIdx < emittedBlocks.size(); ++bIdx) {
+        const auto& eb = emittedBlocks[bIdx];
+        os << eb.label << ":\n";
+        if (bIdx == 0) {
+            os << entryAllocaStream.str();
+            os << entryParamUnboxStream.str();
+        }
+        for (const auto* phiInst : eb.phis) {
+            emitInstruction(*phiInst, os);
+        }
+        os << eb.body;
     }
 
     os << "}\n\n";
@@ -2336,12 +2979,60 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
         inst.opcode == ir::Opcode::TaskScopeBegin ||
         inst.opcode == ir::Opcode::AsyncTaskCreate ||
         inst.opcode == ir::Opcode::AsyncTaskAwait ||
-        (inst.opcode == ir::Opcode::Phi && ((inst.type && (inst.type->isReference() || inst.type->isPointer())) || (!inst.type && (isPointerValue_.count(inst.op1) || isPointerValue_.count(inst.op2))))) ||
-        ((inst.opcode == ir::Opcode::Load || inst.opcode == ir::Opcode::ArrayLoad || inst.opcode == ir::Opcode::Cast) && (inst.type && (inst.type->isReference() || inst.type->isPointer())))) {
+        (inst.opcode == ir::Opcode::Phi && ((inst.type && (inst.type->isReference() || inst.type->isPointer() || inst.type->isTask())) || (!inst.type && (isPointerValue_.count(inst.op1) || isPointerValue_.count(inst.op2))))) ||
+        ((inst.opcode == ir::Opcode::Load || inst.opcode == ir::Opcode::ArrayLoad || inst.opcode == ir::Opcode::AtomicLoad || inst.opcode == ir::Opcode::Cast) &&
+         (inst.type && (inst.type->isReference() || inst.type->isPointer() || inst.type->isTask())))) {
         if (inst.result != ir::InvalidValue) {
             isPointerValue_.insert(inst.result);
         }
     }
+
+    auto emitCheckedDivRem = [&](const char* opName, bool isSigned) {
+        std::string tyStr = inst.type ? llvmType(inst.type) : "i32";
+        std::string op1Str = formatOperand(inst.op1, inst.type);
+        std::string op2Str = formatOperand(inst.op2, inst.type);
+        auto c2It = intConstants_.find(inst.op2);
+        if (c2It != intConstants_.end() && c2It->second != 0 && (!isSigned || c2It->second != -1)) {
+            os << "  %v" << inst.result << " = " << opName << " " << tyStr
+               << " " << op1Str << ", " << op2Str << "\n";
+            return;
+        }
+        uint32_t dId = boundsCheckId_++;
+        os << "  %div_z_" << dId << " = icmp eq " << tyStr << " " << op2Str << ", 0\n";
+        if (isSigned) {
+            std::string minLit = computeIntMinLiteral(tyStr);
+            os << "  %div_min_" << dId << " = icmp eq " << tyStr << " " << op1Str << ", " << minLit << "\n";
+            os << "  %div_neg1_" << dId << " = icmp eq " << tyStr << " " << op2Str << ", -1\n";
+            os << "  %div_ovf_" << dId << " = and i1 %div_min_" << dId << ", %div_neg1_" << dId << "\n";
+            os << "  %div_bad_" << dId << " = or i1 %div_z_" << dId << ", %div_ovf_" << dId << "\n";
+        } else {
+            os << "  %div_bad_" << dId << " = add i1 %div_z_" << dId << ", 0\n";
+        }
+        os << "  br i1 %div_bad_" << dId << ", label %div_fail_" << dId << ", label %div_ok_" << dId << ", !prof !1\n";
+        os << "div_fail_" << dId << ":\n";
+        os << "  call void @__tamarin_div_error()\n";
+        os << "  unreachable\n";
+        os << "div_ok_" << dId << ":\n";
+        os << "  %v" << inst.result << " = " << opName << " " << tyStr << " " << op1Str << ", " << op2Str << "\n";
+        currentBlockEndLabel_ = "div_ok_" + std::to_string(dId);
+    };
+
+    auto emitMaskedShift = [&](const char* opName) {
+        std::string tyStr = inst.type ? llvmType(inst.type) : "i32";
+        int bits = integerTypeBitWidth(inst.type, tyStr);
+        int64_t mask = static_cast<int64_t>(bits - 1);
+        std::string op1Str = formatOperand(inst.op1, inst.type);
+        std::string op2Str = formatOperand(inst.op2, inst.type);
+        auto c2It = intConstants_.find(inst.op2);
+        if (c2It != intConstants_.end() && c2It->second >= 0 && c2It->second < bits) {
+            os << "  %v" << inst.result << " = " << opName << " " << tyStr
+               << " " << op1Str << ", " << op2Str << "\n";
+            return;
+        }
+        os << "  %sh_mask_" << inst.result << " = and " << tyStr << " " << op2Str << ", " << mask << "\n";
+        os << "  %v" << inst.result << " = " << opName << " " << tyStr
+           << " " << op1Str << ", %sh_mask_" << inst.result << "\n";
+    };
 
     switch (inst.opcode) {
         case ir::Opcode::Nop:
@@ -2391,27 +3082,19 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
             break;
 
         case ir::Opcode::SDiv:
-            os << "  %v" << inst.result << " = sdiv " << llvmType(inst.type)
-               << " " << formatOperand(inst.op1, inst.type)
-               << ", " << formatOperand(inst.op2, inst.type) << "\n";
+            emitCheckedDivRem("sdiv", true);
             break;
 
         case ir::Opcode::UDiv:
-            os << "  %v" << inst.result << " = udiv " << llvmType(inst.type)
-               << " " << formatOperand(inst.op1, inst.type)
-               << ", " << formatOperand(inst.op2, inst.type) << "\n";
+            emitCheckedDivRem("udiv", false);
             break;
 
         case ir::Opcode::SRem:
-            os << "  %v" << inst.result << " = srem " << llvmType(inst.type)
-               << " " << formatOperand(inst.op1, inst.type)
-               << ", " << formatOperand(inst.op2, inst.type) << "\n";
+            emitCheckedDivRem("srem", true);
             break;
 
         case ir::Opcode::URem:
-            os << "  %v" << inst.result << " = urem " << llvmType(inst.type)
-               << " " << formatOperand(inst.op1, inst.type)
-               << ", " << formatOperand(inst.op2, inst.type) << "\n";
+            emitCheckedDivRem("urem", false);
             break;
 
         case ir::Opcode::FAdd:
@@ -2457,21 +3140,15 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
             break;
 
         case ir::Opcode::Shl:
-            os << "  %v" << inst.result << " = shl " << llvmType(inst.type)
-               << " " << formatOperand(inst.op1, inst.type)
-               << ", " << formatOperand(inst.op2, inst.type) << "\n";
+            emitMaskedShift("shl");
             break;
 
         case ir::Opcode::AShr:
-            os << "  %v" << inst.result << " = ashr " << llvmType(inst.type)
-               << " " << formatOperand(inst.op1, inst.type)
-               << ", " << formatOperand(inst.op2, inst.type) << "\n";
+            emitMaskedShift("ashr");
             break;
 
         case ir::Opcode::LShr:
-            os << "  %v" << inst.result << " = lshr " << llvmType(inst.type)
-               << " " << formatOperand(inst.op1, inst.type)
-               << ", " << formatOperand(inst.op2, inst.type) << "\n";
+            emitMaskedShift("lshr");
             break;
 
         case ir::Opcode::ICmpSLt: {
@@ -2589,24 +3266,89 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
         }
 
         case ir::Opcode::Alloca: {
-            std::string tyStr = llvmType(inst.type);
-            os << "  store " << tyStr << " " << zeroValue(inst.type) << ", ptr %v" << inst.result << "\n";
+            if (!skipAllocaZero_.count(inst.result)) {
+                auto it = allocaLLVMTypes_.find(inst.result);
+                std::string tyStr = (it != allocaLLVMTypes_.end()) ? it->second : llvmType(inst.type);
+                std::string zVal = (inst.strImm == "__tamarin_region") ? "zeroinitializer" : zeroValue(inst.type);
+                size_t align = computeSafeAccessAlign(inst.type, inst.result);
+                os << "  store " << tyStr << " " << zVal << ", ptr %v" << inst.result
+                   << ", align " << align << "\n";
+            }
             break;
         }
 
         case ir::Opcode::Load: {
             auto loadedTy = inst.type ? llvmType(inst.type) : "i32";
+            size_t align = computeSafeAccessAlign(inst.type, inst.op1);
             os << "  %v" << inst.result << " = load " << loadedTy
-               << ", ptr %v" << inst.op1 << "\n";
+               << ", ptr %v" << inst.op1 << ", align " << align << "\n";
             break;
         }
 
         case ir::Opcode::Store: {
             auto valTy = getValueType(inst.op2);
             if (!valTy) valTy = inst.type;
+            auto dstTy = getValueType(inst.op1);
+            const sema::Type* dstArrayTy = nullptr;
+            if (dstTy && dstTy->isArray()) {
+                dstArrayTy = dstTy;
+            } else if (dstTy && dstTy->isReference() && dstTy->elementType && dstTy->elementType->isArray() &&
+                       isPointerValue_.count(inst.op1)) {
+                // Distinguish GetFieldPtr / Alloca-array vs Alloca-of-ptr-to-array (only unwrap Reference when dst isn't an Alloca(ptr))
+                bool isPtrSlot = false;
+                if (currentFn_) {
+                    for (const auto& b : currentFn_->blocks) {
+                        for (const auto& bi : b->instructions) {
+                            if (bi.result == inst.op1 && bi.opcode == ir::Opcode::Alloca &&
+                                bi.type && bi.type->isReference()) {
+                                isPtrSlot = true;
+                                break;
+                            }
+                        }
+                        if (isPtrSlot) break;
+                    }
+                }
+                if (!isPtrSlot) {
+                    dstArrayTy = dstTy->elementType;
+                }
+            }
+
+            if (dstArrayTy && valTy && valTy->isArray() && isPointerValue_.count(inst.op2)) {
+                // Fixed-array assignment from another array buffer (BE-11)
+                size_t dstBytes = dstArrayTy->size();
+                size_t copyBytes = std::min(dstBytes, valTy->size());
+                if (copyBytes > 0) {
+                    os << "  call void @llvm.memmove.p0.p0.i64(ptr %v" << inst.op1
+                       << ", ptr %v" << inst.op2 << ", i64 " << copyBytes << ", i1 false)\n";
+                }
+                break;
+            }
+            if (dstArrayTy && valTy && valTy->isArrayView()) {
+                // Fixed-array assignment from bounded slice/view with length verification (BE-11)
+                uint32_t chkId = boundsCheckId_++;
+                int64_t expectedLen = dstArrayTy->arraySize >= 0 ? dstArrayTy->arraySize : 0;
+                size_t copyBytes = dstArrayTy->size();
+                os << "  %arr_cp_src_" << chkId << " = extractvalue { ptr, i64 } %v" << inst.op2 << ", 0\n";
+                os << "  %arr_cp_len_" << chkId << " = extractvalue { ptr, i64 } %v" << inst.op2 << ", 1\n";
+                os << "  %arr_cp_bad_" << chkId << " = icmp ne i64 %arr_cp_len_" << chkId << ", " << expectedLen << "\n";
+                os << "  br i1 %arr_cp_bad_" << chkId << ", label %arr_assign_fail_" << chkId
+                   << ", label %arr_assign_ok_" << chkId << ", !prof !1\n";
+                os << "arr_assign_fail_" << chkId << ":\n";
+                os << "  call void @__tamarin_bounds_error()\n";
+                os << "  unreachable\n";
+                os << "arr_assign_ok_" << chkId << ":\n";
+                if (copyBytes > 0) {
+                    os << "  call void @llvm.memmove.p0.p0.i64(ptr %v" << inst.op1
+                       << ", ptr %arr_cp_src_" << chkId << ", i64 " << copyBytes << ", i1 false)\n";
+                }
+                currentBlockEndLabel_ = "arr_assign_ok_" + std::to_string(chkId);
+                break;
+            }
+
             std::string tyStr = "i32";
-            bool isValPtr = (valTy && (valTy->isReference() || valTy->isArray() || valTy->isPointer())) ||
-                            isPointerValue_.count(inst.op2);
+            // BE-11 / BE-33: NEVER coerce loaded Array values to ptr; DO treat Task as ptr
+            bool isValPtr = isPointerValue_.count(inst.op2) ||
+                            (valTy && (valTy->isReference() || valTy->isPointer() || valTy->isTask()));
             if (isValPtr) {
                 tyStr = "ptr";
             } else if (valTy) {
@@ -2614,8 +3356,10 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
             }
             std::string valStr = formatOperand(inst.op2, valTy);
             if (isValPtr && (valStr == "0" || valStr.empty())) valStr = "null";
+            size_t align = computeSafeAccessAlign(isValPtr ? nullptr : valTy, inst.op1, isValPtr ? 8 : 1);
+            if (isValPtr) align = 8;
             os << "  store " << tyStr << " " << valStr
-               << ", ptr %v" << inst.op1 << "\n";
+               << ", ptr %v" << inst.op1 << ", align " << align << "\n";
             break;
         }
 
@@ -2638,29 +3382,37 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
 
         case ir::Opcode::TagGet: {
             const sema::Type* eTy = (inst.type && inst.type->isEnum()) ? inst.type : getValueType(inst.op1);
+            if (eTy && eTy->isReference()) eTy = eTy->elementType;
             if (eTy && eTy->isNicheOptimized) {
-                os << "  %v" << inst.result << "_cmp = icmp eq i64 " << formatOperand(inst.op1) << ", 0\n";
+                if (isPointerValue_.count(inst.op1)) {
+                    os << "  %v" << inst.result << "_nptr = load i64, ptr %v" << inst.op1 << ", align 8\n";
+                    os << "  %v" << inst.result << "_cmp = icmp eq i64 %v" << inst.result << "_nptr, 0\n";
+                } else {
+                    os << "  %v" << inst.result << "_cmp = icmp eq i64 " << formatOperand(inst.op1) << ", 0\n";
+                }
                 os << "  %v" << inst.result << " = select i1 %v" << inst.result << "_cmp, i32 1, i32 0\n";
             } else {
-                os << "  %v" << inst.result << " = load i32, ptr %v" << inst.op1 << "\n";
+                os << "  %v" << inst.result << " = load i32, ptr %v" << inst.op1 << ", align 4\n";
             }
             break;
         }
 
         case ir::Opcode::TagSet: {
             const sema::Type* eTy = (inst.type && inst.type->isEnum()) ? inst.type : getValueType(inst.op1);
+            if (eTy && eTy->isReference()) eTy = eTy->elementType;
             if (eTy && eTy->isNicheOptimized) {
                 if (inst.intImm == 1) {
-                    os << "  store i64 0, ptr %v" << inst.op1 << "\n";
+                    os << "  store i64 0, ptr %v" << inst.op1 << ", align 8\n";
                 }
             } else {
-                os << "  store i32 " << inst.intImm << ", ptr %v" << inst.op1 << "\n";
+                os << "  store i32 " << inst.intImm << ", ptr %v" << inst.op1 << ", align 4\n";
             }
             break;
         }
 
         case ir::Opcode::VariantPayloadPtr: {
             const sema::Type* eTy = (inst.type && inst.type->isEnum()) ? inst.type : getValueType(inst.op1);
+            if (eTy && eTy->isReference()) eTy = eTy->elementType;
             if (eTy && eTy->isNicheOptimized) {
                 os << "  %v" << inst.result << " = getelementptr i8, ptr %v" << inst.op1 << ", i64 0\n";
             } else {
@@ -2706,7 +3458,7 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
 
         case ir::Opcode::Switch: {
             auto valTy = getValueType(inst.op1);
-            std::string tyStr = (valTy && valTy->isInteger()) ? llvmType(valTy) : "i32";
+            std::string tyStr = (valTy && (valTy->isInteger() || valTy->isBool())) ? llvmType(valTy) : "i32";
             os << "  switch " << tyStr << " " << formatOperand(inst.op1, valTy)
                << ", label %" << inst.label1 << " [\n";
             for (const auto& [caseVal, caseLabel] : inst.switchCases) {
@@ -2719,16 +3471,50 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
         case ir::Opcode::Return:
             if (inst.op1 != ir::InvalidValue) {
                 const sema::Type* fnRetTy = (currentFn_ && currentFn_->returnType) ? currentFn_->returnType : getValueType(inst.op1);
-                std::string tyStr = "i32";
-                bool isRetPtr = (fnRetTy && (fnRetTy->isPointer() || fnRetTy->isReference())) ||
+                bool isRetPtr = (fnRetTy && (fnRetTy->isPointer() || fnRetTy->isReference() || fnRetTy->isTask())) ||
                                 (!fnRetTy && isPointerValue_.count(inst.op1));
-                if (isRetPtr) {
-                    tyStr = "ptr";
-                } else if (fnRetTy) {
-                    tyStr = llvmType(fnRetTy);
-                }
                 std::string opStr = formatOperand(inst.op1, fnRetTy);
                 if (isRetPtr && (opStr == "0" || opStr.empty())) opStr = "null";
+
+                if (currentFn_ && isCABIFunction(*currentFn_)) {
+                    CABIArgSpec retSpec = classifyCABIReturn(fnRetTy);
+                    if (retSpec.kind == CABIKind::SRet) {
+                        os << "  store " << retSpec.structIRType << " " << opStr
+                           << ", ptr %cabi_sret_out, align " << retSpec.structAlign << "\n";
+                        os << "  ret void\n";
+                        break;
+                    } else if (retSpec.kind == CABIKind::CoerceSingle || retSpec.kind == CABIKind::CoercePair) {
+                        uint32_t rId = callOpId_++;
+                        size_t align = std::max<size_t>(8, retSpec.structAlign);
+                        size_t bufBytes = std::max<size_t>(16, retSpec.structSize);
+                        const int clangMaj = getClangMajorVersion();
+                        emitLifetimeCall(os, true, clangMaj, bufBytes, "%cabi_ret_tmp");
+                        os << "  store " << retSpec.structIRType << " " << opStr
+                           << ", ptr %cabi_ret_tmp, align " << align << "\n";
+                        if (retSpec.kind == CABIKind::CoercePair) {
+                            os << "  %ret_lo_" << rId << " = load " << retSpec.primaryType
+                               << ", ptr %cabi_ret_tmp, align " << align << "\n";
+                            os << "  %ret_hi_p_" << rId << " = getelementptr inbounds i8, ptr %cabi_ret_tmp, i64 8\n";
+                            os << "  %ret_hi_" << rId << " = load " << retSpec.secondaryType
+                               << ", ptr %ret_hi_p_" << rId << ", align 8\n";
+                            emitLifetimeCall(os, false, clangMaj, bufBytes, "%cabi_ret_tmp");
+                            std::string pairTy = "{ " + retSpec.primaryType + ", " + retSpec.secondaryType + " }";
+                            os << "  %ret_p0_" << rId << " = insertvalue " << pairTy << " undef, "
+                               << retSpec.primaryType << " %ret_lo_" << rId << ", 0\n";
+                            os << "  %ret_p1_" << rId << " = insertvalue " << pairTy << " %ret_p0_" << rId
+                               << ", " << retSpec.secondaryType << " %ret_hi_" << rId << ", 1\n";
+                            os << "  ret " << pairTy << " %ret_p1_" << rId << "\n";
+                        } else {
+                            os << "  %ret_c_" << rId << " = load " << retSpec.primaryType
+                               << ", ptr %cabi_ret_tmp, align " << align << "\n";
+                            emitLifetimeCall(os, false, clangMaj, bufBytes, "%cabi_ret_tmp");
+                            os << "  ret " << retSpec.primaryType << " %ret_c_" << rId << "\n";
+                        }
+                        break;
+                    }
+                }
+
+                std::string tyStr = isRetPtr ? "ptr" : (fnRetTy ? llvmType(fnRetTy) : "i32");
                 os << "  ret " << tyStr << " " << opStr << "\n";
             } else {
                 os << "  ret void\n";
@@ -2744,12 +3530,14 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
                 if (inst.result != ir::InvalidValue) {
                     os << "%v" << inst.result << " = ";
                 }
-                os << "call " << llvmType(inst.type) << " %callee_fn_" << cId << "(ptr %callee_env_" << cId;
+                std::string retLL = (inst.type && (inst.type->isReference() || inst.type->isPointer() || inst.type->isTask()))
+                                    ? "ptr" : llvmType(inst.type);
+                os << "call " << retLL << " %callee_fn_" << cId << "(ptr %callee_env_" << cId;
                 for (size_t i = 0; i < inst.callArgs.size(); ++i) {
                     os << ", ";
                     auto argTy = getValueType(inst.callArgs[i]);
                     std::string tyStr = "i32";
-                    if (isPointerValue_.count(inst.callArgs[i]) || (argTy && argTy->isReference())) {
+                    if (isPointerValue_.count(inst.callArgs[i]) || (argTy && (argTy->isReference() || argTy->isPointer() || argTy->isTask()))) {
                         tyStr = "ptr";
                     } else if (argTy) {
                         tyStr = llvmType(argTy);
@@ -2777,62 +3565,170 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
                     break;
                 }
                 const ir::IRFunction* targetFn = nullptr;
-                auto it = functionMap_.find(inst.strImm);
-                if (it != functionMap_.end()) {
-                    targetFn = it->second;
+                auto fnIt = functionMap_.find(inst.strImm);
+                if (fnIt != functionMap_.end()) {
+                    targetFn = fnIt->second;
                 }
-                bool isCABI = targetFn && (targetFn->linkage == "C" || targetFn->isExported || (targetFn->isExtern && targetFn->linkage.empty()));
+                const bool isCABI = targetFn && isCABIFunction(*targetFn);
+                const sema::Type* retTy = (targetFn && targetFn->returnType) ? targetFn->returnType : inst.type;
+                const CABIArgSpec retSpec = isCABI ? classifyCABIReturn(retTy) : CABIArgSpec{};
+                const int clangMaj = getClangMajorVersion();
 
+                struct ScopedTempAlloca {
+                    std::string name;
+                    size_t bytes;
+                };
+                std::vector<ScopedTempAlloca> callLifetimeTemps;
                 std::vector<std::string> argTokens;
+
+                std::string sretName;
+                if (retSpec.kind == CABIKind::SRet) {
+                    uint32_t sId = callOpId_++;
+                    sretName = "%cabi_sret_" + std::to_string(sId);
+                    size_t sBytes = std::max<size_t>(1, retSpec.structSize);
+                    os << ";ALLOCA:" << sretName << " = alloca " << retSpec.structIRType
+                       << ", align " << retSpec.structAlign << "\n";
+                    emitLifetimeCall(os, true, clangMaj, sBytes, sretName);
+                    callLifetimeTemps.push_back({sretName, sBytes});
+                    argTokens.push_back("ptr noalias sret(" + retSpec.structIRType + ") align " +
+                                        std::to_string(retSpec.structAlign) + " " + sretName);
+                }
+
                 for (size_t i = 0; i < inst.callArgs.size(); ++i) {
                     const sema::Type* expectedParamTy = (targetFn && i < targetFn->params.size()) ? targetFn->params[i].type : nullptr;
                     auto argTy = getValueType(inst.callArgs[i]);
                     if (!argTy && expectedParamTy) argTy = expectedParamTy;
-
                     const sema::Type* effTy = expectedParamTy ? expectedParamTy : argTy;
-                    if (isCABI && isStructPassedByPointerInCABI(effTy)) {
-                        if (isPointerValue_.count(inst.callArgs[i])) {
-                            argTokens.push_back("ptr %v" + std::to_string(inst.callArgs[i]));
-                        } else {
-                            uint32_t tmpId = callOpId_++;
-                            std::string stType = llvmType(argTy ? argTy : effTy);
-                            os << "  %cabi_arg_" << tmpId << " = alloca " << stType << ", align 8\n";
-                            os << "  store " << stType << " " << formatOperand(inst.callArgs[i], argTy) << ", ptr %cabi_arg_" << tmpId << ", align 8\n";
-                            argTokens.push_back("ptr %cabi_arg_" + std::to_string(tmpId));
-                        }
-                    } else if (isCABI && !getCABISmallStructIntType(effTy).empty()) {
-                        std::string intTy = getCABISmallStructIntType(effTy);
+                    const CABIArgSpec pSpec = isCABI ? classifyCABIParam(effTy) : CABIArgSpec{};
+
+                    if (pSpec.kind == CABIKind::IndirectPtr) {
                         uint32_t tmpId = callOpId_++;
-                        std::string stType = llvmType(argTy ? argTy : effTy);
+                        std::string argBuf = "%cabi_arg_" + std::to_string(tmpId);
+                        size_t aBytes = std::max<size_t>(1, pSpec.structSize);
+                        os << ";ALLOCA:" << argBuf << " = alloca " << pSpec.structIRType
+                           << ", align " << pSpec.structAlign << "\n";
+                        emitLifetimeCall(os, true, clangMaj, aBytes, argBuf);
+                        callLifetimeTemps.push_back({argBuf, aBytes});
                         if (isPointerValue_.count(inst.callArgs[i])) {
-                            os << "  %cabi_cast_" << tmpId << " = load " << intTy << ", ptr %v" << inst.callArgs[i] << ", align 1\n";
+                            os << "  call void @llvm.memcpy.p0.p0.i64(ptr " << argBuf
+                               << ", ptr %v" << inst.callArgs[i] << ", i64 " << aBytes << ", i1 false)\n";
                         } else {
-                            os << "  %cabi_arg_" << tmpId << " = alloca " << stType << ", align 8\n";
-                            os << "  store " << stType << " " << formatOperand(inst.callArgs[i], argTy) << ", ptr %cabi_arg_" << tmpId << ", align 8\n";
-                            os << "  %cabi_cast_" << tmpId << " = load " << intTy << ", ptr %cabi_arg_" << tmpId << ", align 1\n";
+                            os << "  store " << pSpec.structIRType << " " << formatOperand(inst.callArgs[i], argTy)
+                               << ", ptr " << argBuf << ", align " << pSpec.structAlign << "\n";
                         }
-                        argTokens.push_back(intTy + " %cabi_cast_" + std::to_string(tmpId));
+                        if (pSpec.useByVal) {
+                            argTokens.push_back("ptr byval(" + pSpec.structIRType + ") align " +
+                                                std::to_string(pSpec.structAlign) + " " + argBuf);
+                        } else {
+                            argTokens.push_back("ptr " + argBuf);
+                        }
+                    } else if (pSpec.kind == CABIKind::CoerceSingle || pSpec.kind == CABIKind::CoercePair) {
+                        uint32_t tmpId = callOpId_++;
+                        size_t align = std::max<size_t>(8, pSpec.structAlign);
+                        size_t bufBytes = std::max<size_t>(16, pSpec.structSize);
+                        std::string srcPtr;
+                        bool canReadDirectly = isPointerValue_.count(inst.callArgs[i]) && pSpec.structSize >= 16;
+                        if (canReadDirectly) {
+                            srcPtr = "%v" + std::to_string(inst.callArgs[i]);
+                        } else {
+                            srcPtr = "%cabi_arg_" + std::to_string(tmpId);
+                            os << ";ALLOCA:" << srcPtr << " = alloca [" << bufBytes << " x i8], align " << align << "\n";
+                            emitLifetimeCall(os, true, clangMaj, bufBytes, srcPtr);
+                            callLifetimeTemps.push_back({srcPtr, bufBytes});
+                            if (isPointerValue_.count(inst.callArgs[i])) {
+                                os << "  call void @llvm.memcpy.p0.p0.i64(ptr " << srcPtr
+                                   << ", ptr %v" << inst.callArgs[i] << ", i64 " << pSpec.structSize << ", i1 false)\n";
+                            } else {
+                                os << "  store " << pSpec.structIRType << " " << formatOperand(inst.callArgs[i], argTy)
+                                   << ", ptr " << srcPtr << ", align " << align << "\n";
+                            }
+                        }
+                        if (pSpec.kind == CABIKind::CoercePair) {
+                            os << "  %cabi_lo_" << tmpId << " = load " << pSpec.primaryType << ", ptr " << srcPtr << ", align " << align << "\n";
+                            os << "  %cabi_hp_" << tmpId << " = getelementptr inbounds i8, ptr " << srcPtr << ", i64 8\n";
+                            os << "  %cabi_hi_" << tmpId << " = load " << pSpec.secondaryType << ", ptr %cabi_hp_" << tmpId << ", align 8\n";
+                            argTokens.push_back(pSpec.primaryType + " %cabi_lo_" + std::to_string(tmpId));
+                            argTokens.push_back(pSpec.secondaryType + " %cabi_hi_" + std::to_string(tmpId));
+                        } else {
+                            os << "  %cabi_c_" << tmpId << " = load " << pSpec.primaryType << ", ptr " << srcPtr << ", align " << align << "\n";
+                            argTokens.push_back(pSpec.primaryType + " %cabi_c_" + std::to_string(tmpId));
+                        }
+                    } else if (pSpec.kind == CABIKind::ZeroExtBool) {
+                        argTokens.push_back("i1 zeroext " + formatOperand(inst.callArgs[i], argTy));
                     } else {
                         std::string tyStr = "i32";
-                        if (isPointerValue_.count(inst.callArgs[i]) || (argTy && argTy->isReference())) {
+                        bool isArgPtr = isPointerValue_.count(inst.callArgs[i]) ||
+                                        (effTy && (effTy->isReference() || effTy->isPointer() || effTy->isTask()));
+                        if (isArgPtr) {
                             tyStr = "ptr";
                         } else if (argTy) {
                             tyStr = llvmType(argTy);
                         }
-                        argTokens.push_back(tyStr + " " + formatOperand(inst.callArgs[i], argTy));
+                        std::string valStr = formatOperand(inst.callArgs[i], argTy);
+                        if (isArgPtr && (valStr == "0" || valStr.empty())) valStr = "null";
+                        argTokens.push_back(tyStr + " " + valStr);
                     }
                 }
 
-                os << "  ";
-                if (inst.result != ir::InvalidValue) {
-                    os << "%v" << inst.result << " = ";
+                std::string callRetLL;
+                bool needUnboxRet = (retSpec.kind == CABIKind::CoerceSingle || retSpec.kind == CABIKind::CoercePair);
+                std::string rawCallRes;
+                if (retSpec.kind == CABIKind::SRet) {
+                    callRetLL = "void";
+                } else if (retSpec.kind == CABIKind::ZeroExtBool) {
+                    callRetLL = "zeroext i1";
+                    if (inst.result != ir::InvalidValue) rawCallRes = "%v" + std::to_string(inst.result);
+                } else if (retSpec.kind == CABIKind::CoerceSingle) {
+                    callRetLL = retSpec.primaryType;
+                    if (inst.result != ir::InvalidValue) rawCallRes = "%cabi_rawret_" + std::to_string(inst.result);
+                } else if (retSpec.kind == CABIKind::CoercePair) {
+                    callRetLL = "{ " + retSpec.primaryType + ", " + retSpec.secondaryType + " }";
+                    if (inst.result != ir::InvalidValue) rawCallRes = "%cabi_rawret_" + std::to_string(inst.result);
+                } else {
+                    callRetLL = (inst.type && (inst.type->isReference() || inst.type->isPointer() || inst.type->isTask()))
+                                ? "ptr" : llvmType(inst.type);
+                    if (inst.result != ir::InvalidValue) rawCallRes = "%v" + std::to_string(inst.result);
                 }
-                os << "call " << llvmType(inst.type) << " @" << inst.strImm << "(";
+
+                os << "  ";
+                if (!rawCallRes.empty()) {
+                    os << rawCallRes << " = ";
+                }
+                os << "call " << callRetLL << " @" << inst.strImm << "(";
                 for (size_t i = 0; i < argTokens.size(); ++i) {
                     if (i > 0) os << ", ";
                     os << argTokens[i];
                 }
                 os << ")\n";
+
+                if (retSpec.kind == CABIKind::SRet && inst.result != ir::InvalidValue) {
+                    os << "  %v" << inst.result << " = load " << retSpec.structIRType
+                       << ", ptr " << sretName << ", align " << retSpec.structAlign << "\n";
+                } else if (needUnboxRet && inst.result != ir::InvalidValue) {
+                    uint32_t uId = callOpId_++;
+                    size_t align = std::max<size_t>(8, retSpec.structAlign);
+                    size_t bufBytes = std::max<size_t>(16, retSpec.structSize);
+                    std::string retTmp = "%cabi_cret_" + std::to_string(uId);
+                    os << ";ALLOCA:" << retTmp << " = alloca [" << bufBytes << " x i8], align " << align << "\n";
+                    emitLifetimeCall(os, true, clangMaj, bufBytes, retTmp);
+                    if (retSpec.kind == CABIKind::CoercePair) {
+                        std::string pairTy = "{ " + retSpec.primaryType + ", " + retSpec.secondaryType + " }";
+                        os << "  %cret_lo_" << uId << " = extractvalue " << pairTy << " " << rawCallRes << ", 0\n";
+                        os << "  %cret_hi_" << uId << " = extractvalue " << pairTy << " " << rawCallRes << ", 1\n";
+                        os << "  store " << retSpec.primaryType << " %cret_lo_" << uId << ", ptr " << retTmp << ", align " << align << "\n";
+                        os << "  %cret_hp_" << uId << " = getelementptr inbounds i8, ptr " << retTmp << ", i64 8\n";
+                        os << "  store " << retSpec.secondaryType << " %cret_hi_" << uId << ", ptr %cret_hp_" << uId << ", align 8\n";
+                    } else {
+                        os << "  store " << retSpec.primaryType << " " << rawCallRes << ", ptr " << retTmp << ", align " << align << "\n";
+                    }
+                    os << "  %v" << inst.result << " = load " << retSpec.structIRType
+                       << ", ptr " << retTmp << ", align " << retSpec.structAlign << "\n";
+                    emitLifetimeCall(os, false, clangMaj, bufBytes, retTmp);
+                }
+
+                for (auto it = callLifetimeTemps.rbegin(); it != callLifetimeTemps.rend(); ++it) {
+                    emitLifetimeCall(os, false, clangMaj, it->bytes, it->name);
+                }
             }
             break;
         }
@@ -2889,6 +3785,13 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
             auto idxTy = getValueType(inst.op2);
             std::string idxTyStr = idxTy ? llvmType(idxTy) : "i64";
 
+            size_t align = (arrTy && arrTy->isArrayView())
+                ? std::min<size_t>(16, elemTy ? std::max<size_t>(1, elemTy->alignment()) : 4)
+                : computeSafeAccessAlign(elemTy, inst.op1, 1);
+            if (elemTy && align > 1 && (elemTy->size() == 0 || elemTy->size() % align != 0)) {
+                align = std::min<size_t>(align, 1);
+            }
+
             if (arrTy && arrTy->isArrayView()) {
                 os << "  %arr_ptr_" << inst.result << " = extractvalue { ptr, i64 } %v" << inst.op1 << ", 0\n";
                 os << "  %gep_" << inst.result << " = getelementptr inbounds " << elemStr << ", ptr %arr_ptr_"
@@ -2897,7 +3800,7 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
                 os << "  %gep_" << inst.result << " = getelementptr inbounds " << elemStr << ", ptr %v"
                    << inst.op1 << ", " << idxTyStr << " " << formatOperand(inst.op2, idxTy) << "\n";
             }
-            os << "  %v" << inst.result << " = load " << elemStr << ", ptr %gep_" << inst.result << "\n";
+            os << "  %v" << inst.result << " = load " << elemStr << ", ptr %gep_" << inst.result << ", align " << align << "\n";
             break;
         }
 
@@ -2907,8 +3810,11 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
             auto valTy = getValueType(inst.op3);
             auto elemTy = (arrTy && arrTy->elementType) ? arrTy->elementType : (valTy ? valTy : nullptr);
             std::string elemStr = elemTy ? llvmType(elemTy) : "i32";
+            bool isValPtr = isPointerValue_.count(inst.op3) ||
+                            (elemTy && (elemTy->isReference() || elemTy->isPointer() || elemTy->isTask())) ||
+                            (valTy && (valTy->isReference() || valTy->isPointer() || valTy->isTask()));
             std::string valTyStr = "i32";
-            if (isPointerValue_.count(inst.op3) || (elemTy && elemTy->isReference()) || (valTy && valTy->isReference())) {
+            if (isValPtr) {
                 valTyStr = "ptr";
             } else if (valTy) {
                 valTyStr = llvmType(valTy);
@@ -2917,6 +3823,13 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
             }
             auto idxTy = getValueType(inst.op2);
             std::string idxTyStr = idxTy ? llvmType(idxTy) : "i64";
+            size_t align = isValPtr ? 8
+                : ((arrTy && arrTy->isArrayView())
+                    ? std::min<size_t>(16, elemTy ? std::max<size_t>(1, elemTy->alignment()) : 4)
+                    : computeSafeAccessAlign(elemTy, inst.op1, 1));
+            if (!isValPtr && elemTy && align > 1 && (elemTy->size() == 0 || elemTy->size() % align != 0)) {
+                align = 1;
+            }
 
             if (arrTy && arrTy->isArrayView()) {
                 os << "  %arr_ptr_st_" << gepId << " = extractvalue { ptr, i64 } %v" << inst.op1 << ", 0\n";
@@ -2926,8 +3839,10 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
                 os << "  %gep_store_" << gepId << " = getelementptr inbounds " << elemStr << ", ptr %v"
                    << inst.op1 << ", " << idxTyStr << " " << formatOperand(inst.op2, idxTy) << "\n";
             }
-            os << "  store " << valTyStr << " " << formatOperand(inst.op3, valTy)
-               << ", ptr %gep_store_" << gepId << "\n";
+            std::string valStr = formatOperand(inst.op3, valTy);
+            if (isValPtr && (valStr == "0" || valStr.empty())) valStr = "null";
+            os << "  store " << valTyStr << " " << valStr
+               << ", ptr %gep_store_" << gepId << ", align " << align << "\n";
             break;
         }
 
@@ -2979,6 +3894,7 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
             os << "  call void @__tamarin_bounds_error()\n";
             os << "  unreachable\n";
             os << "bchk_ok_" << chkId << ":\n";
+            currentBlockEndLabel_ = "bchk_ok_" + std::to_string(chkId);
             break;
         }
 
@@ -3021,29 +3937,58 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
             std::string toTyStr = toTy ? llvmType(toTy) : "i32";
             std::string opStr = formatOperand(inst.op1, fromTy);
 
-            bool isFromPtr = isPointerValue_.count(inst.op1) || (fromTy && fromTy->isReference());
-            bool isToPtr = (toTy && toTy->isReference());
-            if (isFromPtr) fromTyStr = "ptr";
+            bool isFromPtr = isPointerValue_.count(inst.op1) ||
+                             (fromTy && (fromTy->isReference() || fromTy->isPointer() || fromTy->isTask()));
+            bool isToPtr = (toTy && (toTy->isReference() || toTy->isPointer() || toTy->isTask()));
+            if (isFromPtr) {
+                fromTyStr = "ptr";
+                if (opStr == "0" || opStr.empty()) opStr = "null";
+            }
             if (isToPtr) toTyStr = "ptr";
 
             if (isFromPtr && isToPtr) {
                 os << "  %v" << inst.result << " = bitcast ptr " << opStr << " to ptr\n";
             } else if (isFromPtr && toTy && (toTy->isInteger() || toTy->isHandle())) {
                 os << "  %v" << inst.result << " = ptrtoint ptr " << opStr << " to " << toTyStr << "\n";
-            } else if (fromTy && (fromTy->isInteger() || fromTy->isHandle()) && isToPtr) {
-                os << "  %v" << inst.result << " = inttoptr " << fromTyStr << " " << opStr << " to ptr\n";
+            } else if (fromTy && (fromTy->isInteger() || fromTy->isHandle() || fromTy->isBool()) && isToPtr) {
+                if (opStr == "0" || opStr.empty()) {
+                    os << "  %v" << inst.result << " = bitcast ptr null to ptr\n";
+                } else {
+                    os << "  %v" << inst.result << " = inttoptr " << fromTyStr << " " << opStr << " to ptr\n";
+                }
+            } else if (fromTy && fromTy->isEnum() && toTy && (toTy->isInteger() || toTy->isHandle())) {
+                if (fromTy->isNicheOptimized) {
+                    if (toTyStr == "i64") {
+                        os << "  %v" << inst.result << " = add i64 " << opStr << ", 0\n";
+                    } else if (toTy->size() > 8) {
+                        os << "  %v" << inst.result << " = zext i64 " << opStr << " to " << toTyStr << "\n";
+                    } else {
+                        os << "  %v" << inst.result << " = trunc i64 " << opStr << " to " << toTyStr << "\n";
+                    }
+                } else {
+                    os << "  %cast_etag_" << inst.result << " = extractvalue " << fromTyStr << " " << opStr << ", 0\n";
+                    if (toTyStr == "i32") {
+                        os << "  %v" << inst.result << " = add i32 %cast_etag_" << inst.result << ", 0\n";
+                    } else if (toTy->size() > 4) {
+                        os << "  %v" << inst.result << " = zext i32 %cast_etag_" << inst.result << " to " << toTyStr << "\n";
+                    } else {
+                        os << "  %v" << inst.result << " = trunc i32 %cast_etag_" << inst.result << " to " << toTyStr << "\n";
+                    }
+                }
             } else if (fromTyStr == toTyStr) {
                 if (fromTy && fromTy->isArrayView()) {
                     os << "  %v_ptrtmp_" << inst.result << " = extractvalue { ptr, i64 } " << opStr << ", 0\n";
                     os << "  %v_lentmp_" << inst.result << " = extractvalue { ptr, i64 } " << opStr << ", 1\n";
                     os << "  %v_bld_" << inst.result << " = insertvalue { ptr, i64 } undef, ptr %v_ptrtmp_" << inst.result << ", 0\n";
                     os << "  %v" << inst.result << " = insertvalue { ptr, i64 } %v_bld_" << inst.result << ", i64 %v_lentmp_" << inst.result << ", 1\n";
-                } else if (fromTy && fromTy->isFloat()) {
-                    os << "  %v" << inst.result << " = fadd " << fromTyStr << " " << opStr << ", 0.0\n";
-                } else if (fromTy && fromTy->isBool()) {
+                } else if ((fromTy && fromTy->isFloat()) || fromTyStr == "float" || fromTyStr == "double") {
+                    os << "  %v" << inst.result << " = bitcast " << fromTyStr << " " << opStr << " to " << toTyStr << "\n";
+                } else if ((fromTy && fromTy->isBool()) || fromTyStr == "i1") {
                     os << "  %v" << inst.result << " = xor i1 " << opStr << ", 0\n";
-                } else {
+                } else if (fromTy && (fromTy->isInteger() || fromTy->isHandle())) {
                     os << "  %v" << inst.result << " = add " << fromTyStr << " " << opStr << ", 0\n";
+                } else {
+                    os << "  %v" << inst.result << " = select i1 true, " << fromTyStr << " " << opStr << ", " << toTyStr << " " << opStr << "\n";
                 }
             } else if (fromTy && fromTy->isBool() && toTy && (toTy->isInteger() || toTy->isHandle())) {
                 os << "  %v" << inst.result << " = zext i1 " << opStr << " to " << toTyStr << "\n";
@@ -3079,8 +4024,8 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
                 } else {
                     os << "  %v" << inst.result << " = fptrunc " << fromTyStr << " " << opStr << " to " << toTyStr << "\n";
                 }
-            } else if ((fromTyStr == "i8" || fromTyStr == "i16" || fromTyStr == "i32" || fromTyStr == "i64") &&
-                       (toTyStr == "i8" || toTyStr == "i16" || toTyStr == "i32" || toTyStr == "i64")) {
+            } else if ((fromTyStr == "i8" || fromTyStr == "i16" || fromTyStr == "i32" || fromTyStr == "i64" || fromTyStr == "i128") &&
+                       (toTyStr == "i8" || toTyStr == "i16" || toTyStr == "i32" || toTyStr == "i64" || toTyStr == "i128")) {
                 int fromBits = std::stoi(fromTyStr.substr(1));
                 int toBits = std::stoi(toTyStr.substr(1));
                 if (toBits > fromBits) {
@@ -3102,7 +4047,7 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
 
         case ir::Opcode::Phi: {
             bool isPtr = isPointerValue_.count(inst.result) ||
-                         (inst.type && (inst.type->isReference() || inst.type->isPointer())) ||
+                         (inst.type && (inst.type->isReference() || inst.type->isPointer() || inst.type->isTask())) ||
                          isPointerValue_.count(inst.op1) ||
                          isPointerValue_.count(inst.op2);
             if (!isPtr && !inst.switchCases.empty()) {
@@ -3117,25 +4062,29 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
             if (isPtr) {
                 isPointerValue_.insert(inst.result);
             }
+            auto resolvePredLabel = [&](const std::string& lbl) -> const std::string& {
+                auto it = blockEndLabels_.find(lbl);
+                return (it != blockEndLabels_.end()) ? it->second : lbl;
+            };
             os << "  %v" << inst.result << " = phi " << resTy;
             bool first = true;
             if (inst.op1 != ir::InvalidValue && !inst.label1.empty()) {
                 std::string op1Str = formatOperand(inst.op1, isPtr ? nullptr : inst.type);
                 if (isPtr && (op1Str == "0" || op1Str.empty())) op1Str = "null";
-                os << " [ " << op1Str << ", %" << inst.label1 << " ]";
+                os << " [ " << op1Str << ", %" << resolvePredLabel(inst.label1) << " ]";
                 first = false;
             }
             if (inst.op2 != ir::InvalidValue && !inst.label2.empty()) {
                 std::string op2Str = formatOperand(inst.op2, isPtr ? nullptr : inst.type);
                 if (isPtr && (op2Str == "0" || op2Str.empty())) op2Str = "null";
-                os << (first ? " [ " : ", [ ") << op2Str << ", %" << inst.label2 << " ]";
+                os << (first ? " [ " : ", [ ") << op2Str << ", %" << resolvePredLabel(inst.label2) << " ]";
                 first = false;
             }
             for (const auto& sc : inst.switchCases) {
                 auto valId = static_cast<ir::ValueId>(sc.first);
                 std::string valStr = formatOperand(valId, isPtr ? nullptr : inst.type);
                 if (isPtr && (valStr == "0" || valStr.empty())) valStr = "null";
-                os << (first ? " [ " : ", [ ") << valStr << ", %" << sc.second << " ]";
+                os << (first ? " [ " : ", [ ") << valStr << ", %" << resolvePredLabel(sc.second) << " ]";
                 first = false;
             }
             os << "\n";
@@ -3149,24 +4098,31 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
 
         case ir::Opcode::CallVirtual: {
             uint32_t cvId = inst.result != ir::InvalidValue ? inst.result : boundsCheckId_++;
-            os << "  %vptr_" << cvId << " = load ptr, ptr %v" << inst.op1 << ", align 8, !invariant.load !0\n";
+            // BE-16: do NOT mark the object's _vptr field load as !invariant.load (constructor/destructor mutate it); only vtable slot load is immutable
+            os << "  %vptr_" << cvId << " = load ptr, ptr %v" << inst.op1 << ", align 8\n";
             os << "  %slot_ptr_" << cvId << " = getelementptr inbounds ptr, ptr %vptr_" << cvId << ", i32 " << inst.intImm << "\n";
             os << "  %fn_ptr_" << cvId << " = load ptr, ptr %slot_ptr_" << cvId << ", align 8, !invariant.load !0\n";
             os << "  ";
             if (inst.result != ir::InvalidValue) {
                 os << "%v" << inst.result << " = ";
             }
-            os << "call " << llvmType(inst.type) << " %fn_ptr_" << cvId << "(";
+            std::string retLL = (inst.type && (inst.type->isReference() || inst.type->isPointer() || inst.type->isTask()))
+                                ? "ptr" : llvmType(inst.type);
+            os << "call " << retLL << " %fn_ptr_" << cvId << "(";
             for (size_t i = 0; i < inst.callArgs.size(); ++i) {
                 if (i > 0) os << ", ";
                 auto argTy = getValueType(inst.callArgs[i]);
                 std::string tyStr = "i32";
-                if (isPointerValue_.count(inst.callArgs[i]) || (argTy && argTy->isReference())) {
+                bool isPtr = isPointerValue_.count(inst.callArgs[i]) ||
+                             (argTy && (argTy->isReference() || argTy->isPointer() || argTy->isTask()));
+                if (isPtr) {
                     tyStr = "ptr";
                 } else if (argTy) {
                     tyStr = llvmType(argTy);
                 }
-                os << tyStr << " " << formatOperand(inst.callArgs[i], argTy);
+                std::string valStr = formatOperand(inst.callArgs[i], argTy);
+                if (isPtr && (valStr == "0" || valStr.empty())) valStr = "null";
+                os << tyStr << " " << valStr;
             }
             os << ")\n";
             break;
@@ -3174,13 +4130,7 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
 
         case ir::Opcode::SoAArrayAlloc: {
             auto elemTy = inst.type && inst.type->elementType ? inst.type->elementType : nullptr;
-            int64_t count = inst.intImm >= 0 ? inst.intImm : 0;
-            int64_t totalBytes = 0;
-            if (elemTy && elemTy->isRecord()) {
-                for (size_t i = 0; i < elemTy->structFields.size(); ++i) {
-                    totalBytes += count * elemTy->structFields[i].type->size();
-                }
-            }
+            size_t totalBytes = allocaStorageBytes(inst, elemTy);
             if (totalBytes > 0) {
                 os << "  call void @llvm.memset.p0.i64(ptr %v" << inst.result
                    << ", i8 0, i64 " << totalBytes << ", i1 false)\n";
@@ -3190,6 +4140,7 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
 
         case ir::Opcode::SoAGetFieldPtr: {
             auto arrTy = getValueType(inst.op1);
+            if (arrTy && arrTy->isReference()) arrTy = arrTy->elementType;
             auto elemTy = arrTy && arrTy->elementType ? arrTy->elementType : nullptr;
             int64_t count = arrTy && arrTy->arraySize >= 0 ? arrTy->arraySize : 0;
 
@@ -3241,6 +4192,7 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
             os << "  call void @__tamarin_bounds_error()\n";
             os << "  unreachable\n";
             os << "bchk_ok_" << chkId << ":\n";
+            currentBlockEndLabel_ = "bchk_ok_" + std::to_string(chkId);
 
             os << "  %v" << inst.result << " = getelementptr inbounds " << bundleTy
                << ", ptr %v" << inst.op1 << ", i32 0, i32 " << inst.intImm << ", i64 " << idx64 << "\n";
@@ -3372,15 +4324,21 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
             auto countTy = getValueType(inst.op1);
             std::string countTyStr = countTy ? llvmType(countTy) : "i64";
             std::string countOp = formatOperand(inst.op1, countTy);
+            bool countUnsigned = countTy && (countTy->isUnsignedInteger() || countTy->isBool());
             if (countTyStr == "i64") {
                 os << "  %cnt64_alloc_" << opId << " = add i64 " << countOp << ", 0\n";
             } else {
-                os << "  %cnt64_alloc_" << opId << " = sext " << countTyStr << " " << countOp << " to i64\n";
+                os << "  %cnt64_alloc_" << opId << " = " << (countUnsigned ? "zext " : "sext ")
+                   << countTyStr << " " << countOp << " to i64\n";
             }
             uint64_t maxCount = (uint64_t)(0x7FFFFFFFFFFFFFFFLL / (int64_t)elemSize);
-            os << "  %neg_chk_" << opId << " = icmp slt i64 %cnt64_alloc_" << opId << ", 0\n";
             os << "  %ovf_chk_" << opId << " = icmp ugt i64 %cnt64_alloc_" << opId << ", " << maxCount << "\n";
-            os << "  %bad_alloc_" << opId << " = or i1 %neg_chk_" << opId << ", %ovf_chk_" << opId << "\n";
+            if (!countUnsigned) {
+                os << "  %neg_chk_" << opId << " = icmp slt i64 %cnt64_alloc_" << opId << ", 0\n";
+                os << "  %bad_alloc_" << opId << " = or i1 %neg_chk_" << opId << ", %ovf_chk_" << opId << "\n";
+            } else {
+                os << "  %bad_alloc_" << opId << " = add i1 %ovf_chk_" << opId << ", 0\n";
+            }
             os << "  br i1 %bad_alloc_" << opId << ", label %alloc_bad_" << opId << ", label %alloc_ok_" << opId << "\n";
             os << "alloc_bad_" << opId << ":\n";
             os << "  call void @__tamarin_alloc_error()\n";
@@ -3389,13 +4347,14 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
             os << "  %bytes_alloc_" << opId << " = mul i64 %cnt64_alloc_" << opId << ", " << elemSize << "\n";
             os << "  %ptr_alloc_" << opId << " = call ptr @malloc(i64 %bytes_alloc_" << opId << ")\n";
             os << "  %null_chk_" << opId << " = icmp eq ptr %ptr_alloc_" << opId << ", null\n";
-            os << "  %cnt_pos_" << opId << " = icmp sgt i64 %cnt64_alloc_" << opId << ", 0\n";
+            os << "  %cnt_pos_" << opId << " = icmp ugt i64 %cnt64_alloc_" << opId << ", 0\n";
             os << "  %null_failed_" << opId << " = and i1 %null_chk_" << opId << ", %cnt_pos_" << opId << "\n";
             os << "  br i1 %null_failed_" << opId << ", label %alloc_null_" << opId << ", label %alloc_done_" << opId << "\n";
             os << "alloc_null_" << opId << ":\n";
             os << "  call void @__tamarin_alloc_error()\n";
             os << "  unreachable\n";
             os << "alloc_done_" << opId << ":\n";
+            currentBlockEndLabel_ = "alloc_done_" + std::to_string(opId);
             os << "  %v0_alloc_" << opId << " = insertvalue { ptr, i64 } undef, ptr %ptr_alloc_" << opId << ", 0\n";
             os << "  %v" << inst.result << " = insertvalue { ptr, i64 } %v0_alloc_" << opId << ", i64 %cnt64_alloc_" << opId << ", 1\n";
             break;
@@ -3408,16 +4367,22 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
             auto countTy = getValueType(inst.op2);
             std::string countTyStr = countTy ? llvmType(countTy) : "i64";
             std::string countOp = formatOperand(inst.op2, countTy);
+            bool countUnsigned = countTy && (countTy->isUnsignedInteger() || countTy->isBool());
             os << "  %old_ptr_realloc_" << opId << " = extractvalue { ptr, i64 } %v" << inst.op1 << ", 0\n";
             if (countTyStr == "i64") {
                 os << "  %cnt64_realloc_" << opId << " = add i64 " << countOp << ", 0\n";
             } else {
-                os << "  %cnt64_realloc_" << opId << " = sext " << countTyStr << " " << countOp << " to i64\n";
+                os << "  %cnt64_realloc_" << opId << " = " << (countUnsigned ? "zext " : "sext ")
+                   << countTyStr << " " << countOp << " to i64\n";
             }
             uint64_t maxCount = (uint64_t)(0x7FFFFFFFFFFFFFFFLL / (int64_t)elemSize);
-            os << "  %realloc_neg_chk_" << opId << " = icmp slt i64 %cnt64_realloc_" << opId << ", 0\n";
             os << "  %realloc_ovf_chk_" << opId << " = icmp ugt i64 %cnt64_realloc_" << opId << ", " << maxCount << "\n";
-            os << "  %realloc_bad_" << opId << " = or i1 %realloc_neg_chk_" << opId << ", %realloc_ovf_chk_" << opId << "\n";
+            if (!countUnsigned) {
+                os << "  %realloc_neg_chk_" << opId << " = icmp slt i64 %cnt64_realloc_" << opId << ", 0\n";
+                os << "  %realloc_bad_" << opId << " = or i1 %realloc_neg_chk_" << opId << ", %realloc_ovf_chk_" << opId << "\n";
+            } else {
+                os << "  %realloc_bad_" << opId << " = add i1 %realloc_ovf_chk_" << opId << ", 0\n";
+            }
             os << "  br i1 %realloc_bad_" << opId << ", label %realloc_bad_lbl_" << opId << ", label %realloc_ok_lbl_" << opId << "\n";
             os << "realloc_bad_lbl_" << opId << ":\n";
             os << "  call void @__tamarin_alloc_error()\n";
@@ -3426,13 +4391,14 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
             os << "  %bytes_realloc_" << opId << " = mul i64 %cnt64_realloc_" << opId << ", " << elemSize << "\n";
             os << "  %new_ptr_realloc_" << opId << " = call ptr @realloc(ptr %old_ptr_realloc_" << opId << ", i64 %bytes_realloc_" << opId << ")\n";
             os << "  %realloc_null_chk_" << opId << " = icmp eq ptr %new_ptr_realloc_" << opId << ", null\n";
-            os << "  %realloc_cnt_pos_" << opId << " = icmp sgt i64 %cnt64_realloc_" << opId << ", 0\n";
+            os << "  %realloc_cnt_pos_" << opId << " = icmp ugt i64 %cnt64_realloc_" << opId << ", 0\n";
             os << "  %realloc_null_failed_" << opId << " = and i1 %realloc_null_chk_" << opId << ", %realloc_cnt_pos_" << opId << "\n";
             os << "  br i1 %realloc_null_failed_" << opId << ", label %realloc_null_lbl_" << opId << ", label %realloc_done_lbl_" << opId << "\n";
             os << "realloc_null_lbl_" << opId << ":\n";
             os << "  call void @__tamarin_alloc_error()\n";
             os << "  unreachable\n";
             os << "realloc_done_lbl_" << opId << ":\n";
+            currentBlockEndLabel_ = "realloc_done_lbl_" + std::to_string(opId);
             os << "  %v0_realloc_" << opId << " = insertvalue { ptr, i64 } undef, ptr %new_ptr_realloc_" << opId << ", 0\n";
             os << "  %v" << inst.result << " = insertvalue { ptr, i64 } %v0_realloc_" << opId << ", i64 %cnt64_realloc_" << opId << ", 1\n";
             break;
@@ -3445,123 +4411,90 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
             break;
         }
 
-        case ir::Opcode::MemCopy: {
-            uint32_t opId = memOpId_++;
-            auto elemTy = inst.type;
-            size_t elemSize = (elemTy && elemTy->size() > 0) ? elemTy->size() : 1;
-            std::string elemStr = elemTy ? llvmType(elemTy) : "i8";
-
-            auto dstOffTy = getValueType(inst.callArgs[1]);
-            auto srcOffTy = getValueType(inst.callArgs[3]);
-            auto cntTy = getValueType(inst.callArgs[4]);
-
-            std::string dstOffStr = formatOperand(inst.callArgs[1], dstOffTy);
-            std::string srcOffStr = formatOperand(inst.callArgs[3], srcOffTy);
-            std::string cntStr = formatOperand(inst.callArgs[4], cntTy);
-
-            std::string dstOffTyStr = dstOffTy ? llvmType(dstOffTy) : "i64";
-            std::string srcOffTyStr = srcOffTy ? llvmType(srcOffTy) : "i64";
-            std::string cntTyStr = cntTy ? llvmType(cntTy) : "i64";
-
-            os << "  %dst_len_cp_" << opId << " = extractvalue { ptr, i64 } %v" << inst.callArgs[0] << ", 1\n";
-            os << "  %src_len_cp_" << opId << " = extractvalue { ptr, i64 } %v" << inst.callArgs[2] << ", 1\n";
-            if (dstOffTyStr == "i64") {
-                os << "  %dst_off_s_" << opId << " = add i64 " << dstOffStr << ", 0\n";
-            } else {
-                os << "  %dst_off_s_" << opId << " = sext " << dstOffTyStr << " " << dstOffStr << " to i64\n";
-            }
-            if (srcOffTyStr == "i64") {
-                os << "  %src_off_s_" << opId << " = add i64 " << srcOffStr << ", 0\n";
-            } else {
-                os << "  %src_off_s_" << opId << " = sext " << srcOffTyStr << " " << srcOffStr << " to i64\n";
-            }
-            if (cntTyStr == "i64") {
-                os << "  %cnt64_cp_" << opId << " = add i64 " << cntStr << ", 0\n";
-            } else {
-                os << "  %cnt64_cp_" << opId << " = sext " << cntTyStr << " " << cntStr << " to i64\n";
-            }
-            os << "  %dst_end_cp_" << opId << " = add i64 %dst_off_s_" << opId << ", %cnt64_cp_" << opId << "\n";
-            os << "  %src_end_cp_" << opId << " = add i64 %src_off_s_" << opId << ", %cnt64_cp_" << opId << "\n";
-            os << "  %cp_bad1_" << opId << " = icmp slt i64 %cnt64_cp_" << opId << ", 0\n";
-            os << "  %cp_bad2_" << opId << " = icmp slt i64 %dst_off_s_" << opId << ", 0\n";
-            os << "  %cp_bad3_" << opId << " = icmp slt i64 %src_off_s_" << opId << ", 0\n";
-            os << "  %cp_bad4_" << opId << " = icmp ugt i64 %dst_end_cp_" << opId << ", %dst_len_cp_" << opId << "\n";
-            os << "  %cp_bad5_" << opId << " = icmp ugt i64 %src_end_cp_" << opId << ", %src_len_cp_" << opId << "\n";
-            os << "  %cp_b12_" << opId << " = or i1 %cp_bad1_" << opId << ", %cp_bad2_" << opId << "\n";
-            os << "  %cp_b34_" << opId << " = or i1 %cp_bad3_" << opId << ", %cp_bad4_" << opId << "\n";
-            os << "  %cp_b14_" << opId << " = or i1 %cp_b12_" << opId << ", %cp_b34_" << opId << "\n";
-            os << "  %cp_bad_" << opId << " = or i1 %cp_b14_" << opId << ", %cp_bad5_" << opId << "\n";
-            os << "  br i1 %cp_bad_" << opId << ", label %cp_fail_" << opId << ", label %cp_ok_" << opId << "\n";
-            os << "cp_fail_" << opId << ":\n";
-            os << "  call void @__tamarin_bounds_error()\n";
-            os << "  unreachable\n";
-            os << "cp_ok_" << opId << ":\n";
-            os << "  %dst_raw_" << opId << " = extractvalue { ptr, i64 } %v" << inst.callArgs[0] << ", 0\n";
-            os << "  %dst_ptr_" << opId << " = getelementptr inbounds " << elemStr << ", ptr %dst_raw_" << opId << ", i64 %dst_off_s_" << opId << "\n";
-            os << "  %src_raw_" << opId << " = extractvalue { ptr, i64 } %v" << inst.callArgs[2] << ", 0\n";
-            os << "  %src_ptr_" << opId << " = getelementptr inbounds " << elemStr << ", ptr %src_raw_" << opId << ", i64 %src_off_s_" << opId << "\n";
-            os << "  %bytes_cp_" << opId << " = mul i64 %cnt64_cp_" << opId << ", " << elemSize << "\n";
-            os << "  call void @llvm.memcpy.p0.p0.i64(ptr %dst_ptr_" << opId << ", ptr %src_ptr_" << opId << ", i64 %bytes_cp_" << opId << ", i1 false)\n";
-            break;
-        }
-
+        case ir::Opcode::MemCopy:
         case ir::Opcode::MemMove: {
+            const bool isMove = (inst.opcode == ir::Opcode::MemMove);
+            const char* pfx = isMove ? "mv" : "cp";
+            const char* intrin = isMove ? "@llvm.memmove.p0.p0.i64" : "@llvm.memcpy.p0.p0.i64";
             uint32_t opId = memOpId_++;
             auto elemTy = inst.type;
             size_t elemSize = (elemTy && elemTy->size() > 0) ? elemTy->size() : 1;
             std::string elemStr = elemTy ? llvmType(elemTy) : "i8";
+            uint64_t maxCount = (uint64_t)(0x7FFFFFFFFFFFFFFFLL / (int64_t)elemSize);
 
-            auto dstOffTy = getValueType(inst.callArgs[1]);
-            auto srcOffTy = getValueType(inst.callArgs[3]);
-            auto cntTy = getValueType(inst.callArgs[4]);
+            auto emitToI64 = [&](const char* name, ir::ValueId v) -> bool {
+                auto vTy = getValueType(v);
+                std::string vTyStr = vTy ? llvmType(vTy) : "i64";
+                std::string vStr = formatOperand(v, vTy);
+                bool isUnsigned = vTy && (vTy->isUnsignedInteger() || vTy->isBool());
+                if (vTyStr == "i64") {
+                    os << "  %" << name << "_" << opId << " = add i64 " << vStr << ", 0\n";
+                } else {
+                    os << "  %" << name << "_" << opId << " = " << (isUnsigned ? "zext " : "sext ")
+                       << vTyStr << " " << vStr << " to i64\n";
+                }
+                return isUnsigned;
+            };
 
-            std::string dstOffStr = formatOperand(inst.callArgs[1], dstOffTy);
-            std::string srcOffStr = formatOperand(inst.callArgs[3], srcOffTy);
-            std::string cntStr = formatOperand(inst.callArgs[4], cntTy);
+            os << "  %dst_len_" << pfx << "_" << opId << " = extractvalue { ptr, i64 } %v" << inst.callArgs[0] << ", 1\n";
+            os << "  %src_len_" << pfx << "_" << opId << " = extractvalue { ptr, i64 } %v" << inst.callArgs[2] << ", 1\n";
+            bool dstOffUns = emitToI64("dst_off_m", inst.callArgs[1]);
+            bool srcOffUns = emitToI64("src_off_m", inst.callArgs[3]);
+            bool cntUns = emitToI64("cnt64_m", inst.callArgs[4]);
 
-            std::string dstOffTyStr = dstOffTy ? llvmType(dstOffTy) : "i64";
-            std::string srcOffTyStr = srcOffTy ? llvmType(srcOffTy) : "i64";
-            std::string cntTyStr = cntTy ? llvmType(cntTy) : "i64";
-
-            os << "  %dst_len_mv_" << opId << " = extractvalue { ptr, i64 } %v" << inst.callArgs[0] << ", 1\n";
-            os << "  %src_len_mv_" << opId << " = extractvalue { ptr, i64 } %v" << inst.callArgs[2] << ", 1\n";
-            if (dstOffTyStr == "i64") {
-                os << "  %dst_off_mv_s_" << opId << " = add i64 " << dstOffStr << ", 0\n";
-            } else {
-                os << "  %dst_off_mv_s_" << opId << " = sext " << dstOffTyStr << " " << dstOffStr << " to i64\n";
+            // Overflow-safe unsigned range checks (BE-13): check negative if signed, mul overflow, off <= len, cnt <= len - off
+            std::string badExpr = "false";
+            auto appendBad = [&](const std::string& cond) {
+                std::string next = "%" + std::string(pfx) + "_acc_" + std::to_string(memOpId_++);
+                if (badExpr == "false") {
+                    badExpr = cond;
+                } else {
+                    os << "  " << next << " = or i1 " << badExpr << ", " << cond << "\n";
+                    badExpr = next;
+                }
+            };
+            if (!cntUns) {
+                os << "  %m_bad_cn_" << opId << " = icmp slt i64 %cnt64_m_" << opId << ", 0\n";
+                appendBad("%m_bad_cn_" + std::to_string(opId));
             }
-            if (srcOffTyStr == "i64") {
-                os << "  %src_off_mv_s_" << opId << " = add i64 " << srcOffStr << ", 0\n";
-            } else {
-                os << "  %src_off_mv_s_" << opId << " = sext " << srcOffTyStr << " " << srcOffStr << " to i64\n";
+            if (!dstOffUns) {
+                os << "  %m_bad_dn_" << opId << " = icmp slt i64 %dst_off_m_" << opId << ", 0\n";
+                appendBad("%m_bad_dn_" + std::to_string(opId));
             }
-            if (cntTyStr == "i64") {
-                os << "  %cnt64_mv_" << opId << " = add i64 " << cntStr << ", 0\n";
-            } else {
-                os << "  %cnt64_mv_" << opId << " = sext " << cntTyStr << " " << cntStr << " to i64\n";
+            if (!srcOffUns) {
+                os << "  %m_bad_sn_" << opId << " = icmp slt i64 %src_off_m_" << opId << ", 0\n";
+                appendBad("%m_bad_sn_" + std::to_string(opId));
             }
-            os << "  %dst_end_mv_" << opId << " = add i64 %dst_off_mv_s_" << opId << ", %cnt64_mv_" << opId << "\n";
-            os << "  %src_end_mv_" << opId << " = add i64 %src_off_mv_s_" << opId << ", %cnt64_mv_" << opId << "\n";
-            os << "  %mv_bad1_" << opId << " = icmp slt i64 %cnt64_mv_" << opId << ", 0\n";
-            os << "  %mv_bad2_" << opId << " = icmp slt i64 %dst_off_mv_s_" << opId << ", 0\n";
-            os << "  %mv_bad3_" << opId << " = icmp slt i64 %src_off_mv_s_" << opId << ", 0\n";
-            os << "  %mv_bad4_" << opId << " = icmp ugt i64 %dst_end_mv_" << opId << ", %dst_len_mv_" << opId << "\n";
-            os << "  %mv_bad5_" << opId << " = icmp ugt i64 %src_end_mv_" << opId << ", %src_len_mv_" << opId << "\n";
-            os << "  %mv_b12_" << opId << " = or i1 %mv_bad1_" << opId << ", %mv_bad2_" << opId << "\n";
-            os << "  %mv_b34_" << opId << " = or i1 %mv_bad3_" << opId << ", %mv_bad4_" << opId << "\n";
-            os << "  %mv_b14_" << opId << " = or i1 %mv_b12_" << opId << ", %mv_b34_" << opId << "\n";
-            os << "  %mv_bad_" << opId << " = or i1 %mv_b14_" << opId << ", %mv_bad5_" << opId << "\n";
-            os << "  br i1 %mv_bad_" << opId << ", label %mv_fail_" << opId << ", label %mv_ok_" << opId << "\n";
-            os << "mv_fail_" << opId << ":\n";
+            os << "  %m_bad_ovf_" << opId << " = icmp ugt i64 %cnt64_m_" << opId << ", " << maxCount << "\n";
+            appendBad("%m_bad_ovf_" + std::to_string(opId));
+
+            os << "  %m_dst_oob_" << opId << " = icmp ugt i64 %dst_off_m_" << opId << ", %dst_len_" << pfx << "_" << opId << "\n";
+            os << "  %m_dst_rem_" << opId << " = sub i64 %dst_len_" << pfx << "_" << opId << ", %dst_off_m_" << opId << "\n";
+            os << "  %m_dst_rng_" << opId << " = icmp ugt i64 %cnt64_m_" << opId << ", %m_dst_rem_" << opId << "\n";
+            os << "  %m_dst_bad_" << opId << " = or i1 %m_dst_oob_" << opId << ", %m_dst_rng_" << opId << "\n";
+            appendBad("%m_dst_bad_" + std::to_string(opId));
+
+            os << "  %m_src_oob_" << opId << " = icmp ugt i64 %src_off_m_" << opId << ", %src_len_" << pfx << "_" << opId << "\n";
+            os << "  %m_src_rem_" << opId << " = sub i64 %src_len_" << pfx << "_" << opId << ", %src_off_m_" << opId << "\n";
+            os << "  %m_src_rng_" << opId << " = icmp ugt i64 %cnt64_m_" << opId << ", %m_src_rem_" << opId << "\n";
+            os << "  %m_src_bad_" << opId << " = or i1 %m_src_oob_" << opId << ", %m_src_rng_" << opId << "\n";
+            appendBad("%m_src_bad_" + std::to_string(opId));
+
+            os << "  br i1 " << badExpr << ", label %" << pfx << "_fail_" << opId << ", label %" << pfx << "_ok_" << opId << "\n";
+            os << pfx << "_fail_" << opId << ":\n";
             os << "  call void @__tamarin_bounds_error()\n";
             os << "  unreachable\n";
-            os << "mv_ok_" << opId << ":\n";
-            os << "  %dst_raw_mv_" << opId << " = extractvalue { ptr, i64 } %v" << inst.callArgs[0] << ", 0\n";
-            os << "  %dst_ptr_mv_" << opId << " = getelementptr inbounds " << elemStr << ", ptr %dst_raw_mv_" << opId << ", i64 %dst_off_mv_s_" << opId << "\n";
-            os << "  %src_raw_mv_" << opId << " = extractvalue { ptr, i64 } %v" << inst.callArgs[2] << ", 0\n";
-            os << "  %src_ptr_mv_" << opId << " = getelementptr inbounds " << elemStr << ", ptr %src_raw_mv_" << opId << ", i64 %src_off_mv_s_" << opId << "\n";
-            os << "  %bytes_mv_" << opId << " = mul i64 %cnt64_mv_" << opId << ", " << elemSize << "\n";
-            os << "  call void @llvm.memmove.p0.p0.i64(ptr %dst_ptr_mv_" << opId << ", ptr %src_ptr_mv_" << opId << ", i64 %bytes_mv_" << opId << ", i1 false)\n";
+            os << pfx << "_ok_" << opId << ":\n";
+            currentBlockEndLabel_ = std::string(pfx) + "_ok_" + std::to_string(opId);
+            os << "  %dst_raw_" << pfx << "_" << opId << " = extractvalue { ptr, i64 } %v" << inst.callArgs[0] << ", 0\n";
+            os << "  %dst_ptr_" << pfx << "_" << opId << " = getelementptr inbounds " << elemStr
+               << ", ptr %dst_raw_" << pfx << "_" << opId << ", i64 %dst_off_m_" << opId << "\n";
+            os << "  %src_raw_" << pfx << "_" << opId << " = extractvalue { ptr, i64 } %v" << inst.callArgs[2] << ", 0\n";
+            os << "  %src_ptr_" << pfx << "_" << opId << " = getelementptr inbounds " << elemStr
+               << ", ptr %src_raw_" << pfx << "_" << opId << ", i64 %src_off_m_" << opId << "\n";
+            os << "  %bytes_" << pfx << "_" << opId << " = mul i64 %cnt64_m_" << opId << ", " << elemSize << "\n";
+            os << "  call void " << intrin << "(ptr %dst_ptr_" << pfx << "_" << opId
+               << ", ptr %src_ptr_" << pfx << "_" << opId << ", i64 %bytes_" << pfx << "_" << opId << ", i1 false)\n";
             break;
         }
 
@@ -3570,6 +4503,7 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
             auto elemTy = inst.type;
             size_t elemSize = (elemTy && elemTy->size() > 0) ? elemTy->size() : 1;
             std::string elemStr = elemTy ? llvmType(elemTy) : "i8";
+            uint64_t maxCount = (uint64_t)(0x7FFFFFFFFFFFFFFFLL / (int64_t)elemSize);
 
             auto dstOffTy = getValueType(inst.callArgs[1]);
             auto valTy = getValueType(inst.callArgs[2]);
@@ -3582,29 +4516,47 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
             std::string dstOffTyStr = dstOffTy ? llvmType(dstOffTy) : "i64";
             std::string valTyStr = valTy ? llvmType(valTy) : "i8";
             std::string cntTyStr = cntTy ? llvmType(cntTy) : "i64";
+            bool dstOffUns = dstOffTy && (dstOffTy->isUnsignedInteger() || dstOffTy->isBool());
+            bool cntUns = cntTy && (cntTy->isUnsignedInteger() || cntTy->isBool());
 
             os << "  %dst_len_st_" << opId << " = extractvalue { ptr, i64 } %v" << inst.callArgs[0] << ", 1\n";
             if (dstOffTyStr == "i64") {
                 os << "  %dst_off_st_s_" << opId << " = add i64 " << dstOffStr << ", 0\n";
             } else {
-                os << "  %dst_off_st_s_" << opId << " = sext " << dstOffTyStr << " " << dstOffStr << " to i64\n";
+                os << "  %dst_off_st_s_" << opId << " = " << (dstOffUns ? "zext " : "sext ")
+                   << dstOffTyStr << " " << dstOffStr << " to i64\n";
             }
             if (cntTyStr == "i64") {
                 os << "  %cnt64_st_" << opId << " = add i64 " << cntStr << ", 0\n";
             } else {
-                os << "  %cnt64_st_" << opId << " = sext " << cntTyStr << " " << cntStr << " to i64\n";
+                os << "  %cnt64_st_" << opId << " = " << (cntUns ? "zext " : "sext ")
+                   << cntTyStr << " " << cntStr << " to i64\n";
             }
-            os << "  %dst_end_st_" << opId << " = add i64 %dst_off_st_s_" << opId << ", %cnt64_st_" << opId << "\n";
-            os << "  %st_bad1_" << opId << " = icmp slt i64 %cnt64_st_" << opId << ", 0\n";
-            os << "  %st_bad2_" << opId << " = icmp slt i64 %dst_off_st_s_" << opId << ", 0\n";
-            os << "  %st_bad3_" << opId << " = icmp ugt i64 %dst_end_st_" << opId << ", %dst_len_st_" << opId << "\n";
-            os << "  %st_b12_" << opId << " = or i1 %st_bad1_" << opId << ", %st_bad2_" << opId << "\n";
-            os << "  %st_bad_" << opId << " = or i1 %st_b12_" << opId << ", %st_bad3_" << opId << "\n";
-            os << "  br i1 %st_bad_" << opId << ", label %st_fail_" << opId << ", label %st_ok_" << opId << "\n";
+
+            os << "  %st_bad_ovf_" << opId << " = icmp ugt i64 %cnt64_st_" << opId << ", " << maxCount << "\n";
+            os << "  %st_oob_" << opId << " = icmp ugt i64 %dst_off_st_s_" << opId << ", %dst_len_st_" << opId << "\n";
+            os << "  %st_rem_" << opId << " = sub i64 %dst_len_st_" << opId << ", %dst_off_st_s_" << opId << "\n";
+            os << "  %st_rng_" << opId << " = icmp ugt i64 %cnt64_st_" << opId << ", %st_rem_" << opId << "\n";
+            os << "  %st_bo_" << opId << " = or i1 %st_bad_ovf_" << opId << ", %st_oob_" << opId << "\n";
+            std::string badExpr = "%st_br_" + std::to_string(opId);
+            os << "  " << badExpr << " = or i1 %st_bo_" << opId << ", %st_rng_" << opId << "\n";
+            if (!cntUns) {
+                os << "  %st_negc_" << opId << " = icmp slt i64 %cnt64_st_" << opId << ", 0\n";
+                os << "  %st_bc_" << opId << " = or i1 " << badExpr << ", %st_negc_" << opId << "\n";
+                badExpr = "%st_bc_" + std::to_string(opId);
+            }
+            if (!dstOffUns) {
+                os << "  %st_nego_" << opId << " = icmp slt i64 %dst_off_st_s_" << opId << ", 0\n";
+                os << "  %st_bo2_" << opId << " = or i1 " << badExpr << ", %st_nego_" << opId << "\n";
+                badExpr = "%st_bo2_" + std::to_string(opId);
+            }
+
+            os << "  br i1 " << badExpr << ", label %st_fail_" << opId << ", label %st_ok_" << opId << "\n";
             os << "st_fail_" << opId << ":\n";
             os << "  call void @__tamarin_bounds_error()\n";
             os << "  unreachable\n";
             os << "st_ok_" << opId << ":\n";
+            currentBlockEndLabel_ = "st_ok_" + std::to_string(opId);
             os << "  %dst_raw_st_" << opId << " = extractvalue { ptr, i64 } %v" << inst.callArgs[0] << ", 0\n";
             os << "  %dst_ptr_st_" << opId << " = getelementptr inbounds " << elemStr << ", ptr %dst_raw_st_" << opId << ", i64 %dst_off_st_s_" << opId << "\n";
 
@@ -3636,13 +4588,15 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
         case ir::Opcode::VecExtract: {
             auto vecTy = getValueType(inst.op1);
             std::string vecTyStr = vecTy ? llvmType(vecTy) : "<4 x float>";
+            std::string idxTyStr = "i32";
             std::string laneStr = std::to_string(inst.intImm);
             if (inst.op2 != ir::InvalidValue) {
                 auto idxTy = getValueType(inst.op2);
+                idxTyStr = idxTy ? llvmType(idxTy) : "i32";
                 laneStr = formatOperand(inst.op2, idxTy);
             }
             os << "  %v" << inst.result << " = extractelement " << vecTyStr
-               << " %v" << inst.op1 << ", i32 " << laneStr << "\n";
+               << " %v" << inst.op1 << ", " << idxTyStr << " " << laneStr << "\n";
             break;
         }
 
@@ -3651,36 +4605,42 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
             std::string vecTyStr = llvmType(vecTy);
             std::string elemTyStr = (vecTy && vecTy->elementType) ? llvmType(vecTy->elementType) : "float";
             std::string valStr = formatOperand(inst.op2, vecTy ? vecTy->elementType : nullptr);
+            std::string idxTyStr = "i32";
             std::string laneStr = std::to_string(inst.intImm);
             if (inst.op3 != ir::InvalidValue) {
                 auto idxTy = getValueType(inst.op3);
+                idxTyStr = idxTy ? llvmType(idxTy) : "i32";
                 laneStr = formatOperand(inst.op3, idxTy);
             }
             os << "  %v" << inst.result << " = insertelement " << vecTyStr
-               << " %v" << inst.op1 << ", " << elemTyStr << " " << valStr << ", i32 " << laneStr << "\n";
+               << " %v" << inst.op1 << ", " << elemTyStr << " " << valStr << ", " << idxTyStr << " " << laneStr << "\n";
             break;
         }
 
         case ir::Opcode::VecShuffle: {
+            if (inst.result == ir::InvalidValue) {
+                break;
+            }
             auto vecTy = getValueType(inst.op1);
             if (!vecTy) vecTy = inst.type;
             std::string vecTyStr = vecTy ? llvmType(vecTy) : "<4 x i32>";
             std::string op2Str = (inst.op2 != ir::InvalidValue) ? ("%v" + std::to_string(inst.op2)) : "poison";
 
-            // Determine mask and width
             std::vector<int32_t> maskIndices;
             if (!inst.strImm.empty()) {
-                std::string token;
-                for (char c : inst.strImm) {
-                    if (std::isdigit(static_cast<unsigned char>(c)) || c == '-') {
-                        token += c;
-                    } else if (!token.empty()) {
-                        maskIndices.push_back(std::stoi(token));
-                        token.clear();
+                const char* p = inst.strImm.data();
+                const char* end = p + inst.strImm.size();
+                while (p < end) {
+                    while (p < end && !std::isdigit(static_cast<unsigned char>(*p)) && *p != '-') ++p;
+                    if (p >= end) break;
+                    int32_t parsed = 0;
+                    auto [nextPtr, ec] = std::from_chars(p, end, parsed);
+                    if (ec == std::errc()) {
+                        maskIndices.push_back(parsed);
+                        p = nextPtr;
+                    } else {
+                        ++p;
                     }
-                }
-                if (!token.empty()) {
-                    maskIndices.push_back(std::stoi(token));
                 }
             }
 
@@ -3710,57 +4670,40 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
             break;
         }
 
-        case ir::Opcode::VecReduceAdd: {
-            auto vecTy = getValueType(inst.op1);
-            if (!vecTy) vecTy = inst.type;
-            bool isFloat = (vecTy && vecTy->elementType && vecTy->elementType->isFloat()) ||
-                           (inst.type && inst.type->isFloat());
-            bool isDouble = (vecTy && vecTy->elementType && vecTy->elementType->kind == sema::TypeKind::F64) ||
-                            (inst.type && inst.type->kind == sema::TypeKind::F64);
-            uint32_t width = vecTy && vecTy->isSIMDVector() ? vecTy->vectorWidth : 4;
-            if (width == 0) width = 4;
-            std::string vecTyStr = vecTy ? llvmType(vecTy) : (isDouble ? ("<" + std::to_string(width) + " x double>") : (isFloat ? ("<" + std::to_string(width) + " x float>") : ("<" + std::to_string(width) + " x i32>")));
-
-            if (isFloat) {
-                std::string elemTy = isDouble ? "double" : "float";
-                std::string intrinsic = "@llvm.vector.reduce.fadd.v" + std::to_string(width) + (isDouble ? "f64" : "f32");
-                os << "  %v" << inst.result << " = call " << (fastMath_ ? "fast " : "") << elemTy << " " << intrinsic
-                   << "(" << elemTy << " -0.000000e+00, " << vecTyStr << " %v" << inst.op1 << ")\n";
-            } else {
-                std::string elemTy = (vecTy && vecTy->elementType) ? llvmType(vecTy->elementType) : "i32";
-                std::string intrinsic = "@llvm.vector.reduce.add.v" + std::to_string(width) + elemTy;
-                os << "  %v" << inst.result << " = call " << elemTy << " " << intrinsic
-                   << "(" << vecTyStr << " %v" << inst.op1 << ")\n";
-            }
-            break;
-        }
-
+        case ir::Opcode::VecReduceAdd:
         case ir::Opcode::VecDot: {
+            const bool isDot = (inst.opcode == ir::Opcode::VecDot);
             auto vecTy = getValueType(inst.op1);
-            if (!vecTy) vecTy = getValueType(inst.op2);
+            if (!vecTy && isDot) vecTy = getValueType(inst.op2);
             if (!vecTy) vecTy = inst.type;
-            bool isFloat = (vecTy && vecTy->elementType && vecTy->elementType->isFloat()) ||
-                           (inst.type && inst.type->isFloat());
-            bool isDouble = (vecTy && vecTy->elementType && vecTy->elementType->kind == sema::TypeKind::F64) ||
-                            (inst.type && inst.type->kind == sema::TypeKind::F64);
-            uint32_t width = vecTy && vecTy->isSIMDVector() ? vecTy->vectorWidth : 4;
-            if (width == 0) width = 4;
-            std::string vecTyStr = vecTy ? llvmType(vecTy) : (isDouble ? ("<" + std::to_string(width) + " x double>") : (isFloat ? ("<" + std::to_string(width) + " x float>") : ("<" + std::to_string(width) + " x i32>")));
-            uint32_t dId = memOpId_++;
+            uint32_t width = (vecTy && vecTy->isSIMDVector() && vecTy->vectorWidth > 0) ? vecTy->vectorWidth : 4;
+            const sema::Type* elemTy = (vecTy && vecTy->elementType) ? vecTy->elementType : inst.type;
+            std::string elemLL = elemTy ? llvmType(elemTy) : "i32";
+            bool isFloat = elemTy ? elemTy->isFloat() : (elemLL == "float" || elemLL == "double");
+            bool isDouble = (elemLL == "double");
+            std::string vecTyStr = "<" + std::to_string(width) + " x " + elemLL + ">";
+            std::string srcVec = "%v" + std::to_string(inst.op1);
+
+            if (isDot) {
+                uint32_t dId = memOpId_++;
+                if (isFloat) {
+                    os << "  %dot_mul_" << dId << " = fmul " << (fastMath_ ? "fast " : "")
+                       << vecTyStr << " %v" << inst.op1 << ", %v" << inst.op2 << "\n";
+                } else {
+                    os << "  %dot_mul_" << dId << " = mul " << vecTyStr << " %v" << inst.op1 << ", %v" << inst.op2 << "\n";
+                }
+                srcVec = "%dot_mul_" + std::to_string(dId);
+            }
 
             if (isFloat) {
-                std::string elemTy = isDouble ? "double" : "float";
-                os << "  %dot_mul_" << dId << " = fmul " << (fastMath_ ? "fast " : "")
-                   << vecTyStr << " %v" << inst.op1 << ", %v" << inst.op2 << "\n";
-                std::string intrinsic = "@llvm.vector.reduce.fadd.v" + std::to_string(width) + (isDouble ? "f64" : "f32");
-                os << "  %v" << inst.result << " = call " << (fastMath_ ? "fast " : "") << elemTy << " " << intrinsic
-                   << "(" << elemTy << " -0.000000e+00, " << vecTyStr << " %dot_mul_" << dId << ")\n";
+                std::string suf = isDouble ? "f64" : "f32";
+                std::string intrinsic = "@llvm.vector.reduce.fadd.v" + std::to_string(width) + suf;
+                os << "  %v" << inst.result << " = call " << (fastMath_ ? "fast " : "") << elemLL << " " << intrinsic
+                   << "(" << elemLL << " -0.000000e+00, " << vecTyStr << " " << srcVec << ")\n";
             } else {
-                std::string elemTy = (vecTy && vecTy->elementType) ? llvmType(vecTy->elementType) : "i32";
-                os << "  %dot_mul_" << dId << " = mul " << vecTyStr << " %v" << inst.op1 << ", %v" << inst.op2 << "\n";
-                std::string intrinsic = "@llvm.vector.reduce.add.v" + std::to_string(width) + elemTy;
-                os << "  %v" << inst.result << " = call " << elemTy << " " << intrinsic
-                   << "(" << vecTyStr << " %dot_mul_" << dId << ")\n";
+                std::string intrinsic = "@llvm.vector.reduce.add.v" + std::to_string(width) + elemLL;
+                os << "  %v" << inst.result << " = call " << elemLL << " " << intrinsic
+                   << "(" << vecTyStr << " " << srcVec << ")\n";
             }
             break;
         }
@@ -3816,8 +4759,10 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
         }
 
         case ir::Opcode::AtomicLoad: {
-            auto loadedTy = inst.type ? llvmType(inst.type) : "i32";
-            int align = inst.type ? (int)inst.type->alignment() : 4;
+            bool isPtr = isPointerValue_.count(inst.result) ||
+                         (inst.type && (inst.type->isReference() || inst.type->isPointer() || inst.type->isTask()));
+            std::string loadedTy = isPtr ? "ptr" : (inst.type ? llvmType(inst.type) : "i32");
+            int align = isPtr ? 8 : (inst.type ? (int)inst.type->alignment() : 4);
             if (align < 1) align = 4;
             os << "  %v" << inst.result << " = load atomic " << loadedTy
                << ", ptr %v" << inst.op1 << " seq_cst, align " << align << "\n";
@@ -3825,11 +4770,17 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
         }
 
         case ir::Opcode::AtomicStore: {
-            auto valTy = inst.type ? inst.type : getValueType(inst.op2);
-            std::string tyStr = valTy ? llvmType(valTy) : "i32";
-            int align = valTy ? (int)valTy->alignment() : 4;
+            auto valTy = getValueType(inst.op2);
+            if (!valTy) valTy = inst.type;
+            bool isValPtr = isPointerValue_.count(inst.op2) ||
+                            (valTy && (valTy->isReference() || valTy->isPointer() || valTy->isTask())) ||
+                            (inst.type && (inst.type->isReference() || inst.type->isPointer() || inst.type->isTask()));
+            std::string tyStr = isValPtr ? "ptr" : (valTy ? llvmType(valTy) : "i32");
+            int align = isValPtr ? 8 : (valTy ? (int)valTy->alignment() : 4);
             if (align < 1) align = 4;
-            os << "  store atomic " << tyStr << " " << formatOperand(inst.op2, valTy)
+            std::string valStr = formatOperand(inst.op2, valTy);
+            if (isValPtr && (valStr == "0" || valStr.empty())) valStr = "null";
+            os << "  store atomic " << tyStr << " " << valStr
                << ", ptr %v" << inst.op1 << " seq_cst, align " << align << "\n";
             break;
         }
@@ -3864,11 +4815,19 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
         case ir::Opcode::AtomicCmpXchg: {
             auto valTy = getValueType(inst.op2);
             if (!valTy) valTy = getValueType(inst.op3);
-            std::string tyStr = valTy ? llvmType(valTy) : "i32";
+            bool isValPtr = isPointerValue_.count(inst.op2) || isPointerValue_.count(inst.op3) ||
+                            (valTy && (valTy->isReference() || valTy->isPointer() || valTy->isTask()));
+            std::string tyStr = isValPtr ? "ptr" : (valTy ? llvmType(valTy) : "i32");
+            std::string expStr = formatOperand(inst.op2, valTy);
+            std::string newStr = formatOperand(inst.op3, valTy);
+            if (isValPtr) {
+                if (expStr == "0" || expStr.empty()) expStr = "null";
+                if (newStr == "0" || newStr.empty()) newStr = "null";
+            }
             uint32_t cmpxId = memOpId_++;
             os << "  %cmpxchg_res_" << cmpxId << " = cmpxchg ptr %v" << inst.op1
-               << ", " << tyStr << " " << formatOperand(inst.op2, valTy)
-               << ", " << tyStr << " " << formatOperand(inst.op3, valTy) << " seq_cst seq_cst\n";
+               << ", " << tyStr << " " << expStr
+               << ", " << tyStr << " " << newStr << " seq_cst seq_cst\n";
             os << "  %v" << inst.result << " = extractvalue { " << tyStr << ", i1 } %cmpxchg_res_" << cmpxId << ", 1\n";
             break;
         }
@@ -3883,8 +4842,13 @@ bool LLVMCodeGen::emitLLVMIR(std::ostream& os) {
     loopUnrollsUsed_.clear();
     loopMetadataMap_.clear();
     functionMap_.clear();
+    emittedExternDecls_.clear();
+    definedFunctions_.clear();
     for (const auto& fn : module_.functions) {
         functionMap_[fn->name] = fn.get();
+        if (!fn->isExtern && !fn->blocks.empty()) {
+            definedFunctions_.insert(fn->name);
+        }
     }
     emitHeader(os);
     emitRuntimeHelpers(os);
@@ -3928,6 +4892,48 @@ bool LLVMCodeGen::emitLLVMIRToFile(const std::filesystem::path& path) {
     return emitLLVMIR(out);
 }
 
+int LLVMCodeGen::getClangMajorVersion() const {
+    if (cachedClangMajorVersion_ > 0) {
+        return cachedClangMajorVersion_;
+    }
+    static std::unordered_map<std::string, int> processVersionCache;
+    if (auto it = processVersionCache.find(clangPath_); it != processVersionCache.end()) {
+        cachedClangMajorVersion_ = it->second;
+        return cachedClangMajorVersion_;
+    }
+
+    int exitCode = -1;
+    std::string out = tamarin::target::runProcessWithCapture({clangPath_, "--version"}, exitCode);
+    int major = 22; // Default to modern opaque-ptr LLVM 22+ syntax if probe fails
+    if (exitCode == 0) {
+        size_t pos = out.find("version ");
+        if (pos != std::string::npos) {
+            pos += 8;
+            int parsed = 0;
+            auto [endPtr, ec] = std::from_chars(out.data() + pos, out.data() + out.size(), parsed);
+            if (ec == std::errc() && parsed > 0) {
+                major = parsed;
+            }
+        }
+    }
+    processVersionCache[clangPath_] = major;
+    cachedClangMajorVersion_ = major;
+    return major;
+}
+
+size_t LLVMCodeGen::computeSafeAccessAlign(const sema::Type* ty, ir::ValueId ptrId, size_t minAlign) const {
+    size_t align = minAlign;
+    if (ty) {
+        align = std::max(align, ty->alignment());
+    }
+    if (align == 0) align = 1;
+    // Heap / region allocators only guarantee 16B alignment; emit 32/64B only when pointer provenance is 64B-aligned
+    if (align > 16 && (ptrId == ir::InvalidValue || !aligned64Pointers_.count(ptrId))) {
+        align = 16;
+    }
+    return align;
+}
+
 static bool isSafeArchString(const std::string& s) {
     if (s.empty()) return false;
     for (char c : s) {
@@ -3939,44 +4945,63 @@ static bool isSafeArchString(const std::string& s) {
 }
 
 static std::string resolveArchFlag(const std::string& targetCPU, const target::TargetTriple& triple) {
+    // BE-31: AArch64 LLVM/clang expects -mcpu=, whereas x86_64 expects -march=
+    const std::string prefix = triple.isAArch64() ? "-mcpu=" : "-march=";
     if (!targetCPU.empty() && isSafeArchString(targetCPU)) {
-        return " -march=" + targetCPU;
+        return prefix + targetCPU;
     }
     const char* envCpu = std::getenv("TAMARIN_TARGET_CPU");
     if (!envCpu || !*envCpu) envCpu = std::getenv("TAMARIN_ARCH");
     if (envCpu && *envCpu && isSafeArchString(envCpu)) {
-        return " -march=" + std::string(envCpu);
+        return prefix + std::string(envCpu);
     }
     if (triple.arch() == target::TargetTriple::getHost().arch() &&
         triple.os() == target::TargetTriple::getHost().os()) {
-        return " -march=native";
+        return prefix + "native";
     }
     return "";
 }
 
-static std::string buildExtraOptFlags(int optLevel, bool fastMath) {
-    std::string fastMathFlag = fastMath ? " -ffast-math" : "";
-    std::string noMathErrno = (optLevel >= 2) ? " -fno-math-errno -fno-trapping-math" : "";
-    std::string llvmOpt;
-    if (optLevel >= 3) {
-        llvmOpt = " -mllvm -inline-threshold=2500 -mllvm -unroll-threshold=800 -mllvm -vectorize-loops=true -mllvm -vectorize-slp=true";
-    } else if (optLevel >= 2) {
-        llvmOpt = " -mllvm -inline-threshold=1000 -mllvm -vectorize-loops=true";
+std::vector<std::string> LLVMCodeGen::buildBaseClangArgs(int optLevel) const {
+    std::vector<std::string> args;
+    args.push_back(clangPath_);
+    args.push_back("-O" + std::to_string(optLevel));
+    std::string archFlag = resolveArchFlag(targetCPU_, targetTriple_);
+    if (!archFlag.empty()) args.push_back(archFlag);
+    if (optLevel >= 2) {
+        args.push_back("-fno-math-errno");
+        args.push_back("-fno-trapping-math");
     }
-    return noMathErrno + llvmOpt + fastMathFlag;
+    if (optLevel >= 3) {
+        args.push_back("-mllvm"); args.push_back("-inline-threshold=2500");
+        args.push_back("-mllvm"); args.push_back("-unroll-threshold=800");
+        args.push_back("-mllvm"); args.push_back("-vectorize-loops=true");
+        args.push_back("-mllvm"); args.push_back("-vectorize-slp=true");
+    } else if (optLevel >= 2) {
+        args.push_back("-mllvm"); args.push_back("-inline-threshold=1000");
+        args.push_back("-mllvm"); args.push_back("-vectorize-loops=true");
+    }
+    if (fastMath_) {
+        args.push_back("-ffast-math");
+    }
+    args.push_back("--target=" + targetTriple_.str());
+    args.push_back("-Wno-override-module");
+    return args;
 }
 
 bool LLVMCodeGen::optimizeLLVMIR(const std::filesystem::path& inputLL,
-                                const std::filesystem::path& outputLL,
-                                int optLevel) {
-    std::string optFlag = "-O" + std::to_string(optLevel);
-    std::string archFlag = resolveArchFlag(targetCPU_, targetTriple_);
-    std::string extraOpt = buildExtraOptFlags(optLevel, fastMath_);
-    std::string cmd = "\"" + clangPath_ + "\" -x ir " + optFlag + archFlag + extraOpt +
-                      " -S -emit-llvm --target=" + targetTriple_.str() + " -Wno-override-module -o \"" +
-                      outputLL.string() + "\" \"" + inputLL.string() + "\"";
+                                 const std::filesystem::path& outputLL,
+                                 int optLevel) {
+    auto args = buildBaseClangArgs(optLevel);
+    args.insert(args.begin() + 1, "-x");
+    args.insert(args.begin() + 2, "ir");
+    args.push_back("-S");
+    args.push_back("-emit-llvm");
+    args.push_back("-o");
+    args.push_back(outputLL.string());
+    args.push_back(inputLL.string());
 
-    int ret = runSystemCommand(cmd);
+    int ret = tamarin::target::runProcess(args);
     if (ret != 0) {
         diag_.report(Severity::Error, "LLVM optimization pipeline failed with code " + std::to_string(ret));
         return false;
@@ -3985,16 +5010,17 @@ bool LLVMCodeGen::optimizeLLVMIR(const std::filesystem::path& inputLL,
 }
 
 bool LLVMCodeGen::compileToAssembly(const std::filesystem::path& llPath,
-                                   const std::filesystem::path& asmPath,
-                                   int optLevel) {
-    std::string optFlag = "-O" + std::to_string(optLevel);
-    std::string archFlag = resolveArchFlag(targetCPU_, targetTriple_);
-    std::string extraOpt = buildExtraOptFlags(optLevel, fastMath_);
-    std::string cmd = "\"" + clangPath_ + "\" -x ir " + optFlag + archFlag + extraOpt +
-                      " -S --target=" + targetTriple_.str() + " -Wno-override-module -o \"" +
-                      asmPath.string() + "\" \"" + llPath.string() + "\"";
+                                    const std::filesystem::path& asmPath,
+                                    int optLevel) {
+    auto args = buildBaseClangArgs(optLevel);
+    args.insert(args.begin() + 1, "-x");
+    args.insert(args.begin() + 2, "ir");
+    args.push_back("-S");
+    args.push_back("-o");
+    args.push_back(asmPath.string());
+    args.push_back(llPath.string());
 
-    int ret = runSystemCommand(cmd);
+    int ret = tamarin::target::runProcess(args);
     if (ret != 0) {
         diag_.report(Severity::Error, "clang assembly generation failed with code " + std::to_string(ret));
         return false;
@@ -4002,43 +5028,349 @@ bool LLVMCodeGen::compileToAssembly(const std::filesystem::path& llPath,
     return true;
 }
 
-bool LLVMCodeGen::isStructPassedByPointerInCABI(const sema::Type* ty) const {
-    if (!ty || ty->isReference()) return false;
+namespace {
+struct CLeafField {
+    size_t offset = 0;
+    size_t size = 0;
+    sema::TypeKind kind = sema::TypeKind::I32;
+};
+
+size_t alignUpVal(size_t val, size_t align) {
+    if (align <= 1) return val;
+    return (val + align - 1) & ~(align - 1);
+}
+
+void collectCLeafFields(const sema::Type* ty, size_t baseOffset, std::vector<CLeafField>& out) {
+    if (!ty) return;
+    if (ty->isRecord() || ty->isStruct()) {
+        bool allZeroOffsets = true;
+        for (size_t i = 1; i < ty->structFields.size(); ++i) {
+            if (ty->structFields[i].offset != 0) {
+                allZeroOffsets = false;
+                break;
+            }
+        }
+        size_t runningOffset = 0;
+        for (size_t i = 0; i < ty->structFields.size(); ++i) {
+            const auto& f = ty->structFields[i];
+            if (!f.type) continue;
+            size_t fAlign = std::max<size_t>(1, f.alignment > 1 ? f.alignment : f.type->alignment());
+            size_t fSize = f.size > 0 ? f.size : f.type->size();
+            size_t fOff = f.offset;
+            if (allZeroOffsets && i > 0) {
+                runningOffset = alignUpVal(runningOffset, fAlign);
+                fOff = runningOffset;
+            } else {
+                runningOffset = fOff;
+            }
+            runningOffset += fSize;
+            collectCLeafFields(f.type, baseOffset + fOff, out);
+        }
+        return;
+    }
+    if (ty->isArray() && ty->arraySize > 0 && ty->elementType) {
+        size_t elemSz = std::max<size_t>(1, ty->elementType->size());
+        for (int64_t i = 0; i < ty->arraySize; ++i) {
+            collectCLeafFields(ty->elementType, baseOffset + static_cast<size_t>(i) * elemSz, out);
+        }
+        return;
+    }
+    if (ty->isEnum() && !ty->isNicheOptimized && ty->maxPayloadSize == 0) {
+        out.push_back({baseOffset, 4, sema::TypeKind::I32});
+        return;
+    }
+    out.push_back({baseOffset, std::max<size_t>(1, ty->size()), ty->kind});
+}
+
+std::string classifySysVEightbyte(const std::vector<CLeafField>& leaves, size_t ebIdx, size_t structSize) {
+    size_t start = ebIdx * 8;
+    size_t end = std::min(structSize, start + 8);
+    size_t maxEnd = start;
+
+    bool hasInt = false;
+    int floatCount = 0;
+    int doubleCount = 0;
+    for (const auto& leaf : leaves) {
+        size_t lStart = leaf.offset;
+        size_t lEnd = leaf.offset + leaf.size;
+        if (lEnd <= start || lStart >= end) continue;
+        maxEnd = std::max(maxEnd, std::min(end, lEnd));
+        if (leaf.kind == sema::TypeKind::F32) {
+            ++floatCount;
+        } else if (leaf.kind == sema::TypeKind::F64) {
+            ++doubleCount;
+        } else {
+            hasInt = true;
+        }
+    }
+    size_t span = (maxEnd > start) ? (maxEnd - start) : ((end > start) ? (end - start) : 1);
+    if (hasInt || (floatCount == 0 && doubleCount == 0)) {
+        return "i" + std::to_string(span * 8);
+    }
+    if (doubleCount > 0 && floatCount == 0 && doubleCount == 1) {
+        return "double";
+    }
+    if (floatCount == 1 && doubleCount == 0 && span <= 4) {
+        return "float";
+    }
+    return "<2 x float>";
+}
+
+bool detectAArch64HFA(const std::vector<CLeafField>& leaves, size_t structSize,
+                      std::string& outElemType, size_t& outCount) {
+    if (leaves.empty() || leaves.size() > 4) return false;
+    sema::TypeKind k = leaves[0].kind;
+    if (k != sema::TypeKind::F32 && k != sema::TypeKind::F64) return false;
+    size_t elemSz = (k == sema::TypeKind::F64) ? 8 : 4;
+    if (structSize != leaves.size() * elemSz) return false;
+    for (size_t i = 0; i < leaves.size(); ++i) {
+        if (leaves[i].kind != k || leaves[i].offset != i * elemSz) return false;
+    }
+    outElemType = (k == sema::TypeKind::F64) ? "double" : "float";
+    outCount = leaves.size();
+    return true;
+}
+} // namespace
+
+bool LLVMCodeGen::isCABIFunction(const ir::IRFunction& fn) const {
+    return fn.linkage == "C" || fn.isExported || (fn.isExtern && fn.linkage.empty());
+}
+
+LLVMCodeGen::CABIArgSpec LLVMCodeGen::classifyCABIParam(const sema::Type* ty) const {
+    CABIArgSpec spec;
+    if (!ty || ty->isReference() || ty->isPointer() || ty->isTask()) {
+        return spec;
+    }
+    if (ty->isBool()) {
+        spec.kind = CABIKind::ZeroExtBool;
+        spec.primaryType = "i1";
+        return spec;
+    }
+    if (ty->isEnum() && !ty->isNicheOptimized && ty->maxPayloadSize == 0) {
+        spec.kind = CABIKind::CoerceSingle;
+        spec.primaryType = "i32";
+        spec.structIRType = llvmType(ty);
+        spec.structSize = 4;
+        spec.structAlign = 4;
+        return spec;
+    }
     if (!ty->isRecord() && !ty->isStruct()) {
-        return false;
+        return spec;
     }
-    size_t sz = ty->size();
+
+    size_t sz = std::max<size_t>(1, ty->size());
+    size_t align = std::max<size_t>(1, ty->alignment());
+    spec.structIRType = llvmType(ty);
+    spec.structSize = sz;
+    spec.structAlign = align;
+
+    std::vector<CLeafField> leaves;
+    collectCLeafFields(ty, 0, leaves);
+
+    if (targetTriple_.isAArch64()) {
+        std::string hfaElem;
+        size_t hfaCount = 0;
+        if (detectAArch64HFA(leaves, sz, hfaElem, hfaCount)) {
+            spec.kind = CABIKind::CoerceSingle;
+            spec.primaryType = "[" + std::to_string(hfaCount) + " x " + hfaElem + "]";
+            return spec;
+        }
+        if (sz <= 8) {
+            spec.kind = CABIKind::CoerceSingle;
+            spec.primaryType = "i64";
+            return spec;
+        }
+        if (sz <= 16) {
+            spec.kind = CABIKind::CoerceSingle;
+            spec.primaryType = "[2 x i64]";
+            return spec;
+        }
+        spec.kind = CABIKind::IndirectPtr;
+        spec.primaryType = "ptr";
+        return spec;
+    }
+
     if (targetTriple_.isWindows()) {
-        // In MSVC x64 ABI, structs of size 1, 2, 4, or 8 bytes are passed as integers.
-        // All other structs are passed by invisible pointer.
-        return (sz != 1 && sz != 2 && sz != 4 && sz != 8);
-    } else {
-        // System V AMD64 / AAPCS64: structs > 16 bytes are passed by pointer/memory.
-        return sz > 16;
+        if (sz == 1 || sz == 2 || sz == 4 || sz == 8) {
+            spec.kind = CABIKind::CoerceSingle;
+            spec.primaryType = "i" + std::to_string(sz * 8);
+        } else {
+            spec.kind = CABIKind::IndirectPtr;
+            spec.primaryType = "ptr";
+        }
+        return spec;
     }
+
+    // System V AMD64
+    if (sz > 16) {
+        spec.kind = CABIKind::IndirectPtr;
+        spec.primaryType = "ptr";
+        spec.useByVal = true;
+        return spec;
+    }
+    if (sz <= 8) {
+        spec.kind = CABIKind::CoerceSingle;
+        spec.primaryType = classifySysVEightbyte(leaves, 0, sz);
+        return spec;
+    }
+    spec.kind = CABIKind::CoercePair;
+    spec.primaryType = classifySysVEightbyte(leaves, 0, sz);
+    spec.secondaryType = classifySysVEightbyte(leaves, 1, sz);
+    return spec;
+}
+
+LLVMCodeGen::CABIArgSpec LLVMCodeGen::classifyCABIReturn(const sema::Type* ty) const {
+    CABIArgSpec spec;
+    if (!ty || ty->isVoid() || ty->isReference() || ty->isPointer() || ty->isTask()) {
+        return spec;
+    }
+    if (ty->isBool()) {
+        spec.kind = CABIKind::ZeroExtBool;
+        spec.primaryType = "i1";
+        return spec;
+    }
+    if (ty->isEnum() && !ty->isNicheOptimized && ty->maxPayloadSize == 0) {
+        spec.kind = CABIKind::CoerceSingle;
+        spec.primaryType = "i32";
+        spec.structIRType = llvmType(ty);
+        spec.structSize = 4;
+        spec.structAlign = 4;
+        return spec;
+    }
+    if (!ty->isRecord() && !ty->isStruct()) {
+        return spec;
+    }
+
+    size_t sz = std::max<size_t>(1, ty->size());
+    size_t align = std::max<size_t>(1, ty->alignment());
+    spec.structIRType = llvmType(ty);
+    spec.structSize = sz;
+    spec.structAlign = align;
+
+    std::vector<CLeafField> leaves;
+    collectCLeafFields(ty, 0, leaves);
+
+    if (targetTriple_.isAArch64()) {
+        std::string hfaElem;
+        size_t hfaCount = 0;
+        if (detectAArch64HFA(leaves, sz, hfaElem, hfaCount)) {
+            spec.kind = CABIKind::CoerceSingle;
+            spec.primaryType = spec.structIRType;
+            return spec;
+        }
+        if (sz <= 8) {
+            spec.kind = CABIKind::CoerceSingle;
+            spec.primaryType = "i" + std::to_string(sz * 8);
+            return spec;
+        }
+        if (sz <= 16) {
+            spec.kind = CABIKind::CoerceSingle;
+            spec.primaryType = "[2 x i64]";
+            return spec;
+        }
+        spec.kind = CABIKind::SRet;
+        spec.primaryType = "ptr";
+        return spec;
+    }
+
+    if (targetTriple_.isWindows()) {
+        if (sz == 1 || sz == 2 || sz == 4 || sz == 8) {
+            spec.kind = CABIKind::CoerceSingle;
+            spec.primaryType = "i" + std::to_string(sz * 8);
+        } else {
+            spec.kind = CABIKind::SRet;
+            spec.primaryType = "ptr";
+        }
+        return spec;
+    }
+
+    // System V AMD64
+    if (sz > 16) {
+        spec.kind = CABIKind::SRet;
+        spec.primaryType = "ptr";
+        return spec;
+    }
+    if (sz <= 8) {
+        spec.kind = CABIKind::CoerceSingle;
+        spec.primaryType = classifySysVEightbyte(leaves, 0, sz);
+        return spec;
+    }
+    spec.kind = CABIKind::CoercePair;
+    spec.primaryType = classifySysVEightbyte(leaves, 0, sz);
+    spec.secondaryType = classifySysVEightbyte(leaves, 1, sz);
+    return spec;
+}
+
+bool LLVMCodeGen::isStructPassedByPointerInCABI(const sema::Type* ty) const {
+    return classifyCABIParam(ty).kind == CABIKind::IndirectPtr;
 }
 
 std::string LLVMCodeGen::getCABISmallStructIntType(const sema::Type* ty) const {
-    if (!ty || ty->isReference()) return "";
-    if (!ty->isRecord() && !ty->isStruct()) {
-        return "";
-    }
-    if (targetTriple_.isWindows()) {
-        size_t sz = ty->size();
-        if (sz == 1) return "i8";
-        if (sz == 2) return "i16";
-        if (sz == 4) return "i32";
-        if (sz == 8) return "i64";
+    auto spec = classifyCABIParam(ty);
+    if (spec.kind == CABIKind::CoerceSingle && !spec.primaryType.empty() && spec.primaryType[0] == 'i') {
+        return spec.primaryType;
     }
     return "";
+}
+
+void LLVMCodeGen::appendNativeLinkArgs(std::vector<std::string>& args) const {
+    for (const auto& dir : linkDirs_) {
+        if (dir.empty()) continue;
+        args.push_back("-L" + dir);
+        if (!targetTriple_.isWindows()) {
+            args.push_back("-Wl,-rpath," + dir);
+        }
+    }
+    for (const auto& lib : linkLibs_) {
+        if (lib.empty()) continue;
+        if (lib.starts_with("-l") || lib.starts_with("-framework") ||
+            lib.ends_with(".lib") || lib.ends_with(".a") || lib.ends_with(".so") ||
+            lib.ends_with(".dylib") || lib.ends_with(".dll") ||
+            lib.find('/') != std::string::npos || lib.find('\\') != std::string::npos) {
+            args.push_back(lib);
+        } else {
+            args.push_back("-l" + lib);
+        }
+    }
+    for (const auto& flag : linkerFlags_) {
+        if (flag.empty()) continue;
+        auto parts = tamarin::target::splitCommandLine(flag);
+        for (auto& part : parts) {
+            args.push_back(std::move(part));
+        }
+    }
+}
+
+static std::string quoteCmdToken(const std::string& s) {
+    std::string out = "\"";
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '\\') {
+            size_t k = i;
+            while (k < s.size() && s[k] == '\\') ++k;
+            size_t n = k - i;
+            if (k == s.size() || s[k] == '"') {
+                out.append(n * 2, '\\');
+            } else {
+                out.append(n, '\\');
+            }
+            i = k - 1;
+        } else if (s[i] == '"') {
+            out += "\\\"";
+        } else {
+            out += s[i];
+        }
+    }
+    out += '"';
+    return out;
 }
 
 std::string LLVMCodeGen::formatNativeLinkFlags() const {
     std::string nativeLinkFlags;
     for (const auto& dir : linkDirs_) {
-        nativeLinkFlags += " -L\"" + dir + "\"";
+        if (dir.empty()) continue;
+        nativeLinkFlags += " -L" + quoteCmdToken(dir);
         if (!targetTriple_.isWindows()) {
-            nativeLinkFlags += " -Wl,-rpath,\"" + dir + "\"";
+            nativeLinkFlags += " -Wl,-rpath," + quoteCmdToken(dir);
         }
     }
     for (const auto& lib : linkLibs_) {
@@ -4048,7 +5380,7 @@ std::string LLVMCodeGen::formatNativeLinkFlags() const {
         } else if (lib.ends_with(".lib") || lib.ends_with(".a") || lib.ends_with(".so") ||
                    lib.ends_with(".dylib") || lib.ends_with(".dll") ||
                    lib.find('/') != std::string::npos || lib.find('\\') != std::string::npos) {
-            nativeLinkFlags += " \"" + lib + "\"";
+            nativeLinkFlags += " " + quoteCmdToken(lib);
         } else {
             nativeLinkFlags += " -l" + lib;
         }
@@ -4062,37 +5394,40 @@ std::string LLVMCodeGen::formatNativeLinkFlags() const {
 }
 
 bool LLVMCodeGen::compileToExecutable(const std::filesystem::path& llPath,
-                                     const std::filesystem::path& exePath,
-                                     int optLevel) {
-    std::string optFlag = "-O" + std::to_string(optLevel);
-    std::string archFlag = resolveArchFlag(targetCPU_, targetTriple_);
-    std::string extraOpt = buildExtraOptFlags(optLevel, fastMath_);
-    std::string crtFlag;
+                                      const std::filesystem::path& exePath,
+                                      int optLevel) {
+    auto args = buildBaseClangArgs(optLevel);
     if (targetTriple_.isWindows()) {
+        args.push_back("-fuse-ld=lld");
         if (crtLinkage_ == CrtLinkage::Static) {
-            crtFlag = " -fuse-ld=lld -fms-runtime-lib=static -Xlinker /DEFAULTLIB:libcmt.lib -Xlinker /NODEFAULTLIB:msvcrt.lib -Xlinker /NODEFAULTLIB:msvcprt.lib";
+            args.push_back("-fms-runtime-lib=static");
+            args.push_back("-Xlinker"); args.push_back("/DEFAULTLIB:libcmt.lib");
+            args.push_back("-Xlinker"); args.push_back("/NODEFAULTLIB:msvcrt.lib");
+            args.push_back("-Xlinker"); args.push_back("/NODEFAULTLIB:msvcprt.lib");
         } else {
-            crtFlag = " -fuse-ld=lld -fms-runtime-lib=dll -Xlinker /DEFAULTLIB:msvcrt.lib -Xlinker /NODEFAULTLIB:libcmt.lib";
+            args.push_back("-fms-runtime-lib=dll");
+            args.push_back("-Xlinker"); args.push_back("/DEFAULTLIB:msvcrt.lib");
+            args.push_back("-Xlinker"); args.push_back("/NODEFAULTLIB:libcmt.lib");
         }
-    } else if (targetTriple_.isMacOS()) {
-        crtFlag = "";
-    } else {
-        crtFlag = (crtLinkage_ == CrtLinkage::Static) ? " -static-libstdc++ -static-libgcc" : "";
+    } else if (!targetTriple_.isMacOS() && crtLinkage_ == CrtLinkage::Static) {
+        args.push_back("-static-libstdc++");
+        args.push_back("-static-libgcc");
     }
-    std::string rtLib = findRuntimeLibrary(crtLinkage_ == CrtLinkage::Static);
-    std::string rtFlag;
-    if (targetTriple_.isWindows()) {
-        rtFlag = !rtLib.empty() ? (" \"" + rtLib + "\"") : "";
-    } else {
-        std::string cxxLibs = targetTriple_.cxxStdLibLinkFlags();
-        rtFlag = (!rtLib.empty() ? (" \"" + rtLib + "\" ") : "") + cxxLibs;
-    }
-    std::string nativeFlags = formatNativeLinkFlags();
-    std::string cmd = "\"" + clangPath_ + "\" " + optFlag + archFlag + extraOpt + crtFlag +
-                      " --target=" + targetTriple_.str() + " -Wno-override-module -o \"" +
-                      exePath.string() + "\" \"" + llPath.string() + "\"" + rtFlag + nativeFlags;
+    args.push_back("-o");
+    args.push_back(exePath.string());
+    args.push_back(llPath.string());
 
-    int ret = runSystemCommand(cmd);
+    std::string rtLib = findRuntimeLibrary(crtLinkage_ == CrtLinkage::Static);
+    if (!rtLib.empty()) {
+        args.push_back(rtLib);
+    }
+    if (!targetTriple_.isWindows()) {
+        auto cxxParts = tamarin::target::splitCommandLine(targetTriple_.cxxStdLibLinkFlags());
+        for (auto& part : cxxParts) args.push_back(std::move(part));
+    }
+    appendNativeLinkArgs(args);
+
+    int ret = tamarin::target::runProcess(args);
     if (ret != 0) {
         diag_.report(Severity::Error, "clang compilation failed with code " + std::to_string(ret));
         return false;
@@ -4101,16 +5436,17 @@ bool LLVMCodeGen::compileToExecutable(const std::filesystem::path& llPath,
 }
 
 bool LLVMCodeGen::compileToObject(const std::filesystem::path& llPath,
-                                 const std::filesystem::path& objPath,
-                                 int optLevel) {
-    std::string optFlag = "-O" + std::to_string(optLevel);
-    std::string archFlag = resolveArchFlag(targetCPU_, targetTriple_);
-    std::string extraOpt = buildExtraOptFlags(optLevel, fastMath_);
-    std::string cmd = "\"" + clangPath_ + "\" -x ir " + optFlag + archFlag + extraOpt +
-                      " -c --target=" + targetTriple_.str() + " -Wno-override-module -o \"" +
-                      objPath.string() + "\" \"" + llPath.string() + "\"";
+                                  const std::filesystem::path& objPath,
+                                  int optLevel) {
+    auto args = buildBaseClangArgs(optLevel);
+    args.insert(args.begin() + 1, "-x");
+    args.insert(args.begin() + 2, "ir");
+    args.push_back("-c");
+    args.push_back("-o");
+    args.push_back(objPath.string());
+    args.push_back(llPath.string());
 
-    int ret = runSystemCommand(cmd);
+    int ret = tamarin::target::runProcess(args);
     if (ret != 0) {
         diag_.report(Severity::Error, "clang object compilation failed with code " + std::to_string(ret));
         return false;
@@ -4119,30 +5455,45 @@ bool LLVMCodeGen::compileToObject(const std::filesystem::path& llPath,
 }
 
 bool LLVMCodeGen::compileToSharedLibrary(const std::filesystem::path& llPath,
-                                        const std::filesystem::path& dylibPath,
-                                        int optLevel) {
-    std::string optFlag = "-O" + std::to_string(optLevel);
-    std::string archFlag = resolveArchFlag(targetCPU_, targetTriple_);
-    std::string extraOpt = buildExtraOptFlags(optLevel, fastMath_);
-    std::string crtFlag;
+                                         const std::filesystem::path& dylibPath,
+                                         int optLevel) {
+    auto args = buildBaseClangArgs(optLevel);
     if (targetTriple_.isWindows()) {
-        crtFlag = " -fuse-ld=lld -fms-runtime-lib=dll -Xlinker /DEFAULTLIB:msvcrt.lib -Xlinker /NODEFAULTLIB:libcmt.lib -Xlinker /DEFAULTLIB:kernel32.lib";
-    }
-    std::string rtLib = findRuntimeLibrary();
-    std::string rtFlag;
-    if (targetTriple_.isWindows()) {
-        rtFlag = !rtLib.empty() ? (" \"" + rtLib + "\"") : "";
+        args.push_back("-fuse-ld=lld");
+        if (crtLinkage_ == CrtLinkage::Static) {
+            args.push_back("-fms-runtime-lib=static");
+            args.push_back("-Xlinker"); args.push_back("/DEFAULTLIB:libcmt.lib");
+            args.push_back("-Xlinker"); args.push_back("/NODEFAULTLIB:msvcrt.lib");
+            args.push_back("-Xlinker"); args.push_back("/NODEFAULTLIB:msvcprt.lib");
+        } else {
+            args.push_back("-fms-runtime-lib=dll");
+            args.push_back("-Xlinker"); args.push_back("/DEFAULTLIB:msvcrt.lib");
+            args.push_back("-Xlinker"); args.push_back("/NODEFAULTLIB:libcmt.lib");
+        }
+        args.push_back("-Xlinker"); args.push_back("/DEFAULTLIB:kernel32.lib");
     } else {
-        std::string cxxLibs = targetTriple_.cxxStdLibLinkFlags();
-        rtFlag = (!rtLib.empty() ? (" \"" + rtLib + "\" ") : "") + cxxLibs;
+        args.push_back("-fPIC");
+        if (!targetTriple_.isMacOS() && crtLinkage_ == CrtLinkage::Static) {
+            args.push_back("-static-libstdc++");
+            args.push_back("-static-libgcc");
+        }
     }
-    std::string fpic = targetTriple_.isWindows() ? "" : " -fPIC";
-    std::string nativeFlags = formatNativeLinkFlags();
-    std::string cmd = "\"" + clangPath_ + "\" " + optFlag + archFlag + extraOpt + crtFlag + fpic +
-                      " -shared --target=" + targetTriple_.str() + " -Wno-override-module -o \"" +
-                      dylibPath.string() + "\" \"" + llPath.string() + "\"" + rtFlag + nativeFlags;
+    args.push_back("-shared");
+    args.push_back("-o");
+    args.push_back(dylibPath.string());
+    args.push_back(llPath.string());
 
-    int ret = runSystemCommand(cmd);
+    std::string rtLib = findRuntimeLibrary(crtLinkage_ == CrtLinkage::Static);
+    if (!rtLib.empty()) {
+        args.push_back(rtLib);
+    }
+    if (!targetTriple_.isWindows()) {
+        auto cxxParts = tamarin::target::splitCommandLine(targetTriple_.cxxStdLibLinkFlags());
+        for (auto& part : cxxParts) args.push_back(std::move(part));
+    }
+    appendNativeLinkArgs(args);
+
+    int ret = tamarin::target::runProcess(args);
     if (ret != 0) {
         diag_.report(Severity::Error, "clang shared library compilation failed with code " + std::to_string(ret));
         return false;
@@ -4151,8 +5502,8 @@ bool LLVMCodeGen::compileToSharedLibrary(const std::filesystem::path& llPath,
 }
 
 bool LLVMCodeGen::compileToStaticLibrary(const std::filesystem::path& llPath,
-                                        const std::filesystem::path& libPath,
-                                        int optLevel) {
+                                         const std::filesystem::path& libPath,
+                                         int optLevel) {
     auto tempObj = libPath;
     tempObj.replace_extension(targetTriple_.objectExtension());
     if (!compileToObject(llPath, tempObj, optLevel)) {
@@ -4167,18 +5518,18 @@ bool LLVMCodeGen::compileToStaticLibrary(const std::filesystem::path& llPath,
     }
 #endif
 
-    std::string arCmd;
+    std::vector<std::string> arArgs;
     if (std::filesystem::exists(llvmAr)) {
-        arCmd = "\"" + llvmAr.string() + "\" rcs \"" + libPath.string() + "\" \"" + tempObj.string() + "\"";
+        arArgs = {llvmAr.string(), "rcs", libPath.string(), tempObj.string()};
     } else {
 #ifdef _WIN32
-        arCmd = "lib.exe /NOLOGO /OUT:\"" + libPath.string() + "\" \"" + tempObj.string() + "\"";
+        arArgs = {"lib.exe", "/NOLOGO", "/OUT:" + libPath.string(), tempObj.string()};
 #else
-        arCmd = "ar rcs \"" + libPath.string() + "\" \"" + tempObj.string() + "\"";
+        arArgs = {"ar", "rcs", libPath.string(), tempObj.string()};
 #endif
     }
 
-    int ret = runSystemCommand(arCmd);
+    int ret = tamarin::target::runProcess(arArgs);
     std::error_code ec;
     std::filesystem::remove(tempObj, ec);
 

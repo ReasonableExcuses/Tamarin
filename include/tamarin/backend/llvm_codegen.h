@@ -7,6 +7,7 @@
 #include "tamarin/diagnostics/diagnostic_engine.h"
 #include "tamarin/target/target_triple.h"
 
+#include <cstdint>
 #include <filesystem>
 #include <map>
 #include <ostream>
@@ -14,6 +15,7 @@
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace tamarin::backend {
 
@@ -121,6 +123,34 @@ private:
     void emitFunction(const ir::IRFunction& fn, std::ostream& os);
     void emitInstruction(const ir::Instruction& inst, std::ostream& os);
 
+    /// Unified target C ABI lowering classification for parameters and returns.
+    enum class CABIKind {
+        Direct,
+        ZeroExtBool,
+        CoerceSingle,
+        CoercePair,
+        IndirectPtr,
+        SRet
+    };
+
+    struct CABIArgSpec {
+        CABIKind kind = CABIKind::Direct;
+        std::string primaryType;
+        std::string secondaryType;
+        std::string structIRType;
+        size_t structSize = 0;
+        size_t structAlign = 8;
+        bool useByVal = false;
+    };
+
+    bool isCABIFunction(const ir::IRFunction& fn) const;
+    CABIArgSpec classifyCABIReturn(const sema::Type* ty) const;
+    CABIArgSpec classifyCABIParam(const sema::Type* ty) const;
+    size_t computeSafeAccessAlign(const sema::Type* ty, ir::ValueId ptrId, size_t minAlign = 1) const;
+    int getClangMajorVersion() const;
+    std::vector<std::string> buildBaseClangArgs(int optLevel) const;
+    void appendNativeLinkArgs(std::vector<std::string>& args) const;
+
     std::string llvmType(const sema::Type* ty) const;
     std::string sanitizeEnumName(const std::string& name) const;
     const sema::Type* getValueType(ir::ValueId id) const;
@@ -135,6 +165,12 @@ private:
     std::unordered_map<ir::ValueId, double>  floatConstants_;
     std::unordered_map<ir::ValueId, bool>    boolConstants_;
     std::unordered_set<ir::ValueId>          isPointerValue_;
+    std::unordered_set<ir::ValueId>          aligned64Pointers_;
+    std::unordered_set<ir::ValueId>          skipAllocaZero_;
+    std::unordered_set<ir::ValueId>          singleBlockAllocas_;
+    std::unordered_map<ir::ValueId, std::string> allocaLLVMTypes_;
+    std::unordered_map<std::string, std::string> blockEndLabels_;
+    std::string                              currentBlockEndLabel_;
     uint32_t boundsCheckId_ = 0;
     uint32_t gepStoreId_ = 0;
     uint32_t memOpId_ = 0;
@@ -148,9 +184,12 @@ private:
     std::vector<std::string> linkDirs_;
     std::vector<std::string> linkerFlags_;
     std::unordered_map<std::string, const ir::IRFunction*> functionMap_;
+    std::unordered_set<std::string> emittedExternDecls_;
+    std::unordered_set<std::string> definedFunctions_;
     const ir::IRFunction* currentFn_ = nullptr;
     std::unordered_set<int32_t> loopUnrollsUsed_;
     std::map<LoopMetaKey, int32_t> loopMetadataMap_;
+    mutable int cachedClangMajorVersion_ = -1;
 };
 
 } // namespace tamarin::backend
