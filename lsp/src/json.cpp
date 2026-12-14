@@ -5,12 +5,27 @@
 #include "lsp/json.h"
 
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <sstream>
 #include <iomanip>
 
 namespace tamarin::lsp {
+
+static bool parseJsonDouble(std::string_view sv, double& out) {
+    if (sv.empty()) return false;
+    std::string buf(sv);
+    errno = 0;
+    char* endPtr = nullptr;
+    double val = std::strtod(buf.c_str(), &endPtr);
+    if (errno == ERANGE || endPtr != buf.c_str() + buf.size() || !std::isfinite(val)) {
+        return false;
+    }
+    out = val;
+    return true;
+}
 
 bool JsonValue::contains(std::string_view key) const {
     if (!isObject()) return false;
@@ -442,8 +457,7 @@ private:
         std::string_view numStr = src_.substr(start, pos_ - start);
         if (isFloating) {
             double d = 0.0;
-            auto [ptr, ec] = std::from_chars(numStr.data(), numStr.data() + numStr.size(), d);
-            if (ec != std::errc() || ptr != numStr.data() + numStr.size() || !std::isfinite(d)) {
+            if (!parseJsonDouble(numStr, d)) {
                 if (error) *error = "Invalid or out-of-range floating-point number";
                 return std::nullopt;
             }
@@ -456,8 +470,7 @@ private:
             }
             // Fallback to double on integer overflow
             double d = 0.0;
-            auto [fptr, fec] = std::from_chars(numStr.data(), numStr.data() + numStr.size(), d);
-            if (fec != std::errc() || fptr != numStr.data() + numStr.size() || !std::isfinite(d)) {
+            if (!parseJsonDouble(numStr, d)) {
                 if (error) *error = "Number out of range";
                 return std::nullopt;
             }
