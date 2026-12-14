@@ -175,6 +175,20 @@ const sema::Type* LLVMCodeGen::getValueType(ir::ValueId id) const {
     return it != valueTypes_.end() ? it->second : nullptr;
 }
 
+static std::string formatLLVMFloatLiteral(double d, bool isF32) {
+    if (isF32) {
+        d = static_cast<double>(static_cast<float>(d));
+    }
+    uint64_t bits = 0;
+    std::memcpy(&bits, &d, sizeof(bits));
+    if (bits == 0) {
+        return "0.0";
+    }
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "0x%016llX", static_cast<unsigned long long>(bits));
+    return std::string(buf);
+}
+
 std::string LLVMCodeGen::formatOperand(ir::ValueId id, const sema::Type* ty) const {
     if (id == ir::InvalidValue) {
         return "undef";
@@ -188,20 +202,10 @@ std::string LLVMCodeGen::formatOperand(ir::ValueId id, const sema::Type* ty) con
     }
     auto fIt = floatConstants_.find(id);
     if (fIt != floatConstants_.end()) {
-        double d = fIt->second;
         auto vTy = getValueType(id);
         const sema::Type* actualTy = ty ? ty : vTy;
-        if (actualTy && actualTy->isFloat() && actualTy->kind == sema::TypeKind::F32) {
-            d = static_cast<double>(static_cast<float>(d));
-        }
-        uint64_t bits = 0;
-        std::memcpy(&bits, &d, sizeof(bits));
-        if (bits == 0) {
-            return "0.0";
-        }
-        char buf[32];
-        std::snprintf(buf, sizeof(buf), "0x%016llX", static_cast<unsigned long long>(bits));
-        return std::string(buf);
+        bool isF32 = actualTy && actualTy->isFloat() && actualTy->kind == sema::TypeKind::F32;
+        return formatLLVMFloatLiteral(fIt->second, isF32);
     }
     auto bIt = boolConstants_.find(id);
     if (bIt != boolConstants_.end()) {
@@ -492,9 +496,11 @@ void LLVMCodeGen::emitHeader(std::ostream& os) {
         }
     }
 
-    // Emit module string constants
+    // Emit module string constants and build lookup index for string-initialized globals
+    std::unordered_map<std::string, size_t> stringLiteralIndex;
     for (size_t i = 0; i < module_.stringLiterals.size(); ++i) {
         const auto& str = module_.stringLiterals[i];
+        stringLiteralIndex.emplace(str, i);
         int64_t totalBytes = static_cast<int64_t>(str.size()) + 1;
         os << "@.str." << i << " = private unnamed_addr constant ["
            << totalBytes << " x i8] c\"" << escapeLLVMString(str) << "\", align 1\n";
@@ -502,15 +508,45 @@ void LLVMCodeGen::emitHeader(std::ostream& os) {
 
     // Emit module global variables
     for (const auto& g : module_.globals) {
+        if (g.isExtern) {
+            std::string tyStr = g.type ? llvmType(g.type) : "i32";
+            size_t extAlign = g.isArray ? 64 : 8;
+            if (!g.isArray && g.type) {
+                extAlign = std::max<size_t>(8, g.type->alignment());
+            }
+            os << "@" << g.name << " = external global " << tyStr << ", align " << extAlign << "\n";
+            continue;
+        }
         if (g.isArray) {
             const sema::Type* elemTy = (g.type && g.type->elementType) ? g.type->elementType : nullptr;
             std::string elemStr = elemTy ? llvmType(elemTy) : "i32";
             int64_t arrCount = g.arraySize > 0 ? g.arraySize : (g.type ? g.type->arraySize : 0);
             if (arrCount <= 0) arrCount = 1;
-            bool allZeroInit = g.arrayInitializers.empty() ||
-                std::all_of(g.arrayInitializers.begin(), g.arrayInitializers.end(),
-                            [](int64_t v) { return v == 0; });
-            if (!allZeroInit && !(elemTy && elemTy->isFloat())) {
+            const bool isFloatElem = elemTy && elemTy->isFloat();
+            bool allZeroInit = true;
+            if (isFloatElem && g.isFloatInit && !g.floatArrayInitializers.empty()) {
+                allZeroInit = std::all_of(g.floatArrayInitializers.begin(), g.floatArrayInitializers.end(),
+                                          [](double v) {
+                                              uint64_t bits = 0;
+                                              std::memcpy(&bits, &v, sizeof(bits));
+                                              return bits == 0;
+                                          });
+            } else if (!isFloatElem) {
+                allZeroInit = g.arrayInitializers.empty() ||
+                    std::all_of(g.arrayInitializers.begin(), g.arrayInitializers.end(),
+                                [](int64_t v) { return v == 0; });
+            }
+            if (!allZeroInit && isFloatElem) {
+                const bool isF32 = (elemTy->kind == sema::TypeKind::F32);
+                os << "@" << g.name << " = internal global [" << arrCount << " x " << elemStr << "] [";
+                for (int64_t i = 0; i < arrCount; ++i) {
+                    if (i > 0) os << ", ";
+                    double fVal = (i < static_cast<int64_t>(g.floatArrayInitializers.size()))
+                                  ? g.floatArrayInitializers[static_cast<size_t>(i)] : 0.0;
+                    os << elemStr << " " << formatLLVMFloatLiteral(fVal, isF32);
+                }
+                os << "], align 64\n";
+            } else if (!allZeroInit) {
                 os << "@" << g.name << " = internal global [" << arrCount << " x " << elemStr << "] [";
                 for (int64_t i = 0; i < arrCount; ++i) {
                     if (i > 0) os << ", ";
@@ -532,7 +568,19 @@ void LLVMCodeGen::emitHeader(std::ostream& os) {
             std::string tyStr = g.type ? llvmType(g.type) : "i32";
             std::string valStr = std::to_string(g.initialValue);
             if (g.type) {
-                if (g.type->isArray() || g.type->isArrayView() || g.type->isRecord() ||
+                if (g.hasStringInitializer && g.type->isArrayView()) {
+                    auto strIt = stringLiteralIndex.find(g.stringInitialValue);
+                    if (strIt != stringLiteralIndex.end()) {
+                        valStr = "{ ptr @.str." + std::to_string(strIt->second) +
+                                 ", i64 " + std::to_string(g.stringInitialValue.size()) + " }";
+                    } else {
+                        valStr = "zeroinitializer";
+                    }
+                } else if (g.hasStringInitializer && (g.type->isPointer() || g.type->isReference())) {
+                    auto strIt = stringLiteralIndex.find(g.stringInitialValue);
+                    valStr = (strIt != stringLiteralIndex.end())
+                             ? ("@.str." + std::to_string(strIt->second)) : "null";
+                } else if (g.type->isArray() || g.type->isArrayView() || g.type->isRecord() ||
                     g.type->isTuple() || g.type->isSIMDVector() || g.type->isFunction() ||
                     g.type->isSlab()) {
                     valStr = "zeroinitializer";
@@ -541,7 +589,9 @@ void LLVMCodeGen::emitHeader(std::ostream& os) {
                 } else if (g.type->isPointer() || g.type->isReference() || g.type->isTask()) {
                     valStr = "null";
                 } else if (g.type->isFloat()) {
-                    valStr = "0.0";
+                    valStr = g.isFloatInit
+                             ? formatLLVMFloatLiteral(g.floatInitialValue, g.type->kind == sema::TypeKind::F32)
+                             : "0.0";
                 } else if (g.type->isBool()) {
                     valStr = (g.initialValue != 0) ? "1" : "0";
                 }
@@ -1147,6 +1197,33 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "define private void @__tamarin_println_bool(i1 %b) {\n";
     os << "entry:\n";
     os << "  call void @__tamarin_print_bool(i1 %b)\n";
+    os << "  call void @__tamarin_println_void()\n";
+    os << "  ret void\n";
+    os << "}\n\n";
+
+    os << "define private void @__tamarin_print_cstr(ptr %s) {\n";
+    os << "entry:\n";
+    os << "  %is_null = icmp eq ptr %s, null\n";
+    os << "  br i1 %is_null, label %done, label %len_loop\n";
+    os << "len_loop:\n";
+    os << "  %idx = phi i64 [ 0, %entry ], [ %next_idx, %len_step ]\n";
+    os << "  %p = getelementptr inbounds i8, ptr %s, i64 %idx\n";
+    os << "  %ch = load i8, ptr %p, align 1\n";
+    os << "  %is_end = icmp eq i8 %ch, 0\n";
+    os << "  br i1 %is_end, label %write, label %len_step\n";
+    os << "len_step:\n";
+    os << "  %next_idx = add i64 %idx, 1\n";
+    os << "  br label %len_loop\n";
+    os << "write:\n";
+    os << "  call void @__tamarin_write_stdout(ptr %s, i64 %idx)\n";
+    os << "  br label %done\n";
+    os << "done:\n";
+    os << "  ret void\n";
+    os << "}\n\n";
+
+    os << "define private void @__tamarin_println_cstr(ptr %s) {\n";
+    os << "entry:\n";
+    os << "  call void @__tamarin_print_cstr(ptr %s)\n";
     os << "  call void @__tamarin_println_void()\n";
     os << "  ret void\n";
     os << "}\n\n";
@@ -2468,6 +2545,10 @@ void LLVMCodeGen::emitFunction(const ir::IRFunction& fn, std::ostream& os) {
                 os << llvmType(pTy);
             }
         }
+        if (fn.isVariadic) {
+            pushComma();
+            os << "...";
+        }
         std::string extFnAttrs;
         if (fn.linkage == "C" || fn.isExtern) {
             extFnAttrs = "nounwind";
@@ -3653,6 +3734,28 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
                             os << "  %cabi_c_" << tmpId << " = load " << pSpec.primaryType << ", ptr " << srcPtr << ", align " << align << "\n";
                             argTokens.push_back(pSpec.primaryType + " %cabi_c_" + std::to_string(tmpId));
                         }
+                    } else if (targetFn && targetFn->isVariadic && i >= targetFn->params.size()) {
+                        bool isArgPtr = isPointerValue_.count(inst.callArgs[i]) ||
+                                        (effTy && (effTy->isReference() || effTy->isPointer() || effTy->isTask()));
+                        std::string tyStr = isArgPtr ? "ptr" : (argTy ? llvmType(argTy) : "i32");
+                        std::string valStr = formatOperand(inst.callArgs[i], argTy);
+                        if (isArgPtr && (valStr == "0" || valStr.empty())) valStr = "null";
+                        if (tyStr == "float") {
+                            uint32_t pId = callOpId_++;
+                            std::string prom = "%varg_f_" + std::to_string(pId);
+                            os << "  " << prom << " = fpext float " << valStr << " to double\n";
+                            argTokens.push_back("double " + prom);
+                        } else if (tyStr == "i1" || tyStr == "i8" || tyStr == "i16") {
+                            uint32_t pId = callOpId_++;
+                            std::string prom = "%varg_i_" + std::to_string(pId);
+                            bool isUnsigned = !effTy || effTy->isBool() ||
+                                              effTy->kind == sema::TypeKind::U8 || effTy->kind == sema::TypeKind::U16;
+                            os << "  " << prom << " = " << (isUnsigned ? "zext " : "sext ")
+                               << tyStr << " " << valStr << " to i32\n";
+                            argTokens.push_back("i32 " + prom);
+                        } else {
+                            argTokens.push_back(tyStr + " " + valStr);
+                        }
                     } else if (pSpec.kind == CABIKind::ZeroExtBool) {
                         argTokens.push_back("i1 zeroext " + formatOperand(inst.callArgs[i], argTy));
                     } else {
@@ -3694,7 +3797,38 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
                 if (!rawCallRes.empty()) {
                     os << rawCallRes << " = ";
                 }
-                os << "call " << callRetLL << " @" << inst.strImm << "(";
+                os << "call " << callRetLL;
+                if (targetFn && targetFn->isVariadic) {
+                    std::vector<std::string> fixedParamTypes;
+                    if (retSpec.kind == CABIKind::SRet) {
+                        fixedParamTypes.push_back("ptr");
+                    }
+                    for (const auto& fp : targetFn->params) {
+                        const sema::Type* fpTy = fp.type;
+                        const CABIArgSpec fpSpec = isCABI ? classifyCABIParam(fpTy) : CABIArgSpec{};
+                        if (fpSpec.kind == CABIKind::CoercePair) {
+                            fixedParamTypes.push_back(fpSpec.primaryType);
+                            fixedParamTypes.push_back(fpSpec.secondaryType);
+                        } else if (fpSpec.kind == CABIKind::CoerceSingle) {
+                            fixedParamTypes.push_back(fpSpec.primaryType);
+                        } else if (fpSpec.kind == CABIKind::IndirectPtr ||
+                                   (fpTy && (fpTy->isReference() || fpTy->isPointer() || fpTy->isTask()))) {
+                            fixedParamTypes.push_back("ptr");
+                        } else if (fpSpec.kind == CABIKind::ZeroExtBool) {
+                            fixedParamTypes.push_back("i1");
+                        } else {
+                            fixedParamTypes.push_back(llvmType(fpTy));
+                        }
+                    }
+                    os << " (";
+                    for (size_t fi = 0; fi < fixedParamTypes.size(); ++fi) {
+                        if (fi > 0) os << ", ";
+                        os << fixedParamTypes[fi];
+                    }
+                    if (!fixedParamTypes.empty()) os << ", ";
+                    os << "...)";
+                }
+                os << " @" << inst.strImm << "(";
                 for (size_t i = 0; i < argTokens.size(); ++i) {
                     if (i > 0) os << ", ";
                     os << argTokens[i];

@@ -198,6 +198,7 @@ struct IRFunction {
     bool isExtern = false;
     std::string linkage = "";
     bool isExported = false;
+    bool isVariadic = false;
 
     BasicBlock* createBlock(std::string label) {
         blocks.push_back(std::make_unique<BasicBlock>(std::move(label)));

@@ -166,8 +166,9 @@ const Type* TypeContext::getArrayView(const Type* elem, bool isConst) {
 
 
 
-const Type* TypeContext::getFunction(const Type* ret, std::vector<const Type*> params, std::vector<const ast::Expr*> defaultArgs) {
-    FuncKey key{ret, params, defaultArgs};
+const Type* TypeContext::getFunction(const Type* ret, std::vector<const Type*> params,
+                                     std::vector<const ast::Expr*> defaultArgs, bool isVariadic) {
+    FuncKey key{ret, params, defaultArgs, isVariadic};
     auto it = funcCache_.find(key);
     if (it != funcCache_.end()) return it->second;
     auto t = std::make_unique<Type>();
@@ -175,6 +176,7 @@ const Type* TypeContext::getFunction(const Type* ret, std::vector<const Type*> p
     t->returnType = ret;
     t->paramTypes = std::move(params);
     t->defaultArgs = std::move(defaultArgs);
+    t->isVariadic = isVariadic;
     const Type* ptr = t.get();
     arena_.push_back(std::move(t));
     funcCache_.emplace(std::move(key), ptr);

@@ -121,6 +121,7 @@ struct Type {
     const Type* returnType  = nullptr;   // for Function
     std::vector<const Type*> paramTypes; // for Function
     std::vector<const ast::Expr*> defaultArgs; // for Function
+    bool        isVariadic  = false;     // for C variadic Function
     std::string name;                    // for Named types
 
     // Struct / Class metadata
@@ -512,6 +513,7 @@ struct Type {
         }
         if (kind == TypeKind::Function) {
             if (!ptrEq(returnType, other.returnType)) return false;
+            if (isVariadic != other.isVariadic) return false;
             if (paramTypes.size() != other.paramTypes.size()) return false;
             for (size_t i = 0; i < paramTypes.size(); ++i) {
                 if (!ptrEq(paramTypes[i], other.paramTypes[i])) return false;
@@ -739,7 +741,8 @@ public:
     const Type* getHandle(const Type* elem);
     const Type* getTask(const Type* elem);
     const Type* getSlab(const Type* elem, int64_t capacity = 0);
-    const Type* getFunction(const Type* ret, std::vector<const Type*> params, std::vector<const ast::Expr*> defaultArgs = {});
+    const Type* getFunction(const Type* ret, std::vector<const Type*> params,
+                            std::vector<const ast::Expr*> defaultArgs = {}, bool isVariadic = false);
     const Type* getTuple(std::vector<const Type*> elements);
     const Type* getStruct(std::string name, std::vector<StructFieldType> fields,
                           int layout = 0);
@@ -821,8 +824,9 @@ private:
         const Type* ret = nullptr;
         std::vector<const Type*> params;
         std::vector<const ast::Expr*> defaultArgs;
+        bool isVariadic = false;
         bool operator==(const FuncKey& o) const noexcept {
-            return ret == o.ret && params == o.params && defaultArgs == o.defaultArgs;
+            return ret == o.ret && params == o.params && defaultArgs == o.defaultArgs && isVariadic == o.isVariadic;
         }
     };
     struct TupleKey {
@@ -859,7 +863,7 @@ private:
             for (const auto* p : k.params) s = combine(s, std::hash<const void*>{}(p));
             s = combine(s, k.defaultArgs.size());
             for (const auto* d : k.defaultArgs) s = combine(s, std::hash<const void*>{}(d));
-            return s;
+            return combine(s, k.isVariadic ? 1ULL : 0ULL);
         }
         size_t operator()(const TupleKey& k) const noexcept {
             size_t s = k.elements.size();

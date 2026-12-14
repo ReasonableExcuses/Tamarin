@@ -390,12 +390,13 @@ bool CHeaderGenerator::generateDecls(const std::vector<const ast::Decl*>& decls,
             std::string retStr = fn.returnType ? toCType(retTy) : "void";
             os << retStr << " " << fn.name << "(";
             if (fn.params.empty()) {
-                os << "void";
+                os << (fn.isVariadic ? "..." : "void");
             } else {
                 for (size_t i = 0; i < fn.params.size(); ++i) {
                     if (i > 0) os << ", ";
                     os << formatCDeclarator(paramTypes[i], fn.params[i].name);
                 }
+                if (fn.isVariadic) os << ", ...";
             }
             os << ");\n";
         }

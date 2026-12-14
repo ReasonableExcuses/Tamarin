@@ -679,7 +679,7 @@ bool Sema::analyzeModules(const std::vector<std::shared_ptr<driver::Module>>& mo
                     }
                 }
 
-                auto fnTy = tc_.getFunction(retTy, std::move(paramTypes), std::move(defaultArgs));
+                auto fnTy = tc_.getFunction(retTy, std::move(paramTypes), std::move(defaultArgs), fn.isVariadic);
                 origName = fn.name;
                 std::string mangledName = (modScope->isMainModule || fn.name == "main" || fn.isExtern)
                     ? origName

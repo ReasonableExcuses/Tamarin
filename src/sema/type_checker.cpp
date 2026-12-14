@@ -542,7 +542,9 @@ void TypeChecker::checkGlobalVarDecl(ast::GlobalVarDecl& gv, const ModuleScope* 
     bool canInit = initTy->isImplicitlyConvertibleTo(*varTy) || isNullToPtr;
     if (!canInit && varTy->isArray() && initTy->isArrayView() &&
         varTy->elementType && initTy->elementType && *varTy->elementType == *initTy->elementType &&
-        (!initTy->isConst || varTy->isConst)) {
+        (!initTy->isConst || varTy->isConst ||
+         (gv.initializer->kind == ExprKind::StringLiteral &&
+          (varTy->elementType->kind == TypeKind::U8 || varTy->elementType->kind == TypeKind::I8)))) {
         canInit = true;
     }
     if (!canInit && varTy->isSlab() && gv.initializer->kind == ExprKind::Construct) {
@@ -3435,7 +3437,7 @@ const Type* TypeChecker::resolveTypeImpl(const ast::TypeNode& node, int depth) {
                 }
                 paramTypes.push_back(pTy);
             }
-            return tc_.getFunction(retTy, std::move(paramTypes));
+            return tc_.getFunction(retTy, std::move(paramTypes), {}, ft.isVariadic);
         }
         case TypeNodeKind::Task: {
             auto& tt = static_cast<const ast::TaskTypeNode&>(node);
@@ -3861,6 +3863,18 @@ const Type* TypeChecker::checkBinaryOpTypes(BinaryExpr& expr, const Type* lhsTy,
                 }
             } else {
                 // Equality (==, !=)
+                if (lhsTy->isArrayView() && rhsTy->isArrayView()) {
+                    const Type* le = lhsTy->elementType;
+                    const Type* re = rhsTy->elementType;
+                    if (!le || !re || *le != *re ||
+                        le->isRecord() || le->isArray() || le->isArrayView() ||
+                        le->isTuple() || le->isSlab() || le->isTask()) {
+                        diag_.report(expr.loc, Severity::Error,
+                                     "equality comparison not supported for slice types " + lhsTy->toString() +
+                                     " and " + rhsTy->toString());
+                    }
+                    return tc_.getBool();
+                }
                 if (lhsTy->isRecord() || rhsTy->isRecord() ||
                     lhsTy->isArray() || rhsTy->isArray() || lhsTy->isArrayView() || rhsTy->isArrayView() ||
                     lhsTy->isTuple() || rhsTy->isTuple() || lhsTy->isSlab() || rhsTy->isSlab() ||
@@ -4728,19 +4742,42 @@ static bool isCharBufferOrView(const Type* ty) {
     return false;
 }
 
+static bool isPrintableCharType(const Type* ty) {
+    if (isCharBufferOrView(ty)) return true;
+    if (!ty) return false;
+    if (ty->isReference()) ty = ty->elementType;
+    if (!ty) return false;
+    if (ty->isPointer() && ty->elementType) {
+        return ty->elementType->kind == TypeKind::I8 || ty->elementType->kind == TypeKind::U8;
+    }
+    return false;
+}
+
+static bool isStringViewType(const Type* ty) {
+    return ty && ty->isArrayView() && ty->elementType &&
+           (ty->elementType->kind == TypeKind::U8 || ty->elementType->kind == TypeKind::I8);
+}
+
 const Type* TypeChecker::checkCall(CallExpr& expr) {
     if (expr.calleeExpr) {
         auto calleeTy = checkExpr(*expr.calleeExpr);
         if (calleeTy && calleeTy->isFunction()) {
-            if (expr.args.size() != calleeTy->paramTypes.size()) {
+            bool tooFew = expr.args.size() < calleeTy->paramTypes.size();
+            bool tooMany = !calleeTy->isVariadic && expr.args.size() > calleeTy->paramTypes.size();
+            if (tooFew || tooMany) {
                 diag_.report(expr.loc, Severity::Error,
-                             "function pointer expects " +
+                             std::string("function pointer expects ") +
+                             (calleeTy->isVariadic ? "at least " : "") +
                              std::to_string(calleeTy->paramTypes.size()) + " arguments, got " +
                              std::to_string(expr.args.size()));
                 return calleeTy->returnType ? calleeTy->returnType : tc_.getVoid();
             }
             for (size_t i = 0; i < expr.args.size(); ++i) {
                 auto argTy = checkExpr(*expr.args[i]);
+                if (i >= calleeTy->paramTypes.size()) {
+                    if (argTy) checkCAbiType(argTy, expr.args[i]->loc);
+                    continue;
+                }
                 auto paramTy = calleeTy->paramTypes[i];
                 bool isNullToPtr = (paramTy && paramTy->isPointer() && expr.args[i]->kind == ExprKind::IntLiteral &&
                                     static_cast<const IntLiteralExpr*>(expr.args[i].get())->value == 0);
@@ -5198,7 +5235,7 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
             auto argTy = checkExpr(*arg);
             if (!argTy) continue;
             if (argTy->isReference()) argTy = argTy->elementType;
-            bool valid = argTy->isInteger() || argTy->isFloat() || argTy->isBool() || isCharBufferOrView(argTy);
+            bool valid = argTy->isInteger() || argTy->isFloat() || argTy->isBool() || isPrintableCharType(argTy);
             if (!valid) {
                 diag_.report(arg->loc, Severity::Error,
                              "unsupported argument type for println(): " + argTy->toString() +
@@ -5219,7 +5256,7 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
             auto argTy = checkExpr(*arg);
             if (!argTy) continue;
             if (argTy->isReference()) argTy = argTy->elementType;
-            bool valid = argTy->isInteger() || argTy->isFloat() || argTy->isBool() || isCharBufferOrView(argTy);
+            bool valid = argTy->isInteger() || argTy->isFloat() || argTy->isBool() || isPrintableCharType(argTy);
             if (!valid) {
                 diag_.report(arg->loc, Severity::Error,
                              "unsupported argument type for print(): " + argTy->toString() +
@@ -5985,15 +6022,22 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
     if (!sym->isFunction) {
         if (sym->type && sym->type->isFunction()) {
             auto fnTy = sym->type;
-            if (expr.args.size() != fnTy->paramTypes.size()) {
+            bool tooFew = expr.args.size() < fnTy->paramTypes.size();
+            bool tooMany = !fnTy->isVariadic && expr.args.size() > fnTy->paramTypes.size();
+            if (tooFew || tooMany) {
                 diag_.report(expr.loc, Severity::Error,
                              "function pointer '" + expr.callee + "' expects " +
+                             std::string(fnTy->isVariadic ? "at least " : "") +
                              std::to_string(fnTy->paramTypes.size()) + " arguments, got " +
                              std::to_string(expr.args.size()));
                 return fnTy->returnType ? fnTy->returnType : tc_.getVoid();
             }
             for (size_t i = 0; i < expr.args.size(); ++i) {
                 auto argTy = checkExpr(*expr.args[i]);
+                if (i >= fnTy->paramTypes.size()) {
+                    if (argTy) checkCAbiType(argTy, expr.args[i]->loc);
+                    continue;
+                }
                 auto paramTy = fnTy->paramTypes[i];
                 bool isNullToPtr = (paramTy && paramTy->isPointer() && expr.args[i]->kind == ExprKind::IntLiteral &&
                                     static_cast<const IntLiteralExpr*>(expr.args[i].get())->value == 0);
@@ -6032,15 +6076,24 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
             expr.args.push_back(Monomorphizer::substituteExpr(fnTy->defaultArgs[i], {}));
         }
     }
-    if (expr.args.size() != fnTy->paramTypes.size()) {
+    if (expr.args.size() < fnTy->paramTypes.size() ||
+        (!fnTy->isVariadic && expr.args.size() > fnTy->paramTypes.size())) {
         diag_.report(expr.loc, Severity::Error,
                      "function '" + expr.callee + "' expects " +
+                     std::string(fnTy->isVariadic ? "at least " : "") +
                      std::to_string(fnTy->paramTypes.size()) + " arguments, got " +
                      std::to_string(expr.args.size()));
         return fnTy->returnType;
     }
 
     for (size_t i = 0; i < expr.args.size(); ++i) {
+        if (i >= fnTy->paramTypes.size()) {
+            const Type* argTy = (hasPrecheckedArgs && i < precheckedArgTypes.size() && precheckedArgTypes[i])
+                                    ? precheckedArgTypes[i]
+                                    : checkExpr(*expr.args[i]);
+            if (argTy) checkCAbiType(argTy, expr.args[i]->loc);
+            continue;
+        }
         auto paramTy = fnTy->paramTypes[i];
         const Type* argTy = (hasPrecheckedArgs && i < precheckedArgTypes.size() && precheckedArgTypes[i])
                                 ? precheckedArgTypes[i]
@@ -7318,7 +7371,7 @@ const Type* TypeChecker::checkMatchExpr(ast::MatchExpr& expr) {
         }
     }
 
-    if (!targetTy->isEnum() && !targetTy->isInteger()) {
+    if (!targetTy->isEnum() && !targetTy->isInteger() && !isStringViewType(targetTy)) {
         diag_.report(expr.loc, Severity::Error,
                      "cannot match on non-enum, non-integer type '" + targetTy->toString() + "'");
         return tc_.getI32();
@@ -7421,7 +7474,8 @@ const Type* TypeChecker::checkMatchExpr(ast::MatchExpr& expr) {
                              "literal pattern cannot match enum type '" + targetTy->enumName + "'");
             } else if (c.pattern.literalExpr) {
                 auto lTy = checkExpr(*c.pattern.literalExpr);
-                if (lTy && !lTy->isInteger()) {
+                bool ok = isStringViewType(targetTy) ? isStringViewType(lTy) : (lTy && lTy->isInteger());
+                if (lTy && !ok) {
                     diag_.report(c.pattern.loc, Severity::Error, "literal pattern type mismatch with match target");
                 }
             }
@@ -7907,7 +7961,7 @@ void TypeChecker::checkMatchStmt(ast::MatchStmt& stmt, const Type* currentFuncRe
         }
     }
 
-    if (!targetTy->isEnum() && !targetTy->isInteger()) {
+    if (!targetTy->isEnum() && !targetTy->isInteger() && !isStringViewType(targetTy)) {
         diag_.report(stmt.loc, Severity::Error,
                      "cannot match on non-enum, non-integer type '" + targetTy->toString() + "'");
         return;
@@ -8007,7 +8061,8 @@ void TypeChecker::checkMatchStmt(ast::MatchStmt& stmt, const Type* currentFuncRe
                              "literal pattern cannot match enum type '" + targetTy->enumName + "'");
             } else if (c.pattern.literalExpr) {
                 auto lTy = checkExpr(*c.pattern.literalExpr);
-                if (lTy && !lTy->isInteger()) {
+                bool ok = isStringViewType(targetTy) ? isStringViewType(lTy) : (lTy && lTy->isInteger());
+                if (lTy && !ok) {
                     diag_.report(c.pattern.loc, Severity::Error, "literal pattern type mismatch with match target");
                 }
             }

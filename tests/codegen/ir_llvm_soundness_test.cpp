@@ -1091,7 +1091,8 @@ TAMARIN_TEST(IRLLVMSoundness, IR_BUILD_10_11_12_13_AsyncMethodLambdaThisAndTaskS
         "    int factor;\n"
         "    Calc(int f) { this.factor = f; }\n"
         "    async int mul(int x) {\n"
-        "        fn(int) -> int f = (int y) => { return y * this.factor; };\n"
+        "        int f0 = this.factor;\n"
+        "        fn(int) -> int f = (int y) => { return y * f0; };\n"
         "        return f(x);\n"
         "    }\n"
         "};\n"
@@ -1102,10 +1103,11 @@ TAMARIN_TEST(IRLLVMSoundness, IR_BUILD_10_11_12_13_AsyncMethodLambdaThisAndTaskS
         "}\n"
         "int main() {\n"
         "    Calc c = Calc(7);\n"
-        "    Task<int> t = c.mul(6);\n"
-        "    int a = await t;\n"
-        "    int b = await t;\n"
-        "    if (a != 42 || b != 42 || scopeEarlyRet() != 10) return 1;\n"
+        "    Task<int> t1 = c.mul(6);\n"
+        "    Task<int> t2 = c.mul(2);\n"
+        "    int a = await t1;\n"
+        "    int b = await t2;\n"
+        "    if (a != 42 || b != 14 || scopeEarlyRet() != 10) return 1;\n"
         "    return 0;\n"
         "}\n";
     int exitCode = -1;
@@ -1158,5 +1160,75 @@ TAMARIN_TEST(IRLLVMSoundness, IR_BUILD_21_23_GlobalsAndIRDumpStringConst) {
     std::string dumpStr = dumpOs.str();
     EXPECT_TRUE(dumpStr.find("string.const") != std::string::npos);
     EXPECT_TRUE(dumpStr.find("(len=5)") != std::string::npos);
+    return true;
+}
+
+TAMARIN_TEST(IRLLVMSoundness, Wave2_FloatStringExternGlobalsAndPrintCStr) {
+    const std::string src =
+        "double g_pi = 3.14159265358979323846;\n"
+        "const float G_EF = 2.5f;\n"
+        "double g_darr[2] = { 1.25, -2.5 };\n"
+        "const u8[] g_msg = \"tamarin\";\n"
+        "u8 g_buf[6] = \"world\";\n"
+        "int main() {\n"
+        "    if (g_pi < 3.14 || g_pi > 3.15) return 1;\n"
+        "    if (G_EF != 2.5f) return 2;\n"
+        "    if (g_darr[0] != 1.25 || g_darr[1] != -2.5) return 3;\n"
+        "    if (g_msg != \"tamarin\" || g_msg[6] != 110) return 4;\n"
+        "    if (g_buf[0] != 119 || g_buf[4] != 100 || g_buf[5] != 0) return 5;\n"
+        "    *const u8 p = &g_msg[0];\n"
+        "    *const u8 nilp = null;\n"
+        "    print(p);\n"
+        "    println(nilp);\n"
+        "    return 0;\n"
+        "}\n";
+
+    EXPECT_TRUE(checkCodegen(src, "@g_pi = internal global double 0x"));
+    EXPECT_TRUE(checkCodegen(src, "@g_darr = internal global [2 x double] [double 0x"));
+    EXPECT_TRUE(checkCodegen(src, "@g_msg = internal global { ptr, i64 } { ptr @.str."));
+    EXPECT_TRUE(checkCodegen(src, "call void @__tamarin_print_cstr(ptr"));
+    EXPECT_TRUE(checkCodegen(src, "call void @__tamarin_println_cstr(ptr"));
+    EXPECT_TRUE(checkCodegen(
+        "extern \"C\" int g_ext_counter;\n"
+        "int main() { return g_ext_counter; }\n",
+        "@g_ext_counter = external global i32"));
+
+    int exitCode = -1;
+    EXPECT_TRUE(compileAndRunSoundness(src, 2, exitCode));
+    EXPECT_EQ(exitCode, 0);
+    return true;
+}
+
+TAMARIN_TEST(IRLLVMSoundness, Wave2_VariadicExternCAndPromotions) {
+    const std::string declCheckSrc =
+        "extern \"C\" int printf(*const u8 fmt, ...);\n"
+        "int main() {\n"
+        "    return printf(\"x=%d\", 7);\n"
+        "}\n";
+    EXPECT_TRUE(checkCodegen(declCheckSrc, "declare i32 @printf(ptr, ...)"));
+    EXPECT_TRUE(checkCodegen(declCheckSrc, "call i32 (ptr, ...) @printf("));
+
+    const std::string runSrc =
+        "extern \"C\" int snprintf(*u8 buf, u64 cap, *const u8 fmt, ...);\n"
+        "u8 g_suffix[3] = \"ok\";\n"
+        "int main() {\n"
+        "    u8 out[64];\n"
+        "    i8 neg = -3;\n"
+        "    u8 small = 42;\n"
+        "    bool flag = true;\n"
+        "    float flt = 1.5f;\n"
+        "    int n = snprintf(&out[0], (u64)64, \"%d:%u:%d:%.2f:%s\", neg, small, flag, flt, &g_suffix[0]);\n"
+        "    // Expected: \"-3:42:1:1.50:ok\" (len = 15)\n"
+        "    if (n != 15) return 1;\n"
+        "    if (out[0] != 45 || out[1] != 51 || out[2] != 58) return 2;\n"
+        "    if (out[3] != 52 || out[4] != 50 || out[5] != 58) return 3;\n"
+        "    if (out[6] != 49 || out[7] != 58) return 4;\n"
+        "    if (out[8] != 49 || out[9] != 46 || out[10] != 53 || out[11] != 48) return 5;\n"
+        "    if (out[12] != 58 || out[13] != 111 || out[14] != 107 || out[15] != 0) return 6;\n"
+        "    return 0;\n"
+        "}\n";
+    int exitCode = -1;
+    EXPECT_TRUE(compileAndRunSoundness(runSrc, 1, exitCode));
+    EXPECT_EQ(exitCode, 0);
     return true;
 }

@@ -732,6 +732,8 @@ void IRBuilder::collectModuleGlobals(Program& prog, IRModule& mod) {
             g.isArray = varTy ? varTy->isArray() : (gv.isArray && arrSz >= 0);
             g.arraySize = arrSz > 0 ? arrSz : 0;
             g.isConst = gv.isConst;
+            g.isExtern = gv.isExtern;
+            g.linkage = gv.linkage;
             if (gv.initializer) {
                 if (g.isArray && gv.initializer->kind == ExprKind::ArrayInit) {
                     auto& aInit = static_cast<ArrayInitExpr&>(*gv.initializer);
@@ -1854,6 +1856,7 @@ void IRBuilder::lowerFunction(FunctionDecl& fn) {
     irFn->isExtern = fn.isExtern;
     irFn->linkage = fn.linkage;
     irFn->isExported = fn.isExported;
+    irFn->isVariadic = fn.isVariadic;
 
     if (!fn.body) {
         for (auto& p : fn.params) {
@@ -8016,6 +8019,9 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
                     if (!argTy || argTy->isArrayView() || argTy->isArray()) {
                         ci.strImm = "__tamarin_println_str";
                         ci.callArgs.push_back(argVal);
+                    } else if (argTy->isPointer()) {
+                        ci.strImm = "__tamarin_println_cstr";
+                        ci.callArgs.push_back(argVal);
                     } else if (argTy->isBool()) {
                         ci.strImm = "__tamarin_println_bool";
                         ci.callArgs.push_back(argVal);
@@ -8065,6 +8071,9 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
                     ci.type   = checker_.context().getVoid();
                     if (!argTy || argTy->isArrayView() || argTy->isArray()) {
                         ci.strImm = "__tamarin_print_str";
+                        ci.callArgs.push_back(argVal);
+                    } else if (argTy->isPointer()) {
+                        ci.strImm = "__tamarin_print_cstr";
                         ci.callArgs.push_back(argVal);
                     } else if (argTy->isBool()) {
                         ci.strImm = "__tamarin_print_bool";

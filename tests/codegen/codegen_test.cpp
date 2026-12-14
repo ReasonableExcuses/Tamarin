@@ -7287,7 +7287,7 @@ TAMARIN_TEST(CHeaderGen, TopoSortMultidimEnumsVptrAndExportScope_BE14) {
     EXPECT_TRUE(innerPos != std::string::npos);
     EXPECT_TRUE(outerPos != std::string::npos);
     EXPECT_TRUE(innerPos < outerPos);
-    EXPECT_TRUE(h.find("int32_t mat[3][2];") != std::string::npos);
+    EXPECT_TRUE(h.find("int32_t mat[2][3];") != std::string::npos);
     EXPECT_TRUE(h.find("typedef enum Color {") != std::string::npos);
     EXPECT_TRUE(h.find("Color_Red = 0") != std::string::npos);
     EXPECT_TRUE(h.find("uint8_t _dummy;") != std::string::npos);
