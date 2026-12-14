@@ -11,6 +11,8 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace tamarin::driver {
@@ -26,12 +28,14 @@ struct Binding {
     int64_t constantArrayLen = -1;
     bool isConst = false;
     bool isParameter = false;
+    ValueId dropFlag = InvalidValue;
 };
 
 struct LoopTarget {
     std::string breakLabel;
     std::string continueLabel;
     size_t scopeDepth = 0;
+    bool hasBreak = false;
 };
 
 class IRBuilder {
@@ -47,6 +51,10 @@ public:
         const std::string& programName = "main");
 
 private:
+    /// RAII guard isolating all per-function lowering state while synthesizing outlined functions.
+    struct OutlinedFunctionScope;
+
+    void collectModuleGlobals(ast::Program& prog, IRModule& mod);
     void lowerFunction(ast::FunctionDecl& fn);
     void lowerMethod(ast::StructDecl& sd, ast::MethodDecl& m);
     void lowerConstructor(ast::StructDecl& sd, ast::ConstructorDecl& c, size_t ctorIdx);
@@ -60,6 +68,7 @@ private:
     void lowerFor(ast::ForStmt& stmt);
     void lowerReturn(ast::ReturnStmt& stmt);
     void lowerRegion(ast::RegionStmt& stmt);
+    void lowerSwitchStmt(ast::SwitchStmt& stmt);
     void lowerMatchStmt(ast::MatchStmt& stmt);
     void lowerParallelFor(ast::ParallelForStmt& stmt);
     void lowerTaskScope(ast::TaskScopeStmt& stmt);
@@ -68,6 +77,9 @@ private:
 
     ValueId lowerExpr(ast::Expr& expr);
     ValueId lowerMatchExpr(ast::MatchExpr& expr);
+    ValueId lowerMatchImpl(ast::Expr& targetExpr,
+                           std::vector<ast::MatchCase>& cases,
+                           const sema::Type* resultTy);
     ValueId lowerTryExpr(ast::TryExpr& expr);
     ValueId lowerTernaryExpr(ast::TernaryExpr& expr);
     ValueId lowerLambda(ast::LambdaExpr& expr);
@@ -78,8 +90,30 @@ private:
     int64_t registerStringLiteral(const std::string& str);
     void ensureDestructor(const sema::Type* ty);
     void lowerEnumDestructor(const sema::Type* eTy);
+    void emitDestroyValue(ValueId ptr, const sema::Type* ty);
+    ValueId createDropFlag(bool initialAlive = true);
+    void registerParamCleanup(const std::string& name, Binding& binding);
+    ValueId emitScalarIncDec(ValueId oldVal, const sema::Type* scalarTy, ast::UnaryOp op);
+    ValueId ensureArrayView(ValueId val, const sema::Type* semanticTy);
     void markVariableMoved(const std::string& name);
     void markVariableReassigned(const std::string& name, ValueId ptr, const sema::Type* ty);
+
+    // ── Shared lowering & operator helpers ────────────────────────────
+    ValueId lowerCallArg(ast::Expr& argExpr, const sema::Type* expectedParamTy);
+    ValueId lowerConstructRecord(const sema::Type& recTy, const std::vector<ast::ExprPtr>& args);
+    ValueId emitCompoundAssign(ValueId ptr,
+                               const sema::Type* targetTy,
+                               ast::AssignOp op,
+                               ValueId rhsVal,
+                               const sema::Type* rhsTy);
+    ValueId emitEqualityComparison(ValueId lhs,
+                                   const sema::Type* lhsTy,
+                                   ValueId rhs,
+                                   const sema::Type* rhsTy,
+                                   bool isNotEq);
+    std::optional<std::pair<ValueId, const sema::Type*>> tryEmitSoAFieldPtr(ast::FieldExpr& fe);
+    bool evalFloatConstExpr(const ast::Expr& expr, double& outVal) const;
+    bool evalStringConstExpr(const ast::Expr& expr, std::string& outVal) const;
 
     // ── Object construction helpers ──────────────────────────────────
     bool needsDefaultConstruction(const sema::Type* type) const;
@@ -102,9 +136,12 @@ private:
     void popScope();
     void setBinding(const std::string& name, Binding binding);
     const Binding* lookupBinding(const std::string& name) const;
+    Binding* lookupBindingMut(const std::string& name);
     ValueId getVar(const std::string& name);
     const sema::Type* getVarType(const std::string& name);
     ValueId emitIntConstant(int64_t val, const sema::Type* ty = nullptr);
+    ValueId emitFloatConstant(double val, const sema::Type* ty = nullptr);
+    ValueId emitBoolConstant(bool val);
 
     // ── State ─────────────────────────────────────────────────────────
     sema::TypeChecker& checker_;
@@ -119,7 +156,7 @@ private:
     std::vector<std::unordered_map<std::string, Binding>> scopeStack_;
 
     // RAII Cleanup Stack
-    enum class CleanupKind { Destructor, RegionDestroy, SlabDestroy };
+    enum class CleanupKind { Destructor, RegionDestroy, SlabDestroy, TaskScopeEnd, TaskFree };
     struct CleanupItem {
         CleanupKind kind = CleanupKind::Destructor;
         ValueId ptr = InvalidValue;
@@ -132,7 +169,7 @@ private:
     std::vector<ValueId> activeRegionSlots_;
     std::unordered_set<std::string> emittedEnumDestructors_;
     std::unordered_set<std::string> createdThunks_;
-    std::unordered_map<std::string, ValueId> varDropFlags_;
+    std::unordered_map<std::string, int64_t> stringLiteralIndex_;
 
     // Current method/this receiver context
     ValueId currentThisValue_ = InvalidValue;

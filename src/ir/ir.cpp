@@ -13,6 +13,7 @@ static const char* opcodeToString(Opcode op) {
         case Opcode::IConst:      return "iconst";
         case Opcode::FConst:      return "fconst";
         case Opcode::BoolConst:   return "bconst";
+        case Opcode::StringConst: return "string.const";
         case Opcode::Add:         return "add";
         case Opcode::Sub:         return "sub";
         case Opcode::Mul:         return "mul";
@@ -62,11 +63,15 @@ static const char* opcodeToString(Opcode op) {
         case Opcode::GetLen:      return "get.len";
         case Opcode::MakeView:    return "make.view";
         case Opcode::GetFieldPtr:   return "getfieldptr";
+        case Opcode::GetArrayElemPtr: return "getarrayelemptr";
         case Opcode::CallVirtual:   return "call.virtual";
+        case Opcode::GetVTablePtr:  return "getvtableptr";
         case Opcode::SoAArrayAlloc: return "soa.alloc";
         case Opcode::SoAGetFieldPtr:return "soa.getfieldptr";
         case Opcode::RegionInit:    return "region.init";
         case Opcode::RegionAlloc:   return "region.alloc";
+        case Opcode::RegionReserveDestructor:  return "region.reserve_dtor";
+        case Opcode::RegionActivateDestructor: return "region.activate_dtor";
         case Opcode::RegionRegisterDestructor: return "region.register_dtor";
         case Opcode::RegionDestroy: return "region.destroy";
         case Opcode::SlabInit:      return "slab.init";
@@ -105,6 +110,10 @@ static const char* opcodeToString(Opcode op) {
         case Opcode::AtomicLoad:     return "atomic.load";
         case Opcode::AtomicStore:    return "atomic.store";
         case Opcode::AtomicCmpXchg:  return "atomic.cmpxchg";
+        case Opcode::AsyncTaskCreate:  return "async.create";
+        case Opcode::AsyncTaskAwait:   return "async.await";
+        case Opcode::AsyncTaskIsReady: return "async.is_ready";
+        case Opcode::AsyncTaskFree:    return "async.free";
     }
     return "<unknown>";
 }
@@ -138,6 +147,9 @@ void IRModule::dump(std::ostream& os) const {
                         break;
                     case Opcode::BoolConst:
                         os << " " << (inst.intImm ? "true" : "false");
+                        break;
+                    case Opcode::StringConst:
+                        os << " \"" << inst.strImm << "\" (len=" << inst.op1 << ")";
                         break;
                     case Opcode::Jump:
                         os << " " << inst.label1;

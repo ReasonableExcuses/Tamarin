@@ -214,6 +214,13 @@ struct IRGlobal {
     bool isArray = false;
     int64_t arraySize = 0;
     std::vector<int64_t> arrayInitializers;
+    double floatInitialValue = 0.0;
+    std::vector<double> floatArrayInitializers;
+    bool isFloatInit = false;
+    std::string stringInitialValue;
+    bool hasStringInitializer = false;
+    bool isExtern = false;
+    std::string linkage;
 };
 
 // ── IR Module ───────────────────────────────────────────────────────────────

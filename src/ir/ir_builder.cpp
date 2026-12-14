@@ -4,11 +4,79 @@
 
 #include "tamarin/ir/ir_builder.h"
 #include "tamarin/driver/module_graph.h"
+#include <algorithm>
+#include <cmath>
 #include <unordered_set>
 
 namespace tamarin::ir {
 
 using namespace ast;
+
+struct IRBuilder::OutlinedFunctionScope {
+    IRBuilder& b;
+    IRFunction* prevFunction = nullptr;
+    BasicBlock* prevBlock = nullptr;
+    ValueId prevThisValue = InvalidValue;
+    const sema::Type* prevRecord = nullptr;
+    bool prevMethodConst = false;
+    std::vector<std::unordered_map<std::string, Binding>> prevScopeStack;
+    std::vector<std::vector<CleanupItem>> prevCleanupScopes;
+    std::vector<LoopTarget> prevLoopStack;
+    std::vector<ValueId> prevRegionSlots;
+    std::vector<ValueId> prevTaskScopeStack;
+    bool prevIsAsync = false;
+    ValueId prevAsyncResultPtr = InvalidValue;
+    const sema::Type* prevAsyncRetTy = nullptr;
+
+    explicit OutlinedFunctionScope(IRBuilder& builder)
+        : b(builder),
+          prevFunction(builder.currentFunction_),
+          prevBlock(builder.currentBlock_),
+          prevThisValue(builder.currentThisValue_),
+          prevRecord(builder.currentRecord_),
+          prevMethodConst(builder.isCurrentMethodConst_),
+          prevScopeStack(std::move(builder.scopeStack_)),
+          prevCleanupScopes(std::move(builder.cleanupScopes_)),
+          prevLoopStack(std::move(builder.loopStack_)),
+          prevRegionSlots(std::move(builder.activeRegionSlots_)),
+          prevTaskScopeStack(std::move(builder.taskScopeStack_)),
+          prevIsAsync(builder.isCurrentFunctionAsync_),
+          prevAsyncResultPtr(builder.currentAsyncResultPtr_),
+          prevAsyncRetTy(builder.currentAsyncUnderlyingRetTy_) {
+        builder.currentFunction_ = nullptr;
+        builder.currentBlock_ = nullptr;
+        builder.currentThisValue_ = InvalidValue;
+        builder.currentRecord_ = nullptr;
+        builder.isCurrentMethodConst_ = false;
+        builder.scopeStack_.clear();
+        builder.cleanupScopes_.clear();
+        builder.loopStack_.clear();
+        builder.activeRegionSlots_.clear();
+        builder.taskScopeStack_.clear();
+        builder.isCurrentFunctionAsync_ = false;
+        builder.currentAsyncResultPtr_ = InvalidValue;
+        builder.currentAsyncUnderlyingRetTy_ = nullptr;
+    }
+
+    ~OutlinedFunctionScope() {
+        b.currentFunction_ = prevFunction;
+        b.currentBlock_ = prevBlock;
+        b.currentThisValue_ = prevThisValue;
+        b.currentRecord_ = prevRecord;
+        b.isCurrentMethodConst_ = prevMethodConst;
+        b.scopeStack_ = std::move(prevScopeStack);
+        b.cleanupScopes_ = std::move(prevCleanupScopes);
+        b.loopStack_ = std::move(prevLoopStack);
+        b.activeRegionSlots_ = std::move(prevRegionSlots);
+        b.taskScopeStack_ = std::move(prevTaskScopeStack);
+        b.isCurrentFunctionAsync_ = prevIsAsync;
+        b.currentAsyncResultPtr_ = prevAsyncResultPtr;
+        b.currentAsyncUnderlyingRetTy_ = prevAsyncRetTy;
+    }
+
+    OutlinedFunctionScope(const OutlinedFunctionScope&) = delete;
+    OutlinedFunctionScope& operator=(const OutlinedFunctionScope&) = delete;
+};
 
 IRBuilder::IRBuilder(sema::TypeChecker& checker)
     : checker_(checker) {}
@@ -35,13 +103,14 @@ bool IRBuilder::isCurrentBlockTerminated() const noexcept {
 
 int64_t IRBuilder::registerStringLiteral(const std::string& str) {
     if (!currentModule_) return 0;
-    for (size_t i = 0; i < currentModule_->stringLiterals.size(); ++i) {
-        if (currentModule_->stringLiterals[i] == str) {
-            return static_cast<int64_t>(i);
-        }
+    auto it = stringLiteralIndex_.find(str);
+    if (it != stringLiteralIndex_.end()) {
+        return it->second;
     }
+    int64_t idx = static_cast<int64_t>(currentModule_->stringLiterals.size());
     currentModule_->stringLiterals.push_back(str);
-    return static_cast<int64_t>(currentModule_->stringLiterals.size() - 1);
+    stringLiteralIndex_.emplace(str, idx);
+    return idx;
 }
 
 Instruction& IRBuilder::emit(Opcode op, const sema::Type* type) {
@@ -71,6 +140,225 @@ ValueId IRBuilder::emitIntConstant(int64_t val, const sema::Type* ty) {
     return c.result;
 }
 
+ValueId IRBuilder::emitFloatConstant(double val, const sema::Type* ty) {
+    Instruction c;
+    c.opcode   = Opcode::FConst;
+    c.result   = nextValueId();
+    c.floatImm = val;
+    c.type     = ty ? ty : checker_.context().getF64();
+    emit(c);
+    return c.result;
+}
+
+ValueId IRBuilder::emitBoolConstant(bool val) {
+    Instruction c;
+    c.opcode = Opcode::BoolConst;
+    c.result = nextValueId();
+    c.intImm = val ? 1 : 0;
+    c.type   = checker_.context().getBool();
+    emit(c);
+    return c.result;
+}
+
+ValueId IRBuilder::createDropFlag(bool initialAlive) {
+    Instruction dfAlloca;
+    dfAlloca.opcode = Opcode::Alloca;
+    dfAlloca.result = nextValueId();
+    dfAlloca.type   = checker_.context().getBool();
+    emit(dfAlloca);
+
+    Instruction dfStore;
+    dfStore.opcode = Opcode::Store;
+    dfStore.op1    = dfAlloca.result;
+    dfStore.op2    = emitBoolConstant(initialAlive);
+    emit(dfStore);
+    return dfAlloca.result;
+}
+
+void IRBuilder::registerParamCleanup(const std::string& name, Binding& binding) {
+    if (!binding.type || binding.type->isReference() || cleanupScopes_.empty()) return;
+    if (!binding.type->hasNonTrivialDestructor()) return;
+    ensureDestructor(binding.type);
+    binding.dropFlag = createDropFlag(true);
+    cleanupScopes_.back().push_back(CleanupItem{
+        .kind     = CleanupKind::Destructor,
+        .ptr      = binding.ptr,
+        .type     = binding.type,
+        .varName  = name,
+        .dropFlag = binding.dropFlag,
+    });
+}
+
+ValueId IRBuilder::emitScalarIncDec(ValueId oldVal, const sema::Type* scalarTy, ast::UnaryOp op) {
+    bool isInc = (op == UnaryOp::PreInc || op == UnaryOp::PostInc);
+    if (scalarTy && scalarTy->isPointer()) {
+        ValueId stepVal = emitIntConstant(isInc ? 1 : -1, checker_.context().getI64());
+        Instruction gep;
+        gep.opcode = Opcode::GetArrayElemPtr;
+        gep.result = nextValueId();
+        gep.op1    = oldVal;
+        gep.op2    = stepVal;
+        gep.type   = scalarTy->elementType ? scalarTy->elementType : checker_.context().getI8();
+        emit(gep);
+        return gep.result;
+    }
+    if (scalarTy && scalarTy->isFloat()) {
+        Instruction one;
+        one.opcode   = Opcode::FConst;
+        one.result   = nextValueId();
+        one.floatImm = 1.0;
+        one.type     = scalarTy;
+        emit(one);
+
+        Instruction bin;
+        bin.opcode = isInc ? Opcode::FAdd : Opcode::FSub;
+        bin.result = nextValueId();
+        bin.op1    = oldVal;
+        bin.op2    = one.result;
+        bin.type   = scalarTy;
+        emit(bin);
+        return bin.result;
+    }
+    const sema::Type* intTy = scalarTy ? scalarTy : checker_.context().getI32();
+    Instruction one;
+    one.opcode = Opcode::IConst;
+    one.result = nextValueId();
+    one.intImm = 1;
+    one.type   = intTy;
+    emit(one);
+
+    Instruction bin;
+    bin.opcode = isInc ? Opcode::Add : Opcode::Sub;
+    bin.result = nextValueId();
+    bin.op1    = oldVal;
+    bin.op2    = one.result;
+    bin.type   = intTy;
+    emit(bin);
+    return bin.result;
+}
+
+ValueId IRBuilder::ensureArrayView(ValueId val, const sema::Type* semanticTy) {
+    if (!semanticTy) return val;
+    if (semanticTy->isReference()) semanticTy = semanticTy->elementType;
+    if (!semanticTy || semanticTy->isArrayView()) return val;
+    if (!semanticTy->isArray()) return val;
+
+    const sema::Type* elemTy = semanticTy->elementType ? semanticTy->elementType : checker_.context().getI32();
+    const Instruction* defInst = nullptr;
+    const sema::Type* defTy = nullptr;
+    if (currentFunction_) {
+        for (const auto& p : currentFunction_->params) {
+            if (p.valueId == val) {
+                defTy = p.type;
+                break;
+            }
+        }
+        if (!defTy) {
+            for (const auto& blk : currentFunction_->blocks) {
+                for (const auto& inst : blk->instructions) {
+                    if (inst.result == val) {
+                        defInst = &inst;
+                        defTy = inst.type;
+                        break;
+                    }
+                }
+                if (defInst) break;
+            }
+        }
+    }
+
+    if ((defTy && defTy->isArrayView()) ||
+        (defInst && (defInst->opcode == Opcode::MakeView || defInst->opcode == Opcode::StringConst))) {
+        return val;
+    }
+
+    int64_t len = semanticTy->arraySize > 0 ? semanticTy->arraySize : 0;
+    ValueId basePtr = InvalidValue;
+    if ((defTy && defTy->isReference()) ||
+        (defInst && (defInst->opcode == Opcode::Alloca ||
+                     defInst->opcode == Opcode::ArrayAlloc ||
+                     defInst->opcode == Opcode::SoAArrayAlloc ||
+                     defInst->opcode == Opcode::RegionAlloc ||
+                     defInst->opcode == Opcode::GlobalPtr ||
+                     defInst->opcode == Opcode::GetFieldPtr ||
+                     defInst->opcode == Opcode::GetArrayElemPtr ||
+                     defInst->opcode == Opcode::SlabGet))) {
+        basePtr = val;
+    } else {
+        Instruction slot;
+        slot.opcode = Opcode::Alloca;
+        slot.result = nextValueId();
+        slot.type   = semanticTy;
+        emit(slot);
+
+        Instruction st;
+        st.opcode = Opcode::Store;
+        st.op1    = slot.result;
+        st.op2    = val;
+        emit(st);
+        basePtr = slot.result;
+    }
+
+    Instruction mv;
+    mv.opcode = Opcode::MakeView;
+    mv.result = nextValueId();
+    mv.op1    = basePtr;
+    mv.op2    = emitIntConstant(len, checker_.context().getI64());
+    mv.type   = checker_.context().getArrayView(elemTy);
+    emit(mv);
+    return mv.result;
+}
+
+void IRBuilder::emitDestroyValue(ValueId ptr, const sema::Type* ty) {
+    if (ptr == InvalidValue || !ty || !currentBlock_ || isCurrentBlockTerminated()) return;
+
+    if (ty->isTask()) {
+        Instruction loadTask;
+        loadTask.opcode = Opcode::Load;
+        loadTask.result = nextValueId();
+        loadTask.op1    = ptr;
+        loadTask.type   = ty;
+        emit(loadTask);
+
+        Instruction freeInst;
+        freeInst.opcode = Opcode::AsyncTaskFree;
+        freeInst.op1    = loadTask.result;
+        emit(freeInst);
+        return;
+    }
+
+    if (!ty->hasNonTrivialDestructor()) return;
+
+    if (ty->isArray()) {
+        if (!ty->elementType || ty->arraySize <= 0) return;
+        for (int64_t k = ty->arraySize - 1; k >= 0; --k) {
+            ValueId idxConst = emitIntConstant(k, checker_.context().getUsize());
+            Instruction gep;
+            gep.opcode = Opcode::GetArrayElemPtr;
+            gep.result = nextValueId();
+            gep.op1    = ptr;
+            gep.op2    = idxConst;
+            gep.type   = ty->elementType;
+            emit(gep);
+
+            emitDestroyValue(gep.result, ty->elementType);
+        }
+        return;
+    }
+
+    std::string dtorName = ty->destructorName();
+    if (dtorName.empty()) return;
+    ensureDestructor(ty);
+
+    Instruction call;
+    call.opcode   = Opcode::Call;
+    call.type     = checker_.context().getVoid();
+    call.result   = InvalidValue;
+    call.strImm   = std::move(dtorName);
+    call.callArgs = { ptr };
+    emit(call);
+}
+
 void IRBuilder::pushScope() {
     scopeStack_.emplace_back();
     cleanupScopes_.emplace_back();
@@ -79,34 +367,41 @@ void IRBuilder::pushScope() {
 void IRBuilder::emitCleanupsUpTo(size_t targetScopeDepth) {
     if (!currentBlock_ || isCurrentBlockTerminated()) return;
     for (size_t i = cleanupScopes_.size(); i > targetScopeDepth; --i) {
-        auto& scope = cleanupScopes_[i - 1];
-        for (auto it = scope.rbegin(); it != scope.rend(); ++it) {
-            if (it->isMoved) {
+        size_t count = cleanupScopes_[i - 1].size();
+        for (size_t k = count; k > 0; --k) {
+            CleanupItem item = cleanupScopes_[i - 1][k - 1];
+            if (!currentBlock_ || isCurrentBlockTerminated()) return;
+
+            if (item.dropFlag == InvalidValue && item.isMoved) {
                 continue;
             }
-            if (it->kind == CleanupKind::RegionDestroy) {
+
+            if (item.kind == CleanupKind::RegionDestroy) {
                 Instruction rd;
                 rd.opcode = Opcode::RegionDestroy;
-                rd.op1 = it->ptr;
+                rd.op1 = item.ptr;
                 emit(rd);
-            } else if (it->kind == CleanupKind::SlabDestroy) {
+            } else if (item.kind == CleanupKind::SlabDestroy) {
                 Instruction sd;
                 sd.opcode = Opcode::SlabDestroy;
-                sd.op1 = it->ptr;
-                if (it->type && it->type->elementType && it->type->elementType->hasNonTrivialDestructor()) {
-                    sd.strImm = it->type->elementType->destructorName();
-                    ensureDestructor(it->type->elementType);
+                sd.op1 = item.ptr;
+                if (item.type && item.type->elementType && item.type->elementType->hasNonTrivialDestructor()) {
+                    sd.strImm = item.type->elementType->destructorName();
+                    ensureDestructor(item.type->elementType);
                 }
                 emit(sd);
-            } else if (it->type && it->type->hasNonTrivialDestructor()) {
-                std::string dtorName = it->type->destructorName();
-                ensureDestructor(it->type);
-
-                if (it->dropFlag != InvalidValue && currentFunction_) {
+            } else if (item.kind == CleanupKind::TaskScopeEnd) {
+                Instruction endInst;
+                endInst.opcode = Opcode::TaskScopeEnd;
+                endInst.op1 = item.ptr;
+                emit(endInst);
+            } else if ((item.kind == CleanupKind::TaskFree && item.type && item.type->isTask()) ||
+                       (item.type && item.type->hasNonTrivialDestructor())) {
+                if (item.dropFlag != InvalidValue && currentFunction_) {
                     Instruction loadFlag;
                     loadFlag.opcode = Opcode::Load;
                     loadFlag.result = nextValueId();
-                    loadFlag.op1    = it->dropFlag;
+                    loadFlag.op1    = item.dropFlag;
                     loadFlag.type   = checker_.context().getBool();
                     emit(loadFlag);
 
@@ -121,25 +416,12 @@ void IRBuilder::emitCleanupsUpTo(size_t targetScopeDepth) {
                     emit(br);
 
                     setInsertBlock(dropBlock);
-                    Instruction call;
-                    call.opcode = Opcode::Call;
-                    call.type   = checker_.context().getVoid();
-                    call.result = InvalidValue;
-                    call.strImm = dtorName;
-                    call.callArgs = { it->ptr };
-                    emit(call);
-
-                    Instruction iconst0;
-                    iconst0.opcode = Opcode::IConst;
-                    iconst0.result = nextValueId();
-                    iconst0.type   = checker_.context().getBool();
-                    iconst0.intImm = 0;
-                    emit(iconst0);
+                    emitDestroyValue(item.ptr, item.type);
 
                     Instruction dfStore;
                     dfStore.opcode = Opcode::Store;
-                    dfStore.op1    = it->dropFlag;
-                    dfStore.op2    = iconst0.result;
+                    dfStore.op1    = item.dropFlag;
+                    dfStore.op2    = emitBoolConstant(false);
                     emit(dfStore);
 
                     Instruction jmp;
@@ -149,13 +431,7 @@ void IRBuilder::emitCleanupsUpTo(size_t targetScopeDepth) {
 
                     setInsertBlock(skipBlock);
                 } else {
-                    Instruction call;
-                    call.opcode = Opcode::Call;
-                    call.type   = checker_.context().getVoid();
-                    call.result = InvalidValue;
-                    call.strImm = dtorName;
-                    call.callArgs = { it->ptr };
-                    emit(call);
+                    emitDestroyValue(item.ptr, item.type);
                 }
             }
         }
@@ -179,6 +455,16 @@ void IRBuilder::setBinding(const std::string& name, Binding binding) {
 }
 
 const Binding* IRBuilder::lookupBinding(const std::string& name) const {
+    for (auto it = scopeStack_.rbegin(); it != scopeStack_.rend(); ++it) {
+        auto found = it->find(name);
+        if (found != it->end()) {
+            return &found->second;
+        }
+    }
+    return nullptr;
+}
+
+Binding* IRBuilder::lookupBindingMut(const std::string& name) {
     for (auto it = scopeStack_.rbegin(); it != scopeStack_.rend(); ++it) {
         auto found = it->find(name);
         if (found != it->end()) {
@@ -222,6 +508,93 @@ ValueId IRBuilder::emitCastIfNeeded(ValueId val, const sema::Type* fromTy, const
         emit(gep);
         return gep.result;
     }
+    if (fromTy->isRecord() && toTy->isRecord() && fromTy->inheritsFrom(toTy)) {
+        Instruction srcAlloca;
+        srcAlloca.opcode = Opcode::Alloca;
+        srcAlloca.result = nextValueId();
+        srcAlloca.type   = fromTy;
+        emit(srcAlloca);
+
+        Instruction srcStore;
+        srcStore.opcode = Opcode::Store;
+        srcStore.op1    = srcAlloca.result;
+        srcStore.op2    = val;
+        emit(srcStore);
+
+        Instruction dstAlloca;
+        dstAlloca.opcode = Opcode::Alloca;
+        dstAlloca.result = nextValueId();
+        dstAlloca.type   = toTy;
+        emit(dstAlloca);
+
+        for (size_t i = 0; i < toTy->structFields.size(); ++i) {
+            const auto& f = toTy->structFields[i];
+            if (f.name == "_vptr" && toTy->isPolymorphic) {
+                Instruction gv;
+                gv.opcode = Opcode::GetVTablePtr;
+                gv.result = nextValueId();
+                gv.strImm = toTy->structName;
+                gv.type   = checker_.context().getReference(checker_.context().getI8());
+                emit(gv);
+
+                Instruction gfpDst;
+                gfpDst.opcode = Opcode::GetFieldPtr;
+                gfpDst.result = nextValueId();
+                gfpDst.op1    = dstAlloca.result;
+                gfpDst.intImm = static_cast<int64_t>(i);
+                gfpDst.type   = gv.type;
+                gfpDst.strImm = toTy->structName;
+                emit(gfpDst);
+
+                Instruction st;
+                st.opcode = Opcode::Store;
+                st.op1    = gfpDst.result;
+                st.op2    = gv.result;
+                emit(st);
+                continue;
+            }
+            if (!f.type) continue;
+
+            Instruction gfpSrc;
+            gfpSrc.opcode = Opcode::GetFieldPtr;
+            gfpSrc.result = nextValueId();
+            gfpSrc.op1    = srcAlloca.result;
+            gfpSrc.intImm = static_cast<int64_t>(i);
+            gfpSrc.type   = f.type;
+            gfpSrc.strImm = fromTy->structName;
+            emit(gfpSrc);
+
+            Instruction loadF;
+            loadF.opcode = Opcode::Load;
+            loadF.result = nextValueId();
+            loadF.op1    = gfpSrc.result;
+            loadF.type   = f.type;
+            emit(loadF);
+
+            Instruction gfpDst;
+            gfpDst.opcode = Opcode::GetFieldPtr;
+            gfpDst.result = nextValueId();
+            gfpDst.op1    = dstAlloca.result;
+            gfpDst.intImm = static_cast<int64_t>(i);
+            gfpDst.type   = f.type;
+            gfpDst.strImm = toTy->structName;
+            emit(gfpDst);
+
+            Instruction stF;
+            stF.opcode = Opcode::Store;
+            stF.op1    = gfpDst.result;
+            stF.op2    = loadF.result;
+            emit(stF);
+        }
+
+        Instruction loadBase;
+        loadBase.opcode = Opcode::Load;
+        loadBase.result = nextValueId();
+        loadBase.op1    = dstAlloca.result;
+        loadBase.type   = toTy;
+        emit(loadBase);
+        return loadBase.result;
+    }
     Instruction castInst;
     castInst.opcode = Opcode::Cast;
     castInst.result = nextValueId();
@@ -233,59 +606,203 @@ ValueId IRBuilder::emitCastIfNeeded(ValueId val, const sema::Type* fromTy, const
 
 // ── Module Building ─────────────────────────────────────────────────────────
 
-std::unique_ptr<IRModule> IRBuilder::buildModule(Program& prog, const std::string& moduleName) {
-    auto mod = std::make_unique<IRModule>();
-    mod->name = moduleName;
-    currentModule_ = mod.get();
+bool IRBuilder::evalFloatConstExpr(const Expr& expr, double& outVal) const {
+    switch (expr.kind) {
+        case ExprKind::FloatLiteral:
+            outVal = static_cast<const FloatLiteralExpr&>(expr).value;
+            return true;
+        case ExprKind::IntLiteral:
+            outVal = static_cast<double>(static_cast<const IntLiteralExpr&>(expr).value);
+            return true;
+        case ExprKind::Unary: {
+            const auto& u = static_cast<const UnaryExpr&>(expr);
+            if (!u.operand) return false;
+            double inner = 0.0;
+            if (!evalFloatConstExpr(*u.operand, inner)) return false;
+            if (u.op == UnaryOp::Neg) { outVal = -inner; return true; }
+            return false;
+        }
+        case ExprKind::Binary: {
+            const auto& b = static_cast<const BinaryExpr&>(expr);
+            if (!b.lhs || !b.rhs) return false;
+            double l = 0.0, r = 0.0;
+            if (!evalFloatConstExpr(*b.lhs, l) || !evalFloatConstExpr(*b.rhs, r)) return false;
+            switch (b.op) {
+                case BinaryOp::Add: outVal = l + r; return true;
+                case BinaryOp::Sub: outVal = l - r; return true;
+                case BinaryOp::Mul: outVal = l * r; return true;
+                case BinaryOp::Div:
+                    if (r == 0.0) return false;
+                    outVal = l / r;
+                    return true;
+                default: return false;
+            }
+        }
+        case ExprKind::Cast: {
+            const auto& c = static_cast<const CastExpr&>(expr);
+            return c.operand && evalFloatConstExpr(*c.operand, outVal);
+        }
+        case ExprKind::Identifier: {
+            const auto& id = static_cast<const IdentifierExpr&>(expr);
+            auto git = globals_.find(id.name);
+            if (git != globals_.end() && git->second.isConst) {
+                if (git->second.isFloatInit) {
+                    outVal = git->second.floatInitialValue;
+                    return true;
+                }
+                if (git->second.type && git->second.type->isInteger()) {
+                    outVal = static_cast<double>(git->second.initialValue);
+                    return true;
+                }
+            }
+            auto res = checker_.evalIntConstExpr(expr);
+            if (res.isConst && !res.overflow && !res.divByZero) {
+                outVal = static_cast<double>(res.value);
+                return true;
+            }
+            return false;
+        }
+        default: {
+            auto res = checker_.evalIntConstExpr(expr);
+            if (res.isConst && !res.overflow && !res.divByZero) {
+                outVal = static_cast<double>(res.value);
+                return true;
+            }
+            return false;
+        }
+    }
+}
 
-    // 0. Collect module globals
-    globals_.clear();
+bool IRBuilder::evalStringConstExpr(const Expr& expr, std::string& outVal) const {
+    if (expr.kind == ExprKind::StringLiteral) {
+        outVal = static_cast<const StringLiteralExpr&>(expr).value;
+        return true;
+    }
+    if (expr.kind == ExprKind::Identifier) {
+        const auto& id = static_cast<const IdentifierExpr&>(expr);
+        auto git = globals_.find(id.name);
+        if (git != globals_.end() && git->second.isConst && git->second.hasStringInitializer) {
+            outVal = git->second.stringInitialValue;
+            return true;
+        }
+    }
+    return false;
+}
+
+void IRBuilder::collectModuleGlobals(Program& prog, IRModule& mod) {
+    auto initScalarGlobal = [&](IRGlobal& g, Expr* initExpr) {
+        if (!initExpr) return;
+        if (g.type && g.type->isFloat()) {
+            double fVal = 0.0;
+            if (evalFloatConstExpr(*initExpr, fVal)) {
+                g.floatInitialValue = fVal;
+                g.isFloatInit = true;
+            }
+            return;
+        }
+        std::string sVal;
+        if (evalStringConstExpr(*initExpr, sVal)) {
+            g.stringInitialValue = sVal;
+            g.hasStringInitializer = true;
+            registerStringLiteral(sVal);
+            return;
+        }
+        if (initExpr->kind == ExprKind::BoolLiteral) {
+            g.initialValue = static_cast<const BoolLiteralExpr&>(*initExpr).value ? 1 : 0;
+            return;
+        }
+        auto res = checker_.evalIntConstExpr(*initExpr);
+        if (res.isConst && !res.overflow && !res.divByZero) {
+            g.initialValue = res.value;
+        }
+    };
+
     for (auto& decl : prog.decls) {
         if (decl->kind == DeclKind::Var) {
             auto& gv = static_cast<GlobalVarDecl&>(*decl);
+            if (globals_.count(gv.name)) continue;
             auto sym = checker_.findSymbol(gv.name, gv.loc);
-            const sema::Type* varTy = sym ? sym->type : nullptr;
+            const sema::Type* varTy = sym ? sym->type : (gv.type ? checker_.resolveType(*gv.type) : nullptr);
             int64_t arrSz = gv.evaluatedArraySize;
             if (arrSz < 0 && varTy && varTy->isArray()) arrSz = varTy->arraySize;
+
             IRGlobal g;
             g.name = gv.name;
             g.type = varTy;
-            g.isArray = gv.isArray || (varTy && varTy->isArray());
+            g.isArray = varTy ? varTy->isArray() : (gv.isArray && arrSz >= 0);
             g.arraySize = arrSz > 0 ? arrSz : 0;
             g.isConst = gv.isConst;
             if (gv.initializer) {
-                if (gv.initializer->kind == ExprKind::ArrayInit) {
+                if (g.isArray && gv.initializer->kind == ExprKind::ArrayInit) {
                     auto& aInit = static_cast<ArrayInitExpr&>(*gv.initializer);
-                    for (auto& elem : aInit.elements) {
-                        auto res = checker_.evalIntConstExpr(*elem);
-                        g.arrayInitializers.push_back(res.isConst ? res.value : 0);
+                    const sema::Type* elemTy = (varTy && varTy->elementType) ? varTy->elementType : nullptr;
+                    if (elemTy && elemTy->isFloat()) {
+                        g.isFloatInit = true;
+                        for (auto& elem : aInit.elements) {
+                            double fVal = 0.0;
+                            g.floatArrayInitializers.push_back(
+                                (elem && evalFloatConstExpr(*elem, fVal)) ? fVal : 0.0);
+                        }
+                    } else {
+                        for (auto& elem : aInit.elements) {
+                            if (elem && elem->kind == ExprKind::BoolLiteral) {
+                                g.arrayInitializers.push_back(
+                                    static_cast<const BoolLiteralExpr&>(*elem).value ? 1 : 0);
+                            } else {
+                                auto res = checker_.evalIntConstExpr(*elem);
+                                g.arrayInitializers.push_back(
+                                    (res.isConst && !res.overflow && !res.divByZero) ? res.value : 0);
+                            }
+                        }
+                    }
+                } else if (g.isArray) {
+                    std::string sVal;
+                    if (evalStringConstExpr(*gv.initializer, sVal)) {
+                        g.stringInitialValue = sVal;
+                        g.hasStringInitializer = true;
+                        int64_t fillLen = g.arraySize > 0 ? g.arraySize : static_cast<int64_t>(sVal.size());
+                        g.arraySize = fillLen;
+                        for (int64_t k = 0; k < fillLen; ++k) {
+                            int64_t ch = (k < static_cast<int64_t>(sVal.size()))
+                                             ? static_cast<int64_t>(static_cast<unsigned char>(sVal[static_cast<size_t>(k)]))
+                                             : 0;
+                            g.arrayInitializers.push_back(ch);
+                        }
                     }
                 } else {
-                    auto res = checker_.evalIntConstExpr(*gv.initializer);
-                    if (res.isConst && !res.overflow && !res.divByZero) {
-                        g.initialValue = res.value;
-                    }
+                    initScalarGlobal(g, gv.initializer.get());
                 }
             }
-            mod->globals.push_back(g);
+            mod.globals.push_back(g);
             globals_[gv.name] = g;
         } else if (decl->kind == DeclKind::Const) {
             auto& cd = static_cast<ConstDecl&>(*decl);
+            if (globals_.count(cd.name)) continue;
             auto sym = checker_.findSymbol(cd.name, cd.loc);
             IRGlobal g;
             g.name = cd.name;
             g.type = sym ? sym->type : (cd.type ? checker_.resolveType(*cd.type) : nullptr);
             g.isConst = true;
-            if (cd.value) {
-                auto res = checker_.evalIntConstExpr(*cd.value);
-                if (res.isConst && !res.overflow && !res.divByZero) {
-                    g.initialValue = res.value;
-                }
-            }
-            mod->globals.push_back(g);
+            g.isArray = g.type && g.type->isArray();
+            if (g.isArray && g.type) g.arraySize = g.type->arraySize > 0 ? g.type->arraySize : 0;
+            initScalarGlobal(g, cd.value.get());
+            mod.globals.push_back(g);
             globals_[cd.name] = g;
         }
     }
+}
+
+std::unique_ptr<IRModule> IRBuilder::buildModule(Program& prog, const std::string& moduleName) {
+    auto mod = std::make_unique<IRModule>();
+    mod->name = moduleName;
+    currentModule_ = mod.get();
+    stringLiteralIndex_.clear();
+    emittedEnumDestructors_.clear();
+    createdThunks_.clear();
+
+    // 0. Collect module globals
+    globals_.clear();
+    collectModuleGlobals(prog, *mod);
 
     // 1. Collect all record types and enum types
     for (auto& decl : prog.decls) {
@@ -346,57 +863,16 @@ std::unique_ptr<IRModule> IRBuilder::buildProgram(
     auto mod = std::make_unique<IRModule>();
     mod->name = programName;
     currentModule_ = mod.get();
+    stringLiteralIndex_.clear();
+    emittedEnumDestructors_.clear();
+    createdThunks_.clear();
 
     // 0. Collect module globals across all modules
     globals_.clear();
     for (const auto& m : modules) {
         if (!m || !m->ast) continue;
-        for (auto& decl : m->ast->decls) {
-            if (decl->kind == DeclKind::Var) {
-                auto& gv = static_cast<GlobalVarDecl&>(*decl);
-                auto sym = checker_.findSymbol(gv.name, gv.loc);
-                const sema::Type* varTy = sym ? sym->type : nullptr;
-                int64_t arrSz = gv.evaluatedArraySize;
-                if (arrSz < 0 && varTy && varTy->isArray()) arrSz = varTy->arraySize;
-                IRGlobal g;
-                g.name = gv.name;
-                g.type = varTy;
-                g.isArray = gv.isArray || (varTy && varTy->isArray());
-                g.arraySize = arrSz > 0 ? arrSz : 0;
-                g.isConst = gv.isConst;
-                if (gv.initializer) {
-                    if (gv.initializer->kind == ExprKind::ArrayInit) {
-                        auto& aInit = static_cast<ArrayInitExpr&>(*gv.initializer);
-                        for (auto& elem : aInit.elements) {
-                            auto res = checker_.evalIntConstExpr(*elem);
-                            g.arrayInitializers.push_back(res.isConst ? res.value : 0);
-                        }
-                    } else {
-                        auto res = checker_.evalIntConstExpr(*gv.initializer);
-                        if (res.isConst && !res.overflow && !res.divByZero) {
-                            g.initialValue = res.value;
-                        }
-                    }
-                }
-                mod->globals.push_back(g);
-                globals_[gv.name] = g;
-            } else if (decl->kind == DeclKind::Const) {
-                auto& cd = static_cast<ConstDecl&>(*decl);
-                auto sym = checker_.findSymbol(cd.name, cd.loc);
-                IRGlobal g;
-                g.name = cd.name;
-                g.type = sym ? sym->type : (cd.type ? checker_.resolveType(*cd.type) : nullptr);
-                g.isConst = true;
-                if (cd.value) {
-                    auto res = checker_.evalIntConstExpr(*cd.value);
-                    if (res.isConst && !res.overflow && !res.divByZero) {
-                        g.initialValue = res.value;
-                    }
-                }
-                mod->globals.push_back(g);
-                globals_[cd.name] = g;
-            }
-        }
+        checker_.setCurrentModuleScope(checker_.getModuleScope(m->id.logicalName));
+        collectModuleGlobals(*m->ast, *mod);
     }
 
     // 1. Collect all record types and enum types across all modules
@@ -456,12 +932,212 @@ std::unique_ptr<IRModule> IRBuilder::buildProgram(
 // ── OOP Lowering: Methods, Constructors, Destructors ────────────────────────
 
 void IRBuilder::lowerMethod(StructDecl& sd, MethodDecl& m) {
-    varDropFlags_.clear();
     if (!m.body) return; // Pure virtual or declaration only
 
     auto recTy = checker_.context().findRecord(sd.name);
     auto retTy = checker_.resolveType(*m.returnType);
     std::string fnName = sema::mangleMethodName(sd.name, m.name, m.params.size());
+    auto thisTy = checker_.context().getReference(recTy, m.isConst);
+
+    std::vector<const sema::Type*> paramTypes;
+    for (auto& p : m.params) {
+        auto elemTy = checker_.resolveType(*p.type);
+        const sema::Type* pTy = p.isArray ? checker_.context().getArrayView(elemTy) : elemTy;
+        paramTypes.push_back(pTy);
+    }
+
+    if (m.isAsync) {
+        std::string workerName = "__tamarin_async_worker_" + fnName;
+        auto voidTy = checker_.context().getVoid();
+        auto workerFn = currentModule_->createFunction(workerName, voidTy);
+        workerFn->isLinkOnceODR = true;
+
+        std::vector<const sema::Type*> ctxFieldTypes;
+        ctxFieldTypes.push_back(thisTy);
+        for (const auto* pTy : paramTypes) {
+            ctxFieldTypes.push_back(pTy);
+        }
+        const sema::Type* ctxTupleTy = checker_.context().getTuple(ctxFieldTypes);
+
+        ValueId ctxVal = nextValueId();
+        ValueId resVal = nextValueId();
+        const sema::Type* ctxPtrTy = checker_.context().getReference(ctxTupleTy, false);
+        const sema::Type* resPtrTy = retTy->isVoid()
+            ? checker_.context().getReference(checker_.context().getI8(), false)
+            : checker_.context().getReference(retTy, false);
+        workerFn->params.push_back(IRParam{"__ctx", ctxPtrTy, ctxVal});
+        workerFn->params.push_back(IRParam{"__result", resPtrTy, resVal});
+
+        {
+            OutlinedFunctionScope workerScope(*this);
+            currentFunction_ = workerFn;
+            currentRecord_ = recTy;
+            isCurrentMethodConst_ = m.isConst;
+            pushScope();
+
+            auto workerEntry = workerFn->createBlock("entry");
+            setInsertBlock(workerEntry);
+
+            // Unpack 'this' (field 0 of __ctx)
+            Instruction thisGfp;
+            thisGfp.opcode = Opcode::GetFieldPtr;
+            thisGfp.result = nextValueId();
+            thisGfp.op1    = ctxVal;
+            thisGfp.intImm = 0;
+            thisGfp.type   = thisTy;
+            emit(thisGfp);
+
+            Instruction thisLoad;
+            thisLoad.opcode = Opcode::Load;
+            thisLoad.result = nextValueId();
+            thisLoad.op1    = thisGfp.result;
+            thisLoad.type   = thisTy;
+            emit(thisLoad);
+            currentThisValue_ = thisLoad.result;
+
+            // Unpack parameters (fields 1..N of __ctx)
+            for (size_t i = 0; i < m.params.size(); ++i) {
+                auto& p = m.params[i];
+                const sema::Type* pTy = paramTypes[i];
+
+                Instruction gfp;
+                gfp.opcode = Opcode::GetFieldPtr;
+                gfp.result = nextValueId();
+                gfp.op1    = ctxVal;
+                gfp.intImm = static_cast<int64_t>(i + 1);
+                gfp.type   = pTy;
+                emit(gfp);
+
+                Instruction loadInst;
+                loadInst.opcode = Opcode::Load;
+                loadInst.result = nextValueId();
+                loadInst.op1    = gfp.result;
+                loadInst.type   = pTy;
+                emit(loadInst);
+
+                Instruction allocaInst;
+                allocaInst.opcode = Opcode::Alloca;
+                allocaInst.result = nextValueId();
+                allocaInst.type   = pTy;
+                emit(allocaInst);
+
+                Instruction storeInst;
+                storeInst.opcode = Opcode::Store;
+                storeInst.op1    = allocaInst.result;
+                storeInst.op2    = loadInst.result;
+                emit(storeInst);
+
+                Binding b;
+                b.ptr = allocaInst.result;
+                b.type = pTy;
+                b.isConst = p.isConst;
+                b.isParameter = true;
+                if (p.isArray) {
+                    Instruction getLenInst;
+                    getLenInst.opcode = Opcode::GetLen;
+                    getLenInst.result = nextValueId();
+                    getLenInst.op1    = loadInst.result;
+                    getLenInst.type   = checker_.context().getUsize();
+                    emit(getLenInst);
+                    b.arrayLenValueId = getLenInst.result;
+                }
+                registerParamCleanup(p.name, b);
+                setBinding(p.name, std::move(b));
+            }
+
+            isCurrentFunctionAsync_ = true;
+            currentAsyncResultPtr_ = resVal;
+            currentAsyncUnderlyingRetTy_ = retTy;
+
+            lowerBlock(*m.body);
+
+            if (currentBlock_ && !isCurrentBlockTerminated()) {
+                emitCleanupsUpTo(0);
+                Instruction retInst;
+                retInst.opcode = Opcode::Return;
+                retInst.op1    = InvalidValue;
+                emit(retInst);
+            }
+            popScope();
+        }
+
+        // Dispatcher method returning Task<retTy>
+        auto taskRetTy = checker_.context().getTask(retTy);
+        auto irFn = currentModule_->createFunction(fnName, taskRetTy);
+        irFn->isLinkOnceODR = (fnName.find("__") != std::string::npos);
+
+        OutlinedFunctionScope dispScope(*this);
+        currentFunction_ = irFn;
+        pushScope();
+        auto dispEntry = irFn->createBlock("entry");
+        setInsertBlock(dispEntry);
+
+        ValueId thisParamVal = nextValueId();
+        irFn->params.push_back(IRParam{
+            .name = "this",
+            .type = thisTy,
+            .valueId = thisParamVal,
+        });
+
+        std::vector<ValueId> dispParamVals;
+        dispParamVals.push_back(thisParamVal);
+        for (size_t i = 0; i < m.params.size(); ++i) {
+            auto& p = m.params[i];
+            const sema::Type* pTy = paramTypes[i];
+            ValueId pVal = nextValueId();
+            irFn->params.push_back(IRParam{
+                .name = p.name,
+                .type = pTy,
+                .valueId = pVal,
+            });
+            dispParamVals.push_back(pVal);
+        }
+
+        int64_t ctxSize = static_cast<int64_t>(ctxTupleTy->size());
+        Instruction ctxAlloca;
+        ctxAlloca.opcode = Opcode::Alloca;
+        ctxAlloca.result = nextValueId();
+        ctxAlloca.type   = ctxTupleTy;
+        emit(ctxAlloca);
+
+        for (size_t i = 0; i < dispParamVals.size(); ++i) {
+            Instruction gfp;
+            gfp.opcode = Opcode::GetFieldPtr;
+            gfp.result = nextValueId();
+            gfp.op1    = ctxAlloca.result;
+            gfp.intImm = static_cast<int64_t>(i);
+            gfp.type   = ctxFieldTypes[i];
+            emit(gfp);
+
+            Instruction st;
+            st.opcode = Opcode::Store;
+            st.op1    = gfp.result;
+            st.op2    = dispParamVals[i];
+            emit(st);
+        }
+
+        int64_t resSize = retTy->isVoid() ? 0 : static_cast<int64_t>(retTy->size());
+        ValueId ctxSzConst = emitIntConstant(ctxSize, checker_.context().getI64());
+        ValueId resSzConst = emitIntConstant(resSize, checker_.context().getI64());
+
+        Instruction createInst;
+        createInst.opcode = Opcode::AsyncTaskCreate;
+        createInst.result = nextValueId();
+        createInst.op1    = ctxAlloca.result;
+        createInst.op2    = ctxSzConst;
+        createInst.op3    = resSzConst;
+        createInst.strImm = workerName;
+        createInst.type   = taskRetTy;
+        emit(createInst);
+
+        Instruction retInst;
+        retInst.opcode = Opcode::Return;
+        retInst.op1    = createInst.result;
+        emit(retInst);
+
+        popScope();
+        return;
+    }
 
     auto irFn = currentModule_->createFunction(fnName, retTy);
     irFn->isLinkOnceODR = (fnName.find("__") != std::string::npos);
@@ -475,7 +1151,7 @@ void IRBuilder::lowerMethod(StructDecl& sd, MethodDecl& m) {
     setInsertBlock(entryBlock);
 
     // Param 0 is 'this'
-    auto thisTy = checker_.context().getReference(recTy, m.isConst);
+    thisTy = checker_.context().getReference(recTy, m.isConst);
     ValueId thisParamVal = nextValueId();
     irFn->params.push_back(IRParam{
         .name = "this",
@@ -540,6 +1216,7 @@ void IRBuilder::lowerMethod(StructDecl& sd, MethodDecl& m) {
             b.arrayLenValueId = getLenInst.result;
         }
 
+        registerParamCleanup(p.name, b);
         setBinding(p.name, std::move(b));
     }
 
@@ -549,6 +1226,7 @@ void IRBuilder::lowerMethod(StructDecl& sd, MethodDecl& m) {
 
     if (currentBlock_ && !isCurrentBlockTerminated()) {
         if (retTy->isVoid()) {
+            emitCleanupsUpTo(0);
             Instruction retInst;
             retInst.opcode = Opcode::Return;
             retInst.op1 = InvalidValue;
@@ -680,7 +1358,6 @@ void IRBuilder::constructArrayElements(ValueId arrayBasePtr, const sema::Type* e
 }
 
 void IRBuilder::lowerConstructor(StructDecl& sd, ConstructorDecl& c, size_t ctorIdx) {
-    varDropFlags_.clear();
     (void)ctorIdx;
     if (!c.body) return;
 
@@ -756,6 +1433,16 @@ void IRBuilder::lowerConstructor(StructDecl& sd, ConstructorDecl& c, size_t ctor
         b.type = paramTy;
         b.isConst = p.isConst;
         b.isParameter = true;
+        if (p.isArray) {
+            Instruction getLenInst;
+            getLenInst.opcode = Opcode::GetLen;
+            getLenInst.result = nextValueId();
+            getLenInst.op1 = pVal;
+            getLenInst.type = checker_.context().getUsize();
+            emit(getLenInst);
+            b.arrayLenValueId = getLenInst.result;
+        }
+        registerParamCleanup(p.name, b);
         setBinding(p.name, std::move(b));
     }
 
@@ -834,6 +1521,7 @@ void IRBuilder::lowerConstructor(StructDecl& sd, ConstructorDecl& c, size_t ctor
     }
 
     if (currentBlock_ && !isCurrentBlockTerminated()) {
+        emitCleanupsUpTo(0);
         Instruction retInst;
         retInst.opcode = Opcode::Return;
         retInst.op1 = InvalidValue;
@@ -847,10 +1535,9 @@ void IRBuilder::lowerConstructor(StructDecl& sd, ConstructorDecl& c, size_t ctor
 }
 
 void IRBuilder::lowerDestructor(StructDecl& sd, DestructorDecl* d) {
-    varDropFlags_.clear();
     auto recTy = checker_.context().findRecord(sd.name);
     auto voidTy = checker_.context().getVoid();
-    std::string fnName = sd.name + "_destructor";
+    std::string fnName = recTy ? recTy->destructorName() : (sd.name + "_destructor");
 
     auto irFn = currentModule_->createFunction(fnName, voidTy);
     irFn->isLinkOnceODR = (fnName.find("__") != std::string::npos);
@@ -908,54 +1595,19 @@ void IRBuilder::lowerDestructor(StructDecl& sd, DestructorDecl* d) {
                 gfp.strImm = recTy->structName;
                 emit(gfp);
 
-                if (f.type->isArray()) {
-                    auto arrElemTy = f.type->elementType;
-                    if (arrElemTy && arrElemTy->hasNonTrivialDestructor()) {
-                        for (int64_t k = f.type->arraySize - 1; k >= 0; --k) {
-                            Instruction idxConst;
-                            idxConst.opcode = Opcode::IConst;
-                            idxConst.result = nextValueId();
-                            idxConst.type   = checker_.context().getUsize();
-                            idxConst.intImm = k;
-                            emit(idxConst);
-
-                            Instruction gep;
-                            gep.opcode = Opcode::GetArrayElemPtr;
-                            gep.result = nextValueId();
-                            gep.op1    = gfp.result;
-                            gep.op2    = idxConst.result;
-                            gep.type   = arrElemTy;
-                            emit(gep);
-
-                            Instruction callMember;
-                            callMember.opcode = Opcode::Call;
-                            callMember.type   = voidTy;
-                            callMember.result = InvalidValue;
-                            callMember.strImm = arrElemTy->structName + "_destructor";
-                            callMember.callArgs = { gep.result };
-                            emit(callMember);
-                        }
-                    }
-                } else {
-                    Instruction callMember;
-                    callMember.opcode = Opcode::Call;
-                    callMember.type   = voidTy;
-                    callMember.result = InvalidValue;
-                    callMember.strImm = f.type->structName + "_destructor";
-                    callMember.callArgs = { gfp.result };
-                    emit(callMember);
-                }
+                emitDestroyValue(gfp.result, f.type);
             }
         }
     }
 
     // 3. If base class has a non-trivial destructor, call it!
     if (recTy && recTy->baseClass && recTy->baseClass->hasNonTrivialDestructor()) {
+        ensureDestructor(recTy->baseClass);
         Instruction callBase;
         callBase.opcode = Opcode::Call;
         callBase.type   = voidTy;
         callBase.result = InvalidValue;
-        callBase.strImm = recTy->baseClass->structName + "_destructor";
+        callBase.strImm = recTy->baseClass->destructorName();
         callBase.callArgs = { thisParamVal };
         emit(callBase);
     }
@@ -990,15 +1642,8 @@ void IRBuilder::lowerEnumDestructor(const sema::Type* eTy) {
     auto irFn = currentModule_->createFunction(fnName, voidTy);
     irFn->isLinkOnceODR = true;
 
-    auto prevFn = currentFunction_;
-    auto prevBlock = currentBlock_;
-    auto prevThis = currentThisValue_;
-    auto prevRec = currentRecord_;
-    bool prevConst = isCurrentMethodConst_;
-
+    OutlinedFunctionScope outlined(*this);
     currentFunction_ = irFn;
-    currentRecord_ = nullptr;
-    isCurrentMethodConst_ = false;
 
     pushScope();
 
@@ -1063,11 +1708,6 @@ void IRBuilder::lowerEnumDestructor(const sema::Type* eTy) {
         emit(ret);
 
         popScope();
-        currentFunction_ = prevFn;
-        currentBlock_ = prevBlock;
-        currentThisValue_ = prevThis;
-        currentRecord_ = prevRec;
-        isCurrentMethodConst_ = prevConst;
         return;
     }
 
@@ -1101,13 +1741,7 @@ void IRBuilder::lowerEnumDestructor(const sema::Type* eTy) {
                 gfp.type   = eTy;
                 emit(gfp);
 
-                Instruction callMember;
-                callMember.opcode = Opcode::Call;
-                callMember.type   = voidTy;
-                callMember.result = InvalidValue;
-                callMember.strImm = pTy->destructorName();
-                callMember.callArgs = { gfp.result };
-                emit(callMember);
+                emitDestroyValue(gfp.result, pTy);
             }
 
             currentOffset += pTy->size();
@@ -1126,33 +1760,27 @@ void IRBuilder::lowerEnumDestructor(const sema::Type* eTy) {
     emit(ret);
 
     popScope();
-    currentFunction_ = prevFn;
-    currentBlock_ = prevBlock;
-    currentThisValue_ = prevThis;
-    currentRecord_ = prevRec;
-    isCurrentMethodConst_ = prevConst;
 }
 
 void IRBuilder::markVariableMoved(const std::string& name) {
     if (name.empty()) return;
-    auto it = varDropFlags_.find(name);
-    if (it != varDropFlags_.end() && it->second != InvalidValue && currentBlock_ && !isCurrentBlockTerminated()) {
-        Instruction iconst0;
-        iconst0.opcode = Opcode::IConst;
-        iconst0.result = nextValueId();
-        iconst0.type   = checker_.context().getBool();
-        iconst0.intImm = 0;
-        emit(iconst0);
+    const Binding* b = lookupBinding(name);
+    if (!b) return;
 
-        Instruction dfStore;
-        dfStore.opcode = Opcode::Store;
-        dfStore.op1    = it->second;
-        dfStore.op2    = iconst0.result;
-        emit(dfStore);
+    if (b->dropFlag != InvalidValue) {
+        if (currentBlock_ && !isCurrentBlockTerminated()) {
+            Instruction dfStore;
+            dfStore.opcode = Opcode::Store;
+            dfStore.op1    = b->dropFlag;
+            dfStore.op2    = emitBoolConstant(false);
+            emit(dfStore);
+        }
+        return;
     }
+
     for (auto& scope : cleanupScopes_) {
         for (auto& item : scope) {
-            if (item.varName == name) {
+            if (item.ptr == b->ptr) {
                 item.isMoved = true;
             }
         }
@@ -1160,14 +1788,17 @@ void IRBuilder::markVariableMoved(const std::string& name) {
 }
 
 void IRBuilder::markVariableReassigned(const std::string& name, ValueId ptr, const sema::Type* ty) {
-    if (!ty || !ty->hasNonTrivialDestructor() || !currentBlock_ || isCurrentBlockTerminated()) return;
+    if (!ty || (!ty->hasNonTrivialDestructor() && !ty->isTask()) || !currentBlock_ || isCurrentBlockTerminated()) {
+        return;
+    }
     ensureDestructor(ty);
-    auto it = varDropFlags_.find(name);
-    if (it != varDropFlags_.end() && it->second != InvalidValue) {
+    const Binding* b = lookupBinding(name);
+    ValueId dfPtr = (b && b->ptr == ptr) ? b->dropFlag : InvalidValue;
+    if (dfPtr != InvalidValue) {
         Instruction loadFlag;
         loadFlag.opcode = Opcode::Load;
         loadFlag.result = nextValueId();
-        loadFlag.op1    = it->second;
+        loadFlag.op1    = dfPtr;
         loadFlag.type   = checker_.context().getBool();
         emit(loadFlag);
 
@@ -1182,13 +1813,7 @@ void IRBuilder::markVariableReassigned(const std::string& name, ValueId ptr, con
         emit(br);
 
         setInsertBlock(dropBlock);
-        Instruction call;
-        call.opcode = Opcode::Call;
-        call.type   = checker_.context().getVoid();
-        call.result = InvalidValue;
-        call.strImm = ty->destructorName();
-        call.callArgs = { ptr };
-        emit(call);
+        emitDestroyValue(ptr, ty);
 
         Instruction jmp;
         jmp.opcode = Opcode::Jump;
@@ -1197,31 +1822,21 @@ void IRBuilder::markVariableReassigned(const std::string& name, ValueId ptr, con
 
         setInsertBlock(skipBlock);
 
-        Instruction iconst1;
-        iconst1.opcode = Opcode::IConst;
-        iconst1.result = nextValueId();
-        iconst1.type   = checker_.context().getBool();
-        iconst1.intImm = 1;
-        emit(iconst1);
-
         Instruction dfStore;
         dfStore.opcode = Opcode::Store;
-        dfStore.op1    = it->second;
-        dfStore.op2    = iconst1.result;
+        dfStore.op1    = dfPtr;
+        dfStore.op2    = emitBoolConstant(true);
         emit(dfStore);
-    } else {
-        Instruction call;
-        call.opcode = Opcode::Call;
-        call.type   = checker_.context().getVoid();
-        call.result = InvalidValue;
-        call.strImm = ty->destructorName();
-        call.callArgs = { ptr };
-        emit(call);
+        return;
     }
-    for (auto& scope : cleanupScopes_) {
-        for (auto& item : scope) {
-            if (item.varName == name) {
-                item.isMoved = false;
+
+    emitDestroyValue(ptr, ty);
+    if (b && b->ptr == ptr) {
+        for (auto& scope : cleanupScopes_) {
+            for (auto& item : scope) {
+                if (item.ptr == ptr) {
+                    item.isMoved = false;
+                }
             }
         }
     }
@@ -1230,7 +1845,6 @@ void IRBuilder::markVariableReassigned(const std::string& name, ValueId ptr, con
 // ── Function Lowering ───────────────────────────────────────────────────────
 
 void IRBuilder::lowerFunction(FunctionDecl& fn) {
-    varDropFlags_.clear();
     auto retTy = checker_.resolveType(*fn.returnType);
     auto irFn = currentModule_->createFunction(fn.name, retTy);
     irFn->isNoInline = fn.isNoInline;
@@ -1282,87 +1896,84 @@ void IRBuilder::lowerFunction(FunctionDecl& fn) {
         workerFn->params.push_back(IRParam{"__ctx", ctxPtrTy, ctxVal});
         workerFn->params.push_back(IRParam{"__result", resPtrTy, resVal});
 
-        currentFunction_ = workerFn;
-        pushScope();
-        auto workerEntry = workerFn->createBlock("entry");
-        setInsertBlock(workerEntry);
+        {
+            OutlinedFunctionScope workerScope(*this);
+            currentFunction_ = workerFn;
+            pushScope();
+            auto workerEntry = workerFn->createBlock("entry");
+            setInsertBlock(workerEntry);
 
-        // Unpack parameters from ctx tuple
-        for (size_t i = 0; i < fn.params.size(); ++i) {
-            auto& p = fn.params[i];
-            const sema::Type* pTy = paramTypes[i];
+            // Unpack parameters from ctx tuple
+            for (size_t i = 0; i < fn.params.size(); ++i) {
+                auto& p = fn.params[i];
+                const sema::Type* pTy = paramTypes[i];
 
-            Instruction gfp;
-            gfp.opcode = Opcode::GetFieldPtr;
-            gfp.result = nextValueId();
-            gfp.op1 = ctxVal;
-            gfp.intImm = static_cast<int64_t>(i);
-            gfp.type = pTy;
-            emit(gfp);
+                Instruction gfp;
+                gfp.opcode = Opcode::GetFieldPtr;
+                gfp.result = nextValueId();
+                gfp.op1 = ctxVal;
+                gfp.intImm = static_cast<int64_t>(i);
+                gfp.type = pTy;
+                emit(gfp);
 
-            Instruction loadInst;
-            loadInst.opcode = Opcode::Load;
-            loadInst.result = nextValueId();
-            loadInst.op1 = gfp.result;
-            loadInst.type = pTy;
-            emit(loadInst);
+                Instruction loadInst;
+                loadInst.opcode = Opcode::Load;
+                loadInst.result = nextValueId();
+                loadInst.op1 = gfp.result;
+                loadInst.type = pTy;
+                emit(loadInst);
 
-            Instruction allocaInst;
-            allocaInst.opcode = Opcode::Alloca;
-            allocaInst.result = nextValueId();
-            allocaInst.type = pTy;
-            emit(allocaInst);
+                Instruction allocaInst;
+                allocaInst.opcode = Opcode::Alloca;
+                allocaInst.result = nextValueId();
+                allocaInst.type = pTy;
+                emit(allocaInst);
 
-            Instruction storeInst;
-            storeInst.opcode = Opcode::Store;
-            storeInst.op1 = allocaInst.result;
-            storeInst.op2 = loadInst.result;
-            emit(storeInst);
+                Instruction storeInst;
+                storeInst.opcode = Opcode::Store;
+                storeInst.op1 = allocaInst.result;
+                storeInst.op2 = loadInst.result;
+                emit(storeInst);
 
-            Binding b;
-            b.ptr = allocaInst.result;
-            b.type = pTy;
-            b.isConst = p.isConst;
-            b.isParameter = true;
+                Binding b;
+                b.ptr = allocaInst.result;
+                b.type = pTy;
+                b.isConst = p.isConst;
+                b.isParameter = true;
 
-            if (p.isArray) {
-                Instruction getLenInst;
-                getLenInst.opcode = Opcode::GetLen;
-                getLenInst.result = nextValueId();
-                getLenInst.op1 = loadInst.result;
-                getLenInst.type = checker_.context().getUsize();
-                emit(getLenInst);
-                b.arrayLenValueId = getLenInst.result;
+                if (p.isArray) {
+                    Instruction getLenInst;
+                    getLenInst.opcode = Opcode::GetLen;
+                    getLenInst.result = nextValueId();
+                    getLenInst.op1 = loadInst.result;
+                    getLenInst.type = checker_.context().getUsize();
+                    emit(getLenInst);
+                    b.arrayLenValueId = getLenInst.result;
+                }
+
+                registerParamCleanup(p.name, b);
+                setBinding(p.name, std::move(b));
             }
 
-            setBinding(p.name, std::move(b));
+            isCurrentFunctionAsync_ = true;
+            currentAsyncResultPtr_ = resVal;
+            currentAsyncUnderlyingRetTy_ = retTy;
+
+            lowerBlock(*fn.body);
+
+            if (currentBlock_ && !isCurrentBlockTerminated()) {
+                emitCleanupsUpTo(0);
+                Instruction retInst;
+                retInst.opcode = Opcode::Return;
+                retInst.op1 = InvalidValue;
+                emit(retInst);
+            }
+
+            popScope();
         }
-
-        bool oldAsync = isCurrentFunctionAsync_;
-        ValueId oldResPtr = currentAsyncResultPtr_;
-        const sema::Type* oldRetTy = currentAsyncUnderlyingRetTy_;
-
-        isCurrentFunctionAsync_ = true;
-        currentAsyncResultPtr_ = resVal;
-        currentAsyncUnderlyingRetTy_ = retTy;
-
-        lowerBlock(*fn.body);
-
-        if (currentBlock_ && !isCurrentBlockTerminated()) {
-            emitCleanupsUpTo(0);
-            Instruction retInst;
-            retInst.opcode = Opcode::Return;
-            retInst.op1 = InvalidValue;
-            emit(retInst);
-        }
-
-        popScope();
-
-        isCurrentFunctionAsync_ = oldAsync;
-        currentAsyncResultPtr_ = oldResPtr;
-        currentAsyncUnderlyingRetTy_ = oldRetTy;
 
         // Now lower the main dispatcher function irFn (e.g. fn.name) which returns Task<retTy>
+        OutlinedFunctionScope dispScope(*this);
         currentFunction_ = irFn;
         irFn->returnType = checker_.context().getTask(retTy);
         pushScope();
@@ -1501,6 +2112,7 @@ void IRBuilder::lowerFunction(FunctionDecl& fn) {
             b.arrayLenValueId = getLenInst.result;
         }
 
+        registerParamCleanup(p.name, b);
         setBinding(p.name, std::move(b));
     }
 
@@ -1512,6 +2124,7 @@ void IRBuilder::lowerFunction(FunctionDecl& fn) {
     // Never insert arbitrary zero-valued returns to conceal missing return paths.
     if (currentBlock_ && !isCurrentBlockTerminated()) {
         if (retTy->isVoid()) {
+            emitCleanupsUpTo(0);
             Instruction retInst;
             retInst.opcode = Opcode::Return;
             retInst.op1    = InvalidValue;
@@ -1553,6 +2166,7 @@ void IRBuilder::lowerStmt(Stmt& stmt) {
         case StmtKind::For:      lowerFor(static_cast<ForStmt&>(stmt)); break;
         case StmtKind::Break: {
             if (!loopStack_.empty() && currentBlock_ && !isCurrentBlockTerminated()) {
+                loopStack_.back().hasBreak = true;
                 emitCleanupsUpTo(loopStack_.back().scopeDepth);
                 Instruction jmp;
                 jmp.opcode = Opcode::Jump;
@@ -1574,6 +2188,7 @@ void IRBuilder::lowerStmt(Stmt& stmt) {
             break;
         }
         case StmtKind::Switch:
+            lowerSwitchStmt(static_cast<SwitchStmt&>(stmt));
             break;
         case StmtKind::Region:
             lowerRegion(static_cast<RegionStmt&>(stmt));
@@ -1657,20 +2272,717 @@ void IRBuilder::lowerRegion(RegionStmt& stmt) {
     popScope();
 }
 
-void IRBuilder::lowerMatchStmt(MatchStmt& stmt) {
-    if (!currentBlock_ || isCurrentBlockTerminated() || !stmt.expr) {
-        return;
+ValueId IRBuilder::emitEqualityComparison(ValueId lhs,
+                                            const sema::Type* lhsTy,
+                                            ValueId rhs,
+                                            const sema::Type* rhsTy,
+                                            bool isNotEq) {
+    auto boolTy = checker_.context().getBool();
+    if (lhsTy && lhsTy->isReference() && !lhsTy->isPointer()) {
+        lhsTy = lhsTy->elementType;
+    }
+    if (rhsTy && rhsTy->isReference() && !rhsTy->isPointer()) {
+        rhsTy = rhsTy->elementType;
     }
 
-    auto targetTy = checker_.getExprType(stmt.expr.get());
+    const sema::Type* effTy = lhsTy ? lhsTy : rhsTy;
+    if (!effTy) {
+        Instruction cmp;
+        cmp.opcode = isNotEq ? Opcode::ICmpNe : Opcode::ICmpEq;
+        cmp.result = nextValueId();
+        cmp.op1 = lhs;
+        cmp.op2 = rhs;
+        cmp.type = boolTy;
+        emit(cmp);
+        return cmp.result;
+    }
+
+    // Integer, Bool, Pointer, Handle, Task, Function
+    if (effTy->isInteger() || effTy->isBool() || effTy->isPointer() ||
+        effTy->isHandle() || effTy->isTask()) {
+        if (lhsTy && rhsTy && *lhsTy != *rhsTy) {
+            if (effTy->isPointer()) {
+                rhs = emitCastIfNeeded(rhs, rhsTy, effTy);
+            } else if (rhsTy->isPointer()) {
+                lhs = emitCastIfNeeded(lhs, lhsTy, rhsTy);
+            } else {
+                const sema::Type* commonTy = checker_.context().getCommonArithmeticType(lhsTy, rhsTy);
+                lhs = emitCastIfNeeded(lhs, lhsTy, commonTy);
+                rhs = emitCastIfNeeded(rhs, rhsTy, commonTy);
+            }
+        }
+        Instruction cmp;
+        cmp.opcode = isNotEq ? Opcode::ICmpNe : Opcode::ICmpEq;
+        cmp.result = nextValueId();
+        cmp.op1 = lhs;
+        cmp.op2 = rhs;
+        cmp.type = boolTy;
+        emit(cmp);
+        return cmp.result;
+    }
+
+    if (effTy->isFloat()) {
+        if (lhsTy && rhsTy && *lhsTy != *rhsTy) {
+            const sema::Type* commonTy = checker_.context().getCommonArithmeticType(lhsTy, rhsTy);
+            lhs = emitCastIfNeeded(lhs, lhsTy, commonTy);
+            rhs = emitCastIfNeeded(rhs, rhsTy, commonTy);
+        }
+        Instruction cmp;
+        cmp.opcode = isNotEq ? Opcode::FCmpNe : Opcode::FCmpEq;
+        cmp.result = nextValueId();
+        cmp.op1 = lhs;
+        cmp.op2 = rhs;
+        cmp.type = boolTy;
+        emit(cmp);
+        return cmp.result;
+    }
+
+    // Aggregate Array [N x T] passed by value -> convert to ArrayView {ptr, N}
+    if (effTy->isArray()) {
+        const sema::Type* elemTy = effTy->elementType ? effTy->elementType : checker_.context().getI32();
+        lhs = ensureArrayView(lhs, effTy);
+        rhs = ensureArrayView(rhs, rhsTy ? rhsTy : effTy);
+        effTy = checker_.context().getArrayView(elemTy);
+    }
+
+    // ArrayView (including strings u8[] / i8[])
+    if (effTy->isArrayView()) {
+        const sema::Type* elemTy = effTy->elementType ? effTy->elementType : checker_.context().getU8();
+        Instruction resSlot;
+        resSlot.opcode = Opcode::Alloca;
+        resSlot.result = nextValueId();
+        resSlot.type = boolTy;
+        emit(resSlot);
+
+        Instruction initFalse;
+        initFalse.opcode = Opcode::Store;
+        initFalse.op1 = resSlot.result;
+        initFalse.op2 = emitBoolConstant(false);
+        emit(initFalse);
+
+        Instruction lenL;
+        lenL.opcode = Opcode::GetLen;
+        lenL.result = nextValueId();
+        lenL.op1 = lhs;
+        lenL.type = checker_.context().getUsize();
+        emit(lenL);
+
+        Instruction lenR;
+        lenR.opcode = Opcode::GetLen;
+        lenR.result = nextValueId();
+        lenR.op1 = rhs;
+        lenR.type = checker_.context().getUsize();
+        emit(lenR);
+
+        Instruction lenEq;
+        lenEq.opcode = Opcode::ICmpEq;
+        lenEq.result = nextValueId();
+        lenEq.op1 = lenL.result;
+        lenEq.op2 = lenR.result;
+        lenEq.type = boolTy;
+        emit(lenEq);
+
+        auto loopInit = currentFunction_->createBlock(nextLabel("eq_view_init"));
+        auto loopCond = currentFunction_->createBlock(nextLabel("eq_view_cond"));
+        auto loopBody = currentFunction_->createBlock(nextLabel("eq_view_body"));
+        auto loopInc  = currentFunction_->createBlock(nextLabel("eq_view_inc"));
+        auto matchAll = currentFunction_->createBlock(nextLabel("eq_view_ok"));
+        auto doneBlk  = currentFunction_->createBlock(nextLabel("eq_view_done"));
+
+        Instruction brLen;
+        brLen.opcode = Opcode::Branch;
+        brLen.op1 = lenEq.result;
+        brLen.label1 = loopInit->label;
+        brLen.label2 = doneBlk->label;
+        emit(brLen);
+
+        setInsertBlock(loopInit);
+        Instruction idxSlot;
+        idxSlot.opcode = Opcode::Alloca;
+        idxSlot.result = nextValueId();
+        idxSlot.type = checker_.context().getUsize();
+        emit(idxSlot);
+
+        Instruction stZero;
+        stZero.opcode = Opcode::Store;
+        stZero.op1 = idxSlot.result;
+        stZero.op2 = emitIntConstant(0, checker_.context().getUsize());
+        emit(stZero);
+
+        Instruction jmpCond;
+        jmpCond.opcode = Opcode::Jump;
+        jmpCond.label1 = loopCond->label;
+        emit(jmpCond);
+
+        setInsertBlock(loopCond);
+        Instruction curIdx;
+        curIdx.opcode = Opcode::Load;
+        curIdx.result = nextValueId();
+        curIdx.op1 = idxSlot.result;
+        curIdx.type = checker_.context().getUsize();
+        emit(curIdx);
+
+        Instruction idxLt;
+        idxLt.opcode = Opcode::ICmpULt;
+        idxLt.result = nextValueId();
+        idxLt.op1 = curIdx.result;
+        idxLt.op2 = lenL.result;
+        idxLt.type = boolTy;
+        emit(idxLt);
+
+        Instruction brCond;
+        brCond.opcode = Opcode::Branch;
+        brCond.op1 = idxLt.result;
+        brCond.label1 = loopBody->label;
+        brCond.label2 = matchAll->label;
+        emit(brCond);
+
+        setInsertBlock(loopBody);
+        Instruction elemL;
+        elemL.opcode = Opcode::ArrayLoad;
+        elemL.result = nextValueId();
+        elemL.op1 = lhs;
+        elemL.op2 = curIdx.result;
+        elemL.type = elemTy;
+        emit(elemL);
+
+        Instruction elemR;
+        elemR.opcode = Opcode::ArrayLoad;
+        elemR.result = nextValueId();
+        elemR.op1 = rhs;
+        elemR.op2 = curIdx.result;
+        elemR.type = elemTy;
+        emit(elemR);
+
+        ValueId elemsEq = emitEqualityComparison(elemL.result, elemTy, elemR.result, elemTy, false);
+        Instruction brElem;
+        brElem.opcode = Opcode::Branch;
+        brElem.op1 = elemsEq;
+        brElem.label1 = loopInc->label;
+        brElem.label2 = doneBlk->label;
+        emit(brElem);
+
+        setInsertBlock(loopInc);
+        Instruction addOne;
+        addOne.opcode = Opcode::Add;
+        addOne.result = nextValueId();
+        addOne.op1 = curIdx.result;
+        addOne.op2 = emitIntConstant(1, checker_.context().getUsize());
+        addOne.type = checker_.context().getUsize();
+        emit(addOne);
+
+        Instruction stNext;
+        stNext.opcode = Opcode::Store;
+        stNext.op1 = idxSlot.result;
+        stNext.op2 = addOne.result;
+        emit(stNext);
+
+        Instruction jmpBack;
+        jmpBack.opcode = Opcode::Jump;
+        jmpBack.label1 = loopCond->label;
+        emit(jmpBack);
+
+        setInsertBlock(matchAll);
+        Instruction stTrue;
+        stTrue.opcode = Opcode::Store;
+        stTrue.op1 = resSlot.result;
+        stTrue.op2 = emitBoolConstant(true);
+        emit(stTrue);
+
+        Instruction jmpDone;
+        jmpDone.opcode = Opcode::Jump;
+        jmpDone.label1 = doneBlk->label;
+        emit(jmpDone);
+
+        setInsertBlock(doneBlk);
+        Instruction loadRes;
+        loadRes.opcode = Opcode::Load;
+        loadRes.result = nextValueId();
+        loadRes.op1 = resSlot.result;
+        loadRes.type = boolTy;
+        emit(loadRes);
+
+        if (isNotEq) {
+            Instruction inv;
+            inv.opcode = Opcode::Xor;
+            inv.result = nextValueId();
+            inv.op1 = loadRes.result;
+            inv.op2 = emitBoolConstant(true);
+            inv.type = boolTy;
+            emit(inv);
+            return inv.result;
+        }
+        return loadRes.result;
+    }
+
+    // Enum / Tagged union
+    if (effTy->isEnum()) {
+        if (effTy->isNicheOptimized) {
+            Instruction cmp;
+            cmp.opcode = isNotEq ? Opcode::ICmpNe : Opcode::ICmpEq;
+            cmp.result = nextValueId();
+            cmp.op1 = lhs;
+            cmp.op2 = rhs;
+            cmp.type = boolTy;
+            emit(cmp);
+            return cmp.result;
+        }
+
+        auto allocStore = [&](ValueId val) {
+            Instruction slot;
+            slot.opcode = Opcode::Alloca;
+            slot.result = nextValueId();
+            slot.type = effTy;
+            emit(slot);
+            Instruction st;
+            st.opcode = Opcode::Store;
+            st.op1 = slot.result;
+            st.op2 = val;
+            emit(st);
+            return slot.result;
+        };
+        ValueId slotL = allocStore(lhs);
+        ValueId slotR = allocStore(rhs);
+
+        Instruction tagL;
+        tagL.opcode = Opcode::TagGet;
+        tagL.result = nextValueId();
+        tagL.op1 = slotL;
+        tagL.type = checker_.context().getI32();
+        emit(tagL);
+
+        Instruction tagR;
+        tagR.opcode = Opcode::TagGet;
+        tagR.result = nextValueId();
+        tagR.op1 = slotR;
+        tagR.type = checker_.context().getI32();
+        emit(tagR);
+
+        Instruction tagEq;
+        tagEq.opcode = Opcode::ICmpEq;
+        tagEq.result = nextValueId();
+        tagEq.op1 = tagL.result;
+        tagEq.op2 = tagR.result;
+        tagEq.type = boolTy;
+        emit(tagEq);
+
+        bool anyPayloads = false;
+        for (const auto& v : effTy->enumVariants) {
+            if (!v.payloadTypes.empty()) {
+                anyPayloads = true;
+                break;
+            }
+        }
+        if (!anyPayloads) {
+            if (isNotEq) {
+                Instruction inv;
+                inv.opcode = Opcode::Xor;
+                inv.result = nextValueId();
+                inv.op1 = tagEq.result;
+                inv.op2 = emitBoolConstant(true);
+                inv.type = boolTy;
+                emit(inv);
+                return inv.result;
+            }
+            return tagEq.result;
+        }
+
+        Instruction resSlot;
+        resSlot.opcode = Opcode::Alloca;
+        resSlot.result = nextValueId();
+        resSlot.type = boolTy;
+        emit(resSlot);
+
+        Instruction stFalse;
+        stFalse.opcode = Opcode::Store;
+        stFalse.op1 = resSlot.result;
+        stFalse.op2 = emitBoolConstant(false);
+        emit(stFalse);
+
+        auto swBlk = currentFunction_->createBlock(nextLabel("eq_enum_sw"));
+        auto doneBlk = currentFunction_->createBlock(nextLabel("eq_enum_done"));
+
+        Instruction brTag;
+        brTag.opcode = Opcode::Branch;
+        brTag.op1 = tagEq.result;
+        brTag.label1 = swBlk->label;
+        brTag.label2 = doneBlk->label;
+        emit(brTag);
+
+        setInsertBlock(swBlk);
+        std::vector<std::pair<int64_t, std::string>> swCases;
+        std::vector<BasicBlock*> varBlks;
+        for (size_t vIdx = 0; vIdx < effTy->enumVariants.size(); ++vIdx) {
+            auto vb = currentFunction_->createBlock(nextLabel("eq_enum_v"));
+            swCases.push_back({static_cast<int64_t>(vIdx), vb->label});
+            varBlks.push_back(vb);
+        }
+
+        Instruction sw;
+        sw.opcode = Opcode::Switch;
+        sw.op1 = tagL.result;
+        sw.label1 = doneBlk->label;
+        sw.switchCases = std::move(swCases);
+        emit(sw);
+
+        for (size_t vIdx = 0; vIdx < effTy->enumVariants.size(); ++vIdx) {
+            setInsertBlock(varBlks[vIdx]);
+            const auto& variant = effTy->enumVariants[vIdx];
+            int64_t curOff = 0;
+            for (size_t p = 0; p < variant.payloadTypes.size(); ++p) {
+                const sema::Type* pTy = variant.payloadTypes[p];
+                if (!pTy) continue;
+                size_t a = pTy->alignment();
+                if (a == 0) a = 1;
+                curOff = (curOff + a - 1) & ~(a - 1);
+
+                Instruction gfpL;
+                gfpL.opcode = Opcode::VariantPayloadPtr;
+                gfpL.result = nextValueId();
+                gfpL.op1 = slotL;
+                gfpL.intImm = static_cast<int64_t>(p);
+                gfpL.intImm2 = curOff;
+                gfpL.type = effTy;
+                emit(gfpL);
+
+                Instruction gfpR;
+                gfpR.opcode = Opcode::VariantPayloadPtr;
+                gfpR.result = nextValueId();
+                gfpR.op1 = slotR;
+                gfpR.intImm = static_cast<int64_t>(p);
+                gfpR.intImm2 = curOff;
+                gfpR.type = effTy;
+                emit(gfpR);
+
+                Instruction ldL;
+                ldL.opcode = Opcode::Load;
+                ldL.result = nextValueId();
+                ldL.op1 = gfpL.result;
+                ldL.type = pTy;
+                emit(ldL);
+
+                Instruction ldR;
+                ldR.opcode = Opcode::Load;
+                ldR.result = nextValueId();
+                ldR.op1 = gfpR.result;
+                ldR.type = pTy;
+                emit(ldR);
+
+                ValueId pEq = emitEqualityComparison(ldL.result, pTy, ldR.result, pTy, false);
+                auto nextFieldBlk = currentFunction_->createBlock(nextLabel("eq_enum_p"));
+                Instruction brP;
+                brP.opcode = Opcode::Branch;
+                brP.op1 = pEq;
+                brP.label1 = nextFieldBlk->label;
+                brP.label2 = doneBlk->label;
+                emit(brP);
+
+                setInsertBlock(nextFieldBlk);
+                curOff += static_cast<int64_t>(pTy->size());
+            }
+
+            Instruction stOk;
+            stOk.opcode = Opcode::Store;
+            stOk.op1 = resSlot.result;
+            stOk.op2 = emitBoolConstant(true);
+            emit(stOk);
+
+            Instruction jmpDone;
+            jmpDone.opcode = Opcode::Jump;
+            jmpDone.label1 = doneBlk->label;
+            emit(jmpDone);
+        }
+
+        setInsertBlock(doneBlk);
+        Instruction loadRes;
+        loadRes.opcode = Opcode::Load;
+        loadRes.result = nextValueId();
+        loadRes.op1 = resSlot.result;
+        loadRes.type = boolTy;
+        emit(loadRes);
+
+        if (isNotEq) {
+            Instruction inv;
+            inv.opcode = Opcode::Xor;
+            inv.result = nextValueId();
+            inv.op1 = loadRes.result;
+            inv.op2 = emitBoolConstant(true);
+            inv.type = boolTy;
+            emit(inv);
+            return inv.result;
+        }
+        return loadRes.result;
+    }
+
+    // Record / Tuple structural equality
+    if (effTy->isRecord() || effTy->isTuple()) {
+        auto allocStore = [&](ValueId val) {
+            Instruction slot;
+            slot.opcode = Opcode::Alloca;
+            slot.result = nextValueId();
+            slot.type = effTy;
+            emit(slot);
+            Instruction st;
+            st.opcode = Opcode::Store;
+            st.op1 = slot.result;
+            st.op2 = val;
+            emit(st);
+            return slot.result;
+        };
+        ValueId slotL = allocStore(lhs);
+        ValueId slotR = allocStore(rhs);
+
+        Instruction resSlot;
+        resSlot.opcode = Opcode::Alloca;
+        resSlot.result = nextValueId();
+        resSlot.type = boolTy;
+        emit(resSlot);
+
+        Instruction stFalse;
+        stFalse.opcode = Opcode::Store;
+        stFalse.op1 = resSlot.result;
+        stFalse.op2 = emitBoolConstant(false);
+        emit(stFalse);
+
+        auto doneBlk = currentFunction_->createBlock(nextLabel("eq_agg_done"));
+        size_t fieldCount = effTy->isTuple() ? effTy->tupleElements.size() : effTy->structFields.size();
+
+        for (size_t fIdx = 0; fIdx < fieldCount; ++fIdx) {
+            const sema::Type* fTy = nullptr;
+            if (effTy->isTuple()) {
+                fTy = effTy->tupleElements[fIdx];
+            } else {
+                if (effTy->structFields[fIdx].name == "_vptr") continue;
+                fTy = effTy->structFields[fIdx].type;
+            }
+            if (!fTy) continue;
+
+            Instruction gfpL;
+            gfpL.opcode = Opcode::GetFieldPtr;
+            gfpL.result = nextValueId();
+            gfpL.op1 = slotL;
+            gfpL.intImm = static_cast<int64_t>(fIdx);
+            gfpL.type = fTy;
+            if (effTy->isRecord()) gfpL.strImm = effTy->structName;
+            emit(gfpL);
+
+            Instruction gfpR;
+            gfpR.opcode = Opcode::GetFieldPtr;
+            gfpR.result = nextValueId();
+            gfpR.op1 = slotR;
+            gfpR.intImm = static_cast<int64_t>(fIdx);
+            gfpR.type = fTy;
+            if (effTy->isRecord()) gfpR.strImm = effTy->structName;
+            emit(gfpR);
+
+            Instruction ldL;
+            ldL.opcode = Opcode::Load;
+            ldL.result = nextValueId();
+            ldL.op1 = gfpL.result;
+            ldL.type = fTy;
+            emit(ldL);
+
+            Instruction ldR;
+            ldR.opcode = Opcode::Load;
+            ldR.result = nextValueId();
+            ldR.op1 = gfpR.result;
+            ldR.type = fTy;
+            emit(ldR);
+
+            ValueId fEq = emitEqualityComparison(ldL.result, fTy, ldR.result, fTy, false);
+            auto nextBlk = currentFunction_->createBlock(nextLabel("eq_agg_next"));
+            Instruction br;
+            br.opcode = Opcode::Branch;
+            br.op1 = fEq;
+            br.label1 = nextBlk->label;
+            br.label2 = doneBlk->label;
+            emit(br);
+
+            setInsertBlock(nextBlk);
+        }
+
+        Instruction stOk;
+        stOk.opcode = Opcode::Store;
+        stOk.op1 = resSlot.result;
+        stOk.op2 = emitBoolConstant(true);
+        emit(stOk);
+
+        Instruction jmpDone;
+        jmpDone.opcode = Opcode::Jump;
+        jmpDone.label1 = doneBlk->label;
+        emit(jmpDone);
+
+        setInsertBlock(doneBlk);
+        Instruction loadRes;
+        loadRes.opcode = Opcode::Load;
+        loadRes.result = nextValueId();
+        loadRes.op1 = resSlot.result;
+        loadRes.type = boolTy;
+        emit(loadRes);
+
+        if (isNotEq) {
+            Instruction inv;
+            inv.opcode = Opcode::Xor;
+            inv.result = nextValueId();
+            inv.op1 = loadRes.result;
+            inv.op2 = emitBoolConstant(true);
+            inv.type = boolTy;
+            emit(inv);
+            return inv.result;
+        }
+        return loadRes.result;
+    }
+
+    Instruction cmp;
+    cmp.opcode = isNotEq ? Opcode::ICmpNe : Opcode::ICmpEq;
+    cmp.result = nextValueId();
+    cmp.op1 = lhs;
+    cmp.op2 = rhs;
+    cmp.type = boolTy;
+    emit(cmp);
+    return cmp.result;
+}
+
+void IRBuilder::lowerSwitchStmt(SwitchStmt& stmt) {
+    if (!currentBlock_ || isCurrentBlockTerminated() || !stmt.condition) {
+        return;
+    }
+    auto condTy = checker_.getExprType(stmt.condition.get());
+    ValueId condVal = lowerExpr(*stmt.condition);
+
+    auto mergeBlock = currentFunction_->createBlock(nextLabel("switch_end"));
+    bool canSwitch = condTy && condTy->isInteger();
+    std::unordered_set<int64_t> seenKeys;
+    std::vector<std::pair<int64_t, std::string>> switchCases;
+    std::vector<BasicBlock*> caseBlocks;
+    BasicBlock* defaultBlock = nullptr;
+
+    for (const auto& cc : stmt.cases) {
+        auto cb = currentFunction_->createBlock(nextLabel("switch_case"));
+        caseBlocks.push_back(cb);
+        if (!cc.value) {
+            if (!defaultBlock) defaultBlock = cb;
+        } else if (canSwitch) {
+            auto res = checker_.evalIntConstExpr(*cc.value);
+            if (!res.isConst || res.overflow || res.divByZero || !seenKeys.insert(res.value).second) {
+                canSwitch = false;
+            } else {
+                switchCases.push_back({res.value, cb->label});
+            }
+        }
+    }
+
+    bool anyFallsThrough = false;
+    if (canSwitch) {
+        Instruction sw;
+        sw.opcode = Opcode::Switch;
+        sw.op1 = condVal;
+        sw.label1 = defaultBlock ? defaultBlock->label : mergeBlock->label;
+        sw.switchCases = std::move(switchCases);
+        emit(sw);
+        if (!defaultBlock) anyFallsThrough = true;
+
+        for (size_t i = 0; i < stmt.cases.size(); ++i) {
+            setInsertBlock(caseBlocks[i]);
+            pushScope();
+            for (const auto& s : stmt.cases[i].body) {
+                if (!currentBlock_ || isCurrentBlockTerminated()) break;
+                lowerStmt(*s);
+            }
+            popScope();
+            if (currentBlock_ && !isCurrentBlockTerminated()) {
+                anyFallsThrough = true;
+                Instruction jmp;
+                jmp.opcode = Opcode::Jump;
+                jmp.label1 = mergeBlock->label;
+                emit(jmp);
+            }
+        }
+    } else {
+        for (size_t i = 0; i < stmt.cases.size(); ++i) {
+            const auto& cc = stmt.cases[i];
+            if (!cc.value) {
+                Instruction jmp;
+                jmp.opcode = Opcode::Jump;
+                jmp.label1 = caseBlocks[i]->label;
+                emit(jmp);
+            } else {
+                auto valId = lowerExpr(*cc.value);
+                auto valTy = checker_.getExprType(cc.value.get());
+                ValueId eq = emitEqualityComparison(condVal, condTy, valId, valTy, false);
+                auto nextChk = currentFunction_->createBlock(nextLabel("switch_next"));
+                Instruction br;
+                br.opcode = Opcode::Branch;
+                br.op1 = eq;
+                br.label1 = caseBlocks[i]->label;
+                br.label2 = nextChk->label;
+                emit(br);
+                setInsertBlock(nextChk);
+            }
+        }
+        if (currentBlock_ && !isCurrentBlockTerminated()) {
+            anyFallsThrough = true;
+            Instruction jmp;
+            jmp.opcode = Opcode::Jump;
+            jmp.label1 = mergeBlock->label;
+            emit(jmp);
+        }
+        for (size_t i = 0; i < stmt.cases.size(); ++i) {
+            setInsertBlock(caseBlocks[i]);
+            pushScope();
+            for (const auto& s : stmt.cases[i].body) {
+                if (!currentBlock_ || isCurrentBlockTerminated()) break;
+                lowerStmt(*s);
+            }
+            popScope();
+            if (currentBlock_ && !isCurrentBlockTerminated()) {
+                anyFallsThrough = true;
+                Instruction jmp;
+                jmp.opcode = Opcode::Jump;
+                jmp.label1 = mergeBlock->label;
+                emit(jmp);
+            }
+        }
+    }
+
+    if (!anyFallsThrough) {
+        auto it = std::find_if(currentFunction_->blocks.begin(), currentFunction_->blocks.end(),
+                               [&](const std::unique_ptr<BasicBlock>& b) { return b.get() == mergeBlock; });
+        if (it != currentFunction_->blocks.end()) {
+            currentFunction_->blocks.erase(it);
+        }
+        currentBlock_ = nullptr;
+    } else {
+        setInsertBlock(mergeBlock);
+    }
+}
+
+ValueId IRBuilder::lowerMatchImpl(Expr& targetExpr,
+                                  std::vector<MatchCase>& cases,
+                                  const sema::Type* resultTy) {
+    if (!currentBlock_ || isCurrentBlockTerminated()) {
+        return InvalidValue;
+    }
+
+    auto targetTy = checker_.getExprType(&targetExpr);
     if (targetTy && targetTy->isReference()) {
         targetTy = targetTy->elementType;
     }
-    if (!targetTy) return;
+    if (!targetTy) return InvalidValue;
 
-    ValueId targetVal = lowerExpr(*stmt.expr);
-    if (stmt.expr->kind == ast::ExprKind::Identifier) {
-        const auto& id = static_cast<const ast::IdentifierExpr&>(*stmt.expr);
+    ValueId resultSlotPtr = InvalidValue;
+    if (resultTy && !resultTy->isVoid()) {
+        Instruction resultSlot;
+        resultSlot.opcode = Opcode::Alloca;
+        resultSlot.result = nextValueId();
+        resultSlot.type   = resultTy;
+        emit(resultSlot);
+        resultSlotPtr = resultSlot.result;
+    }
+
+    ValueId targetVal = lowerExpr(targetExpr);
+    if (targetExpr.kind == ast::ExprKind::Identifier) {
+        const auto& id = static_cast<const ast::IdentifierExpr&>(targetExpr);
         markVariableMoved(id.name);
     }
 
@@ -1687,8 +2999,8 @@ void IRBuilder::lowerMatchStmt(MatchStmt& stmt) {
             emit(tagInst);
             tagVal = tagInst.result;
         } else {
-            if (stmt.expr->kind == ast::ExprKind::Identifier) {
-                const auto& id = static_cast<const ast::IdentifierExpr&>(*stmt.expr);
+            if (targetExpr.kind == ast::ExprKind::Identifier) {
+                const auto& id = static_cast<const ast::IdentifierExpr&>(targetExpr);
                 auto* b = lookupBinding(id.name);
                 if (b && b->ptr != InvalidValue) {
                     enumSlotPtr = b->ptr;
@@ -1718,58 +3030,66 @@ void IRBuilder::lowerMatchStmt(MatchStmt& stmt) {
             tagVal = tagInst.result;
         }
     } else {
-        // Integer match
         tagVal = targetVal;
     }
 
-    auto mergeBlock = currentFunction_->createBlock(nextLabel("match_merge"));
-    BasicBlock* defaultBlock = nullptr;
-    std::vector<std::pair<int64_t, std::string>> switchCases;
-    std::vector<BasicBlock*> caseBlocks;
-
-    for (size_t i = 0; i < stmt.cases.size(); ++i) {
-        auto cb = currentFunction_->createBlock(nextLabel("match_case"));
-        caseBlocks.push_back(cb);
-        const auto& pat = stmt.cases[i].pattern;
-
-        if (pat.kind == MatchPatternKind::Wildcard || pat.kind == MatchPatternKind::Binding) {
-            defaultBlock = cb;
-        } else if (pat.kind == MatchPatternKind::Variant) {
-            int vIdx = targetTy->isEnum() ? targetTy->getVariantIndex(pat.variantName) : -1;
-            if (vIdx >= 0) {
-                switchCases.push_back({ static_cast<int64_t>(vIdx), cb->label });
-            }
-        } else if (pat.kind == MatchPatternKind::Literal && pat.literalExpr) {
-            if (pat.literalExpr->kind == ExprKind::IntLiteral) {
-                auto& lit = static_cast<IntLiteralExpr&>(*pat.literalExpr);
-                switchCases.push_back({ lit.value, cb->label });
-            }
+    // Check eligibility for fast LLVM switch dispatch
+    bool hasAnyGuard = false;
+    for (const auto& mc : cases) {
+        if (mc.guard) {
+            hasAnyGuard = true;
+            break;
         }
     }
 
-    bool synthesizedDefault = false;
-    if (!defaultBlock) {
-        defaultBlock = currentFunction_->createBlock(nextLabel("match_default"));
-        synthesizedDefault = true;
+    bool canUseSwitch = !hasAnyGuard && (targetTy->isEnum() || targetTy->isInteger());
+    std::vector<std::pair<int64_t, std::string>> switchCases;
+    std::vector<BasicBlock*> caseBlocks;
+    BasicBlock* defaultBlock = nullptr;
+    std::unordered_set<int64_t> seenSwitchKeys;
+    bool seenDefault = false;
+
+    for (size_t i = 0; i < cases.size(); ++i) {
+        auto cb = currentFunction_->createBlock(nextLabel("match_case"));
+        caseBlocks.push_back(cb);
+        if (!canUseSwitch) continue;
+
+        const auto& pat = cases[i].pattern;
+        if (pat.kind == MatchPatternKind::Wildcard || pat.kind == MatchPatternKind::Binding) {
+            if (!seenDefault) {
+                defaultBlock = cb;
+                seenDefault = true;
+            } else {
+                canUseSwitch = false;
+            }
+        } else if (seenDefault) {
+            // Specific case after a catch-all arm requires sequential precedence
+            canUseSwitch = false;
+        } else if (pat.kind == MatchPatternKind::Variant) {
+            int vIdx = targetTy->isEnum() ? targetTy->getVariantIndex(pat.variantName) : -1;
+            if (vIdx >= 0 && seenSwitchKeys.insert(static_cast<int64_t>(vIdx)).second) {
+                switchCases.push_back({ static_cast<int64_t>(vIdx), cb->label });
+            } else {
+                canUseSwitch = false;
+            }
+        } else if (pat.kind == MatchPatternKind::Literal && pat.literalExpr) {
+            auto res = checker_.evalIntConstExpr(*pat.literalExpr);
+            if (res.isConst && !res.overflow && !res.divByZero && seenSwitchKeys.insert(res.value).second) {
+                switchCases.push_back({ res.value, cb->label });
+            } else {
+                canUseSwitch = false;
+            }
+        } else {
+            canUseSwitch = false;
+        }
     }
 
-    Instruction sw;
-    sw.opcode = Opcode::Switch;
-    sw.op1 = tagVal;
-    sw.label1 = defaultBlock->label;
-    sw.switchCases = std::move(switchCases);
-    emit(sw);
-
-    bool anyCaseFallsThrough = false;
-
-    for (size_t i = 0; i < stmt.cases.size(); ++i) {
-        setInsertBlock(caseBlocks[i]);
-        pushScope();
-
-        const auto& pat = stmt.cases[i].pattern;
+    auto bindPatternVariables = [&](const MatchPattern& pat,
+                                    std::vector<std::pair<ValueId, const sema::Type*>>& pendingNonTrivial,
+                                    std::vector<std::string>& pendingNames) {
         if (pat.kind == MatchPatternKind::Binding && !pat.bindings.empty()) {
             const std::string& bName = pat.bindings[0];
-            if (!bName.empty()) {
+            if (!bName.empty() && bName != "_") {
                 Instruction bindSlot;
                 bindSlot.opcode = Opcode::Alloca;
                 bindSlot.result = nextValueId();
@@ -1841,55 +3161,236 @@ void IRBuilder::lowerMatchStmt(MatchStmt& stmt) {
                         storeSub.op2    = extractedVal;
                         emit(storeSub);
 
-                        setBinding(bName, Binding{ subSlot.result, pTy });
-
-                        if (pTy && pTy->hasNonTrivialDestructor() && !cleanupScopes_.empty()) {
-                            ensureDestructor(pTy);
-                            cleanupScopes_.back().push_back(CleanupItem{
-                                .kind = CleanupKind::Destructor,
-                                .ptr = subSlot.result,
-                                .type = pTy,
-                                .varName = bName,
-                            });
+                        Binding b{ subSlot.result, pTy };
+                        if (pTy && pTy->hasNonTrivialDestructor()) {
+                            b.dropFlag = createDropFlag(true);
+                            pendingNonTrivial.push_back({ subSlot.result, pTy });
+                            pendingNames.push_back(bName);
                         }
+                        setBinding(bName, std::move(b));
                     }
                 }
             }
         }
+    };
 
-        if (stmt.cases[i].body) {
-            lowerStmt(*stmt.cases[i].body);
+    auto registerPendingCleanups = [&](const std::vector<std::pair<ValueId, const sema::Type*>>& pendingNonTrivial,
+                                       const std::vector<std::string>& pendingNames) {
+        if (cleanupScopes_.empty()) return;
+        for (size_t k = 0; k < pendingNonTrivial.size(); ++k) {
+            const sema::Type* pTy = pendingNonTrivial[k].second;
+            ensureDestructor(pTy);
+            const Binding* b = lookupBinding(pendingNames[k]);
+            cleanupScopes_.back().push_back(CleanupItem{
+                .kind = CleanupKind::Destructor,
+                .ptr = pendingNonTrivial[k].first,
+                .type = pTy,
+                .varName = pendingNames[k],
+                .dropFlag = b ? b->dropFlag : InvalidValue,
+            });
         }
+    };
 
-        popScope();
-
-        if (currentBlock_ && !isCurrentBlockTerminated()) {
-            anyCaseFallsThrough = true;
-            Instruction jmp;
-            jmp.opcode = Opcode::Jump;
-            jmp.label1 = mergeBlock->label;
-            emit(jmp);
-        }
-    }
-
-    if (synthesizedDefault) {
-        setInsertBlock(defaultBlock);
-        if (anyCaseFallsThrough) {
-            Instruction jmp;
-            jmp.opcode = Opcode::Jump;
-            jmp.label1 = mergeBlock->label;
-            emit(jmp);
+    auto emitCaseBody = [&](Stmt* body) {
+        if (!body) return;
+        if (resultSlotPtr != InvalidValue && body->kind == StmtKind::Expr) {
+            auto& es = static_cast<ExprStmt&>(*body);
+            if (es.expr) {
+                ValueId caseVal = lowerExpr(*es.expr);
+                caseVal = emitCastIfNeeded(caseVal, checker_.getExprType(es.expr.get()), resultTy);
+                Instruction storeRes;
+                storeRes.opcode = Opcode::Store;
+                storeRes.op1    = resultSlotPtr;
+                storeRes.op2    = caseVal;
+                emit(storeRes);
+            }
         } else {
-            if (currentFunction_->returnType && !currentFunction_->returnType->isVoid()) {
-                Instruction ret;
-                ret.opcode = Opcode::Return;
-                ret.op1    = emitIntConstant(0, currentFunction_->returnType);
-                emit(ret);
+            lowerStmt(*body);
+        }
+    };
+
+    auto mergeBlock = currentFunction_->createBlock(nextLabel("match_merge"));
+    bool anyCaseFallsThrough = false;
+
+    if (canUseSwitch) {
+        bool synthesizedDefault = false;
+        if (!defaultBlock) {
+            defaultBlock = currentFunction_->createBlock(nextLabel("match_default"));
+            synthesizedDefault = true;
+        }
+
+        Instruction sw;
+        sw.opcode = Opcode::Switch;
+        sw.op1 = tagVal;
+        sw.label1 = defaultBlock->label;
+        sw.switchCases = std::move(switchCases);
+        emit(sw);
+
+        for (size_t i = 0; i < cases.size(); ++i) {
+            setInsertBlock(caseBlocks[i]);
+            pushScope();
+
+            std::vector<std::pair<ValueId, const sema::Type*>> pendingNonTrivial;
+            std::vector<std::string> pendingNames;
+            bindPatternVariables(cases[i].pattern, pendingNonTrivial, pendingNames);
+            registerPendingCleanups(pendingNonTrivial, pendingNames);
+            emitCaseBody(cases[i].body.get());
+
+            popScope();
+
+            if (currentBlock_ && !isCurrentBlockTerminated()) {
+                anyCaseFallsThrough = true;
+                Instruction jmp;
+                jmp.opcode = Opcode::Jump;
+                jmp.label1 = mergeBlock->label;
+                emit(jmp);
+            }
+        }
+
+        if (synthesizedDefault) {
+            setInsertBlock(defaultBlock);
+            if (anyCaseFallsThrough) {
+                Instruction jmp;
+                jmp.opcode = Opcode::Jump;
+                jmp.label1 = mergeBlock->label;
+                emit(jmp);
             } else {
-                Instruction ret;
-                ret.opcode = Opcode::Return;
-                ret.op1    = InvalidValue;
-                emit(ret);
+                if (currentFunction_->returnType && !currentFunction_->returnType->isVoid()) {
+                    Instruction ret;
+                    ret.opcode = Opcode::Return;
+                    ret.op1 = emitIntConstant(0, currentFunction_->returnType);
+                    emit(ret);
+                } else {
+                    Instruction ret;
+                    ret.opcode = Opcode::Return;
+                    ret.op1 = InvalidValue;
+                    emit(ret);
+                }
+            }
+        }
+    } else {
+        // Erase pre-allocated blocks; sequential branch chain creates case blocks in order
+        for (BasicBlock* unused : caseBlocks) {
+            auto it = std::find_if(currentFunction_->blocks.begin(), currentFunction_->blocks.end(),
+                                   [&](const std::unique_ptr<BasicBlock>& b) { return b.get() == unused; });
+            if (it != currentFunction_->blocks.end()) {
+                currentFunction_->blocks.erase(it);
+            }
+        }
+
+        for (size_t i = 0; i < cases.size(); ++i) {
+            if (!currentBlock_ || isCurrentBlockTerminated()) break;
+
+            auto& mc = cases[i];
+            const auto& pat = mc.pattern;
+            auto caseCheckPass = currentFunction_->createBlock(nextLabel("match_case"));
+            auto nextCaseBlock = currentFunction_->createBlock(nextLabel("match_next"));
+
+            if (pat.kind == MatchPatternKind::Wildcard || pat.kind == MatchPatternKind::Binding) {
+                Instruction jmp;
+                jmp.opcode = Opcode::Jump;
+                jmp.label1 = caseCheckPass->label;
+                emit(jmp);
+            } else if (pat.kind == MatchPatternKind::Variant && targetTy->isEnum()) {
+                int vIdx = targetTy->getVariantIndex(pat.variantName);
+                Instruction cmp;
+                cmp.opcode = Opcode::ICmpEq;
+                cmp.result = nextValueId();
+                cmp.op1 = tagVal;
+                cmp.op2 = emitIntConstant(vIdx, checker_.context().getI32());
+                cmp.type = checker_.context().getBool();
+                emit(cmp);
+
+                Instruction br;
+                br.opcode = Opcode::Branch;
+                br.op1 = cmp.result;
+                br.label1 = caseCheckPass->label;
+                br.label2 = nextCaseBlock->label;
+                emit(br);
+            } else if (pat.kind == MatchPatternKind::Literal && pat.literalExpr) {
+                ValueId litVal = lowerExpr(*pat.literalExpr);
+                auto litTy = checker_.getExprType(pat.literalExpr.get());
+                ValueId eqVal = emitEqualityComparison(targetVal, targetTy, litVal, litTy, false);
+
+                Instruction br;
+                br.opcode = Opcode::Branch;
+                br.op1 = eqVal;
+                br.label1 = caseCheckPass->label;
+                br.label2 = nextCaseBlock->label;
+                emit(br);
+            } else {
+                Instruction jmp;
+                jmp.opcode = Opcode::Jump;
+                jmp.label1 = nextCaseBlock->label;
+                emit(jmp);
+            }
+
+            setInsertBlock(caseCheckPass);
+            pushScope();
+
+            std::vector<std::pair<ValueId, const sema::Type*>> pendingNonTrivial;
+            std::vector<std::string> pendingNames;
+            bindPatternVariables(pat, pendingNonTrivial, pendingNames);
+
+            if (mc.guard) {
+                ValueId gVal = lowerExpr(*mc.guard);
+                auto gTy = checker_.getExprType(mc.guard.get());
+                if (gTy && !gTy->isBool()) {
+                    gVal = emitCastIfNeeded(gVal, gTy, checker_.context().getBool());
+                }
+                auto bodyBlock = currentFunction_->createBlock(nextLabel("match_guard_ok"));
+                auto guardFailBlock = currentFunction_->createBlock(nextLabel("match_guard_fail"));
+
+                Instruction brG;
+                brG.opcode = Opcode::Branch;
+                brG.op1 = gVal;
+                brG.label1 = bodyBlock->label;
+                brG.label2 = guardFailBlock->label;
+                emit(brG);
+
+                setInsertBlock(guardFailBlock);
+                Instruction jmpFail;
+                jmpFail.opcode = Opcode::Jump;
+                jmpFail.label1 = nextCaseBlock->label;
+                emit(jmpFail);
+
+                setInsertBlock(bodyBlock);
+            }
+
+            registerPendingCleanups(pendingNonTrivial, pendingNames);
+            emitCaseBody(mc.body.get());
+            popScope();
+
+            if (currentBlock_ && !isCurrentBlockTerminated()) {
+                anyCaseFallsThrough = true;
+                Instruction jmp;
+                jmp.opcode = Opcode::Jump;
+                jmp.label1 = mergeBlock->label;
+                emit(jmp);
+            }
+
+            setInsertBlock(nextCaseBlock);
+        }
+
+        // Fallthrough default block if no arm matched
+        if (currentBlock_ && !isCurrentBlockTerminated()) {
+            if (anyCaseFallsThrough) {
+                Instruction jmp;
+                jmp.opcode = Opcode::Jump;
+                jmp.label1 = mergeBlock->label;
+                emit(jmp);
+            } else {
+                if (currentFunction_->returnType && !currentFunction_->returnType->isVoid()) {
+                    Instruction ret;
+                    ret.opcode = Opcode::Return;
+                    ret.op1 = emitIntConstant(0, currentFunction_->returnType);
+                    emit(ret);
+                } else {
+                    Instruction ret;
+                    ret.opcode = Opcode::Return;
+                    ret.op1 = InvalidValue;
+                    emit(ret);
+                }
             }
         }
     }
@@ -1901,9 +3402,25 @@ void IRBuilder::lowerMatchStmt(MatchStmt& stmt) {
             currentFunction_->blocks.erase(it);
         }
         currentBlock_ = nullptr;
-    } else {
-        setInsertBlock(mergeBlock);
+        return InvalidValue;
     }
+
+    setInsertBlock(mergeBlock);
+    if (resultSlotPtr != InvalidValue) {
+        Instruction loadRes;
+        loadRes.opcode = Opcode::Load;
+        loadRes.result = nextValueId();
+        loadRes.op1    = resultSlotPtr;
+        loadRes.type   = resultTy;
+        emit(loadRes);
+        return loadRes.result;
+    }
+    return InvalidValue;
+}
+
+void IRBuilder::lowerMatchStmt(MatchStmt& stmt) {
+    if (!stmt.expr) return;
+    lowerMatchImpl(*stmt.expr, stmt.cases, nullptr);
 }
 
 void IRBuilder::lowerVarDecl(VarDeclStmt& decl) {
@@ -1917,7 +3434,9 @@ void IRBuilder::lowerVarDecl(VarDeclStmt& decl) {
     }
 
     if (decl.isArray) {
-        if (decl.initializer && decl.initializer->kind != ExprKind::ArrayInit) {
+        // Unsized slice/view variable (e.g. `int[] s = arr;`), NEVER fixed-size `int b[4] = a;`
+        if (!decl.arraySize && decl.evaluatedArraySize < 0 &&
+            decl.initializer && decl.initializer->kind != ExprKind::ArrayInit) {
             auto valId = lowerExpr(*decl.initializer);
             auto initTy = checker_.getExprType(decl.initializer.get());
             if (initTy && (initTy->isArrayView() || initTy->isArray())) {
@@ -1971,7 +3490,6 @@ void IRBuilder::lowerVarDecl(VarDeclStmt& decl) {
         if (elemTy && elemTy->isRecord() && elemTy->layoutDirective == 2 /* Scan / SoA */) {
             if (!activeRegionSlots_.empty()) {
                 // Region-backed SoA arrays are rejected in semantic analysis (v0.5.1 Option B).
-                // Do not silently emit a stack alloca.
                 return;
             }
             Instruction arrAlloc;
@@ -1982,20 +3500,129 @@ void IRBuilder::lowerVarDecl(VarDeclStmt& decl) {
             arrAlloc.strImm = elemTy->structName;
             emit(arrAlloc);
 
-            Instruction lenConst;
-            lenConst.opcode = Opcode::IConst;
-            lenConst.result = nextValueId();
-            lenConst.type   = checker_.context().getUsize();
-            lenConst.intImm = size;
-            emit(lenConst);
+            ValueId lenConst = emitIntConstant(size, checker_.context().getUsize());
 
             Binding b;
             b.ptr = arrAlloc.result;
             b.type = varTy;
-            b.arrayLenValueId = lenConst.result;
+            b.arrayLenValueId = lenConst;
             b.constantArrayLen = size;
             b.isConst = decl.isConst;
             setBinding(decl.name, std::move(b));
+
+            auto storeSoAFromPtr = [&](ValueId idxVal, ValueId srcStructPtr) {
+                for (size_t fIdx = 0; fIdx < elemTy->structFields.size(); ++fIdx) {
+                    const auto& f = elemTy->structFields[fIdx];
+                    if (f.name == "_vptr" || !f.type) continue;
+
+                    Instruction gfpSrc;
+                    gfpSrc.opcode = Opcode::GetFieldPtr;
+                    gfpSrc.result = nextValueId();
+                    gfpSrc.op1    = srcStructPtr;
+                    gfpSrc.intImm = static_cast<int64_t>(fIdx);
+                    gfpSrc.type   = f.type;
+                    gfpSrc.strImm = elemTy->structName;
+                    emit(gfpSrc);
+
+                    Instruction loadF;
+                    loadF.opcode = Opcode::Load;
+                    loadF.result = nextValueId();
+                    loadF.op1    = gfpSrc.result;
+                    loadF.type   = f.type;
+                    emit(loadF);
+
+                    Instruction soaGfp;
+                    soaGfp.opcode = Opcode::SoAGetFieldPtr;
+                    soaGfp.result = nextValueId();
+                    soaGfp.op1    = arrAlloc.result;
+                    soaGfp.op2    = idxVal;
+                    soaGfp.intImm = static_cast<int64_t>(fIdx);
+                    soaGfp.strImm = elemTy->structName;
+                    soaGfp.type   = f.type;
+                    emit(soaGfp);
+
+                    Instruction st;
+                    st.opcode = Opcode::Store;
+                    st.op1    = soaGfp.result;
+                    st.op2    = loadF.result;
+                    emit(st);
+                }
+            };
+
+            int64_t explicitCount = 0;
+            if (decl.initializer && decl.initializer->kind == ExprKind::ArrayInit) {
+                auto& aInit = static_cast<ArrayInitExpr&>(*decl.initializer);
+                explicitCount = static_cast<int64_t>(aInit.elements.size());
+                for (size_t i = 0; i < aInit.elements.size(); ++i) {
+                    ValueId idxVal = emitIntConstant(static_cast<int64_t>(i), checker_.context().getUsize());
+                    Expr* elemExpr = aInit.elements[i].get();
+                    if (elemExpr->kind == ExprKind::CompoundInit) {
+                        auto& cie = static_cast<CompoundInitExpr&>(*elemExpr);
+                        for (size_t fi = 0; fi < cie.fields.size(); ++fi) {
+                            auto& cf = cie.fields[fi];
+                            int fIdx = -1;
+                            const sema::StructFieldType* sft = nullptr;
+                            if (!cf.fieldName.empty()) {
+                                fIdx = elemTy->getFieldIndex(cf.fieldName);
+                                sft = elemTy->findField(cf.fieldName);
+                            } else {
+                                int userOffset = elemTy->isPolymorphic ? 1 : 0;
+                                fIdx = static_cast<int>(fi) + userOffset;
+                                if (fIdx < static_cast<int>(elemTy->structFields.size())) {
+                                    sft = &elemTy->structFields[fIdx];
+                                }
+                            }
+                            if (fIdx < 0 || !sft) continue;
+
+                            ValueId fVal = lowerExpr(*cf.value);
+                            fVal = emitCastIfNeeded(fVal, checker_.getExprType(cf.value.get()), sft->type);
+
+                            Instruction soaGfp;
+                            soaGfp.opcode = Opcode::SoAGetFieldPtr;
+                            soaGfp.result = nextValueId();
+                            soaGfp.op1    = arrAlloc.result;
+                            soaGfp.op2    = idxVal;
+                            soaGfp.intImm = fIdx;
+                            soaGfp.strImm = elemTy->structName;
+                            soaGfp.type   = sft->type;
+                            emit(soaGfp);
+
+                            Instruction st;
+                            st.opcode = Opcode::Store;
+                            st.op1    = soaGfp.result;
+                            st.op2    = fVal;
+                            emit(st);
+                        }
+                    } else {
+                        ValueId elemVal = lowerExpr(*elemExpr);
+                        Instruction tmpSlot;
+                        tmpSlot.opcode = Opcode::Alloca;
+                        tmpSlot.result = nextValueId();
+                        tmpSlot.type   = elemTy;
+                        emit(tmpSlot);
+
+                        Instruction stTmp;
+                        stTmp.opcode = Opcode::Store;
+                        stTmp.op1    = tmpSlot.result;
+                        stTmp.op2    = elemVal;
+                        emit(stTmp);
+
+                        storeSoAFromPtr(idxVal, tmpSlot.result);
+                    }
+                }
+            }
+            if (size > explicitCount && needsDefaultConstruction(elemTy)) {
+                Instruction defSlot;
+                defSlot.opcode = Opcode::Alloca;
+                defSlot.result = nextValueId();
+                defSlot.type   = elemTy;
+                emit(defSlot);
+                constructDefaultObject(defSlot.result, elemTy);
+                for (int64_t i = explicitCount; i < size; ++i) {
+                    ValueId idxVal = emitIntConstant(i, checker_.context().getUsize());
+                    storeSoAFromPtr(idxVal, defSlot.result);
+                }
+            }
             return;
         }
 
@@ -2003,23 +3630,22 @@ void IRBuilder::lowerVarDecl(VarDeclStmt& decl) {
         bool isRegionAlloc = !activeRegionSlots_.empty();
 
         if (isRegionAlloc) {
-            int64_t elemSize = elemTy ? elemTy->size() : 4;
+            int64_t elemSize = elemTy ? static_cast<int64_t>(elemTy->size()) : 4;
             if (size < 0 || elemSize <= 0 || size > (INT64_MAX / elemSize)) {
-                // Reject invalid or overflowing size requests
                 return;
             }
             int64_t totalBytes = size * elemSize;
+            size_t allocAlign = std::max<size_t>(16, elemTy ? elemTy->alignment() : 16);
             Instruction regAlloc;
             regAlloc.opcode = Opcode::RegionAlloc;
             regAlloc.result = nextValueId();
             regAlloc.type   = varTy;
             regAlloc.op1    = activeRegionSlots_.back();
             regAlloc.intImm = totalBytes;
-            regAlloc.strImm = "16";
+            regAlloc.strImm = std::to_string(allocAlign);
             emit(regAlloc);
             arrayBasePtr = regAlloc.result;
         } else {
-            // Allocate array with exact length
             Instruction arrAlloc;
             arrAlloc.opcode = Opcode::ArrayAlloc;
             arrAlloc.result = nextValueId();
@@ -2029,7 +3655,6 @@ void IRBuilder::lowerVarDecl(VarDeclStmt& decl) {
             arrayBasePtr = arrAlloc.result;
         }
 
-        // Save length as a constant (usize / 64-bit size_t)
         Instruction lenConst;
         lenConst.opcode = Opcode::IConst;
         lenConst.result = nextValueId();
@@ -2047,7 +3672,6 @@ void IRBuilder::lowerVarDecl(VarDeclStmt& decl) {
 
         ValueId slotId = InvalidValue;
         if (isRegionAlloc && elemTy && elemTy->hasNonTrivialDestructor() && size > 0 && !activeRegionSlots_.empty()) {
-            // Pre-reserve destructor slot BEFORE constructor execution
             Instruction reserveInst;
             reserveInst.opcode = Opcode::RegionReserveDestructor;
             reserveInst.result = nextValueId();
@@ -2071,11 +3695,10 @@ void IRBuilder::lowerVarDecl(VarDeclStmt& decl) {
                 emit(idxConst);
 
                 bool isCtorCall = (aInit.elements[i]->kind == ExprKind::Construct) ||
-                    (aInit.elements[i]->kind == ExprKind::Call && elemTy->isRecord() &&
+                    (aInit.elements[i]->kind == ExprKind::Call && elemTy && elemTy->isRecord() &&
                      static_cast<CallExpr*>(aInit.elements[i].get())->callee == elemTy->structName);
 
-                if (isCtorCall && elemTy->isRecord()) {
-                    // In-place direct construction of element
+                if (isCtorCall && elemTy && elemTy->isRecord()) {
                     Instruction gep;
                     gep.opcode = Opcode::GetArrayElemPtr;
                     gep.result = nextValueId();
@@ -2084,7 +3707,6 @@ void IRBuilder::lowerVarDecl(VarDeclStmt& decl) {
                     gep.type   = elemTy;
                     emit(gep);
 
-                    // Initialize _vptr if polymorphic
                     if (elemTy->isPolymorphic) {
                         Instruction gv;
                         gv.opcode = Opcode::GetVTablePtr;
@@ -2109,28 +3731,31 @@ void IRBuilder::lowerVarDecl(VarDeclStmt& decl) {
                         emit(st);
                     }
 
-                    size_t argCount = 0;
-                    if (aInit.elements[i]->kind == ExprKind::Construct) {
-                        argCount = static_cast<ConstructExpr&>(*aInit.elements[i]).args.size();
+                    const auto& args = (aInit.elements[i]->kind == ExprKind::Construct)
+                        ? static_cast<ConstructExpr&>(*aInit.elements[i]).args
+                        : static_cast<CallExpr&>(*aInit.elements[i]).args;
+                    const sema::ConstructorType* matchedCtor = nullptr;
+                    if (elemTy->constructors.size() == 1) {
+                        matchedCtor = &elemTy->constructors[0];
                     } else {
-                        argCount = static_cast<CallExpr&>(*aInit.elements[i]).args.size();
+                        for (const auto& ct : elemTy->constructors) {
+                            if (ct.paramTypes.size() == args.size()) {
+                                matchedCtor = &ct;
+                                break;
+                            }
+                        }
                     }
 
                     std::string ctorName = elemTy->constructors.size() == 1
                         ? (elemTy->structName + "_" + elemTy->structName)
-                        : (elemTy->structName + "_" + elemTy->structName + "_" + std::to_string(argCount));
+                        : (elemTy->structName + "_" + elemTy->structName + "_" + std::to_string(args.size()));
                     std::vector<ValueId> cargs;
-                    cargs.push_back(gep.result); // this
-                    if (aInit.elements[i]->kind == ExprKind::Construct) {
-                        auto& ce = static_cast<ConstructExpr&>(*aInit.elements[i]);
-                        for (auto& arg : ce.args) {
-                            cargs.push_back(lowerExpr(*arg));
-                        }
-                    } else {
-                        auto& callE = static_cast<CallExpr&>(*aInit.elements[i]);
-                        for (auto& arg : callE.args) {
-                            cargs.push_back(lowerExpr(*arg));
-                        }
+                    cargs.push_back(gep.result);
+                    for (size_t ai = 0; ai < args.size(); ++ai) {
+                        const sema::Type* expTy = (matchedCtor && ai < matchedCtor->paramTypes.size())
+                                                      ? matchedCtor->paramTypes[ai]
+                                                      : nullptr;
+                        cargs.push_back(lowerCallArg(*args[ai], expTy));
                     }
                     Instruction callCtor;
                     callCtor.opcode = Opcode::Call;
@@ -2145,12 +3770,110 @@ void IRBuilder::lowerVarDecl(VarDeclStmt& decl) {
 
                     Instruction store;
                     store.opcode = Opcode::ArrayStore;
-                    store.op1    = arrayBasePtr; // array
-                    store.op2    = idxConst.result; // index
-                    store.op3    = valId;           // value
+                    store.op1    = arrayBasePtr;
+                    store.op2    = idxConst.result;
+                    store.op3    = valId;
                     emit(store);
                 }
             }
+        } else if (decl.initializer) {
+            // Fixed-size array copy initialization (`int b[4] = a;` / `u8 buf[16] = "hi";`)
+            ValueId srcVal = lowerExpr(*decl.initializer);
+            auto initTy = checker_.getExprType(decl.initializer.get());
+            srcVal = ensureArrayView(srcVal, initTy);
+
+            Instruction dstView;
+            dstView.opcode = Opcode::MakeView;
+            dstView.result = nextValueId();
+            dstView.op1    = arrayBasePtr;
+            dstView.op2    = lenConst.result;
+            dstView.type   = checker_.context().getArrayView(elemTy);
+            emit(dstView);
+
+            if (size > 0 && (!elemTy || !elemTy->hasNonTrivialDestructor())) {
+                Instruction zeroSet;
+                zeroSet.opcode = Opcode::MemSet;
+                zeroSet.type   = elemTy ? elemTy : checker_.context().getU8();
+                zeroSet.callArgs = {
+                    dstView.result,
+                    emitIntConstant(0, checker_.context().getI64()),
+                    emitIntConstant(0, checker_.context().getU8()),
+                    emitIntConstant(size, checker_.context().getI64())
+                };
+                emit(zeroSet);
+            }
+
+            if (size > 0) {
+                Instruction getSrcLen;
+                getSrcLen.opcode = Opcode::GetLen;
+                getSrcLen.result = nextValueId();
+                getSrcLen.op1    = srcVal;
+                getSrcLen.type   = checker_.context().getUsize();
+                emit(getSrcLen);
+
+                ValueId maxCopy = emitIntConstant(size, checker_.context().getUsize());
+                Instruction ltCmp;
+                ltCmp.opcode = Opcode::ICmpULt;
+                ltCmp.result = nextValueId();
+                ltCmp.op1    = getSrcLen.result;
+                ltCmp.op2    = maxCopy;
+                ltCmp.type   = checker_.context().getBool();
+                emit(ltCmp);
+
+                Instruction cntSlot;
+                cntSlot.opcode = Opcode::Alloca;
+                cntSlot.result = nextValueId();
+                cntSlot.type   = checker_.context().getUsize();
+                emit(cntSlot);
+
+                auto useSrcLenBlk = currentFunction_->createBlock(nextLabel("arr_copy_srclen"));
+                auto useDstLenBlk = currentFunction_->createBlock(nextLabel("arr_copy_dstlen"));
+                auto copyContBlk  = currentFunction_->createBlock(nextLabel("arr_copy_do"));
+
+                Instruction brLen;
+                brLen.opcode = Opcode::Branch;
+                brLen.op1    = ltCmp.result;
+                brLen.label1 = useSrcLenBlk->label;
+                brLen.label2 = useDstLenBlk->label;
+                emit(brLen);
+
+                setInsertBlock(useSrcLenBlk);
+                Instruction stSrcLen;
+                stSrcLen.opcode = Opcode::Store;
+                stSrcLen.op1    = cntSlot.result;
+                stSrcLen.op2    = getSrcLen.result;
+                emit(stSrcLen);
+                Instruction j1; j1.opcode = Opcode::Jump; j1.label1 = copyContBlk->label; emit(j1);
+
+                setInsertBlock(useDstLenBlk);
+                Instruction stDstLen;
+                stDstLen.opcode = Opcode::Store;
+                stDstLen.op1    = cntSlot.result;
+                stDstLen.op2    = maxCopy;
+                emit(stDstLen);
+                Instruction j2; j2.opcode = Opcode::Jump; j2.label1 = copyContBlk->label; emit(j2);
+
+                setInsertBlock(copyContBlk);
+                Instruction copyLen;
+                copyLen.opcode = Opcode::Load;
+                copyLen.result = nextValueId();
+                copyLen.op1    = cntSlot.result;
+                copyLen.type   = checker_.context().getUsize();
+                emit(copyLen);
+
+                Instruction mc;
+                mc.opcode = Opcode::MemCopy;
+                mc.type   = elemTy ? elemTy : checker_.context().getU8();
+                mc.callArgs = {
+                    dstView.result,
+                    emitIntConstant(0, checker_.context().getI64()),
+                    srcVal,
+                    emitIntConstant(0, checker_.context().getI64()),
+                    copyLen.result
+                };
+                emit(mc);
+            }
+            explicitCount = size;
         }
 
         // Construct remaining elements in declaration order using default construction semantics
@@ -2159,16 +3882,18 @@ void IRBuilder::lowerVarDecl(VarDeclStmt& decl) {
         }
 
         if (isRegionAlloc && elemTy && elemTy->hasNonTrivialDestructor() && size > 0 && !activeRegionSlots_.empty()) {
+            ensureDestructor(elemTy);
             Instruction actInst;
             actInst.opcode = Opcode::RegionActivateDestructor;
             actInst.op1    = activeRegionSlots_.back();
             actInst.op2    = slotId;
             actInst.op3    = arrayBasePtr;
-            actInst.strImm = elemTy->structName + "_destructor";
+            actInst.strImm = elemTy->destructorName();
             actInst.intImm = size;
-            actInst.intImm2 = elemTy->size();
+            actInst.intImm2 = static_cast<int64_t>(elemTy->size());
             emit(actInst);
         } else if (!isRegionAlloc && elemTy && elemTy->hasNonTrivialDestructor() && size > 0 && !cleanupScopes_.empty()) {
+            ensureDestructor(elemTy);
             for (int64_t i = 0; i < size; ++i) {
                 Instruction idxConst;
                 idxConst.opcode = Opcode::IConst;
@@ -2286,12 +4011,13 @@ void IRBuilder::lowerVarDecl(VarDeclStmt& decl) {
 
         Instruction allocaInst;
         if (isRegionAlloc) {
+            size_t allocAlign = std::max<size_t>(16, varTy->alignment());
             allocaInst.opcode = Opcode::RegionAlloc;
             allocaInst.result = nextValueId();
             allocaInst.type   = varTy;
             allocaInst.op1    = activeRegionSlots_.back();
-            allocaInst.intImm = varTy->size();
-            allocaInst.strImm = "16";
+            allocaInst.intImm = static_cast<int64_t>(varTy->size());
+            allocaInst.strImm = std::to_string(allocAlign);
             emit(allocaInst);
         } else {
             allocaInst.opcode = Opcode::Alloca;
@@ -2305,17 +4031,6 @@ void IRBuilder::lowerVarDecl(VarDeclStmt& decl) {
         b.type = varTy;
         b.isConst = decl.isConst;
         setBinding(decl.name, std::move(b));
-
-        ValueId slotId = InvalidValue;
-        if (isRegionAlloc && varTy->hasNonTrivialDestructor() && !activeRegionSlots_.empty()) {
-            Instruction reserveInst;
-            reserveInst.opcode = Opcode::RegionReserveDestructor;
-            reserveInst.result = nextValueId();
-            reserveInst.type   = checker_.context().getReference(checker_.context().getI8());
-            reserveInst.op1    = activeRegionSlots_.back();
-            emit(reserveInst);
-            slotId = reserveInst.result;
-        }
 
         // If polymorphic and no constructor call, initialize _vptr
         if (varTy->isPolymorphic && (!decl.initializer || decl.initializer->kind != ExprKind::Construct)) {
@@ -2345,13 +4060,27 @@ void IRBuilder::lowerVarDecl(VarDeclStmt& decl) {
         if (decl.initializer) {
             if (decl.initializer->kind == ExprKind::Construct) {
                 auto& ce = static_cast<ConstructExpr&>(*decl.initializer);
+                const sema::ConstructorType* matchedCtor = nullptr;
+                if (varTy->constructors.size() == 1) {
+                    matchedCtor = &varTy->constructors[0];
+                } else {
+                    for (const auto& ct : varTy->constructors) {
+                        if (ct.paramTypes.size() == ce.args.size()) {
+                            matchedCtor = &ct;
+                            break;
+                        }
+                    }
+                }
                 std::string ctorName = varTy->constructors.size() == 1
                     ? (varTy->structName + "_" + varTy->structName)
                     : (varTy->structName + "_" + varTy->structName + "_" + std::to_string(ce.args.size()));
                 std::vector<ValueId> cargs;
                 cargs.push_back(allocaInst.result); // this
-                for (auto& arg : ce.args) {
-                    cargs.push_back(lowerExpr(*arg));
+                for (size_t i = 0; i < ce.args.size(); ++i) {
+                    const sema::Type* expTy = (matchedCtor && i < matchedCtor->paramTypes.size())
+                                                  ? matchedCtor->paramTypes[i]
+                                                  : nullptr;
+                    cargs.push_back(lowerCallArg(*ce.args[i], expTy));
                 }
                 Instruction callCtor;
                 callCtor.opcode = Opcode::Call;
@@ -2432,62 +4161,44 @@ void IRBuilder::lowerVarDecl(VarDeclStmt& decl) {
             constructDefaultObject(allocaInst.result, varTy);
         }
 
-        ValueId dropFlagPtr = InvalidValue;
-        if (!isRegionAlloc && varTy->hasNonTrivialDestructor()) {
+        if (varTy->hasNonTrivialDestructor()) {
             ensureDestructor(varTy);
-            Instruction dfAlloca;
-            dfAlloca.opcode = Opcode::Alloca;
-            dfAlloca.result = nextValueId();
-            dfAlloca.type   = checker_.context().getBool();
-            emit(dfAlloca);
-            dropFlagPtr = dfAlloca.result;
-
-            Instruction iconst1;
-            iconst1.opcode = Opcode::IConst;
-            iconst1.result = nextValueId();
-            iconst1.type   = checker_.context().getBool();
-            iconst1.intImm = 1;
-            emit(iconst1);
-
-            Instruction dfStore;
-            dfStore.opcode = Opcode::Store;
-            dfStore.op1    = dropFlagPtr;
-            dfStore.op2    = iconst1.result;
-            emit(dfStore);
-
-            varDropFlags_[decl.name] = dropFlagPtr;
-        }
-
-        // RAII cleanup registration
-        if (!isRegionAlloc && varTy->hasNonTrivialDestructor() && !cleanupScopes_.empty()) {
-            cleanupScopes_.back().push_back(CleanupItem{
-                .kind = CleanupKind::Destructor,
-                .ptr = allocaInst.result,
-                .type = varTy,
-                .varName = decl.name,
-                .dropFlag = dropFlagPtr,
-            });
-        } else if (isRegionAlloc && varTy->hasNonTrivialDestructor() && !activeRegionSlots_.empty()) {
-            Instruction actInst;
-            actInst.opcode = Opcode::RegionActivateDestructor;
-            actInst.op1 = activeRegionSlots_.back();
-            actInst.op2 = slotId;
-            actInst.op3 = allocaInst.result;
-            actInst.strImm = varTy->structName + "_destructor";
-            actInst.intImm = 1;
-            actInst.intImm2 = varTy->size();
-            emit(actInst);
+            ValueId dropFlagPtr = createDropFlag(true);
+            if (Binding* bound = lookupBindingMut(decl.name)) {
+                bound->dropFlag = dropFlagPtr;
+            }
+            if (!cleanupScopes_.empty()) {
+                cleanupScopes_.back().push_back(CleanupItem{
+                    .kind = CleanupKind::Destructor,
+                    .ptr = allocaInst.result,
+                    .type = varTy,
+                    .varName = decl.name,
+                    .dropFlag = dropFlagPtr,
+                });
+            }
         }
         return;
     }
 
     // Enum / Tagged Union variable
     if (varTy && varTy->isEnum()) {
+        bool isRegionAlloc = !activeRegionSlots_.empty();
         Instruction allocaInst;
-        allocaInst.opcode = Opcode::Alloca;
-        allocaInst.result = nextValueId();
-        allocaInst.type   = varTy;
-        emit(allocaInst);
+        if (isRegionAlloc) {
+            size_t allocAlign = std::max<size_t>(16, varTy->alignment());
+            allocaInst.opcode = Opcode::RegionAlloc;
+            allocaInst.result = nextValueId();
+            allocaInst.type   = varTy;
+            allocaInst.op1    = activeRegionSlots_.back();
+            allocaInst.intImm = static_cast<int64_t>(varTy->size());
+            allocaInst.strImm = std::to_string(allocAlign);
+            emit(allocaInst);
+        } else {
+            allocaInst.opcode = Opcode::Alloca;
+            allocaInst.result = nextValueId();
+            allocaInst.type   = varTy;
+            emit(allocaInst);
+        }
 
         Binding b;
         b.ptr = allocaInst.result;
@@ -2509,28 +4220,10 @@ void IRBuilder::lowerVarDecl(VarDeclStmt& decl) {
 
         if (varTy->hasNonTrivialDestructor()) {
             ensureDestructor(varTy);
-            Instruction dfAlloca;
-            dfAlloca.opcode = Opcode::Alloca;
-            dfAlloca.result = nextValueId();
-            dfAlloca.type   = checker_.context().getBool();
-            emit(dfAlloca);
-            ValueId dropFlagPtr = dfAlloca.result;
-
-            Instruction iconst1;
-            iconst1.opcode = Opcode::IConst;
-            iconst1.result = nextValueId();
-            iconst1.type   = checker_.context().getBool();
-            iconst1.intImm = 1;
-            emit(iconst1);
-
-            Instruction dfStore;
-            dfStore.opcode = Opcode::Store;
-            dfStore.op1    = dropFlagPtr;
-            dfStore.op2    = iconst1.result;
-            emit(dfStore);
-
-            varDropFlags_[decl.name] = dropFlagPtr;
-
+            ValueId dropFlagPtr = createDropFlag(true);
+            if (Binding* bound = lookupBindingMut(decl.name)) {
+                bound->dropFlag = dropFlagPtr;
+            }
             if (!cleanupScopes_.empty()) {
                 cleanupScopes_.back().push_back(CleanupItem{
                     .kind = CleanupKind::Destructor,
@@ -2540,6 +4233,46 @@ void IRBuilder::lowerVarDecl(VarDeclStmt& decl) {
                     .dropFlag = dropFlagPtr,
                 });
             }
+        }
+        return;
+    }
+
+    // Task<T> async handle variable (scope-exit RAII cleanup)
+    if (varTy && varTy->isTask()) {
+        Instruction allocaInst;
+        allocaInst.opcode = Opcode::Alloca;
+        allocaInst.result = nextValueId();
+        allocaInst.type   = varTy;
+        emit(allocaInst);
+
+        if (decl.initializer) {
+            auto valId = lowerExpr(*decl.initializer);
+            auto initTy = checker_.getExprType(decl.initializer.get());
+            valId = emitCastIfNeeded(valId, initTy, varTy);
+
+            Instruction storeInst;
+            storeInst.opcode = Opcode::Store;
+            storeInst.op1    = allocaInst.result;
+            storeInst.op2    = valId;
+            emit(storeInst);
+        }
+
+        ValueId dropFlagPtr = createDropFlag(decl.initializer != nullptr);
+        Binding b;
+        b.ptr = allocaInst.result;
+        b.type = varTy;
+        b.isConst = decl.isConst;
+        b.dropFlag = dropFlagPtr;
+        setBinding(decl.name, std::move(b));
+
+        if (!cleanupScopes_.empty()) {
+            cleanupScopes_.back().push_back(CleanupItem{
+                .kind = CleanupKind::TaskFree,
+                .ptr = allocaInst.result,
+                .type = varTy,
+                .varName = decl.name,
+                .dropFlag = dropFlagPtr,
+            });
         }
         return;
     }
@@ -2577,11 +4310,18 @@ void IRBuilder::lowerDestructureVarDecl(DestructureVarDeclStmt& stmt) {
     if (tupTy && tupTy->isReference()) tupTy = tupTy->elementType;
     if (!tupTy || !tupTy->isTuple()) return;
 
+    if (stmt.initializer->kind == ExprKind::Identifier) {
+        const auto& id = static_cast<const IdentifierExpr&>(*stmt.initializer);
+        markVariableMoved(id.name);
+    }
+
     const auto* elemTys = checker_.getDestructureTypes(&stmt);
 
     for (size_t i = 0; i < stmt.names.size(); ++i) {
-        const auto* elemTy = (elemTys && i < elemTys->size()) ? (*elemTys)[i] : ((i < tupTy->tupleElements.size()) ? tupTy->tupleElements[i] : nullptr);
+        const sema::Type* fieldTy = (i < tupTy->tupleElements.size()) ? tupTy->tupleElements[i] : nullptr;
+        const auto* elemTy = (elemTys && i < elemTys->size()) ? (*elemTys)[i] : fieldTy;
         if (!elemTy) continue;
+        if (!fieldTy) fieldTy = elemTy;
 
         Instruction allocaInst;
         allocaInst.opcode = Opcode::Alloca;
@@ -2594,27 +4334,49 @@ void IRBuilder::lowerDestructureVarDecl(DestructureVarDeclStmt& stmt) {
         gfp.result = nextValueId();
         gfp.op1    = tupPtr;
         gfp.intImm = static_cast<int64_t>(i);
-        gfp.type   = elemTy;
+        gfp.type   = fieldTy;
         emit(gfp);
 
         Instruction loadElem;
         loadElem.opcode = Opcode::Load;
         loadElem.result = nextValueId();
         loadElem.op1    = gfp.result;
-        loadElem.type   = elemTy;
+        loadElem.type   = fieldTy;
         emit(loadElem);
+
+        ValueId castedVal = emitCastIfNeeded(loadElem.result, fieldTy, elemTy);
 
         Instruction storeElem;
         storeElem.opcode = Opcode::Store;
         storeElem.op1    = allocaInst.result;
-        storeElem.op2    = loadElem.result;
+        storeElem.op2    = castedVal;
         emit(storeElem);
 
-        Binding b;
-        b.ptr = allocaInst.result;
-        b.type = elemTy;
-        b.isConst = stmt.isConst;
-        setBinding(stmt.names[i], std::move(b));
+        const std::string& bindName = stmt.names[i];
+        bool needsCleanup = elemTy->hasNonTrivialDestructor() || elemTy->isTask();
+        ValueId dropFlagPtr = InvalidValue;
+        if (needsCleanup) {
+            ensureDestructor(elemTy);
+            dropFlagPtr = (bindName != "_" && !bindName.empty()) ? createDropFlag(true) : InvalidValue;
+            if (!cleanupScopes_.empty()) {
+                cleanupScopes_.back().push_back(CleanupItem{
+                    .kind = elemTy->isTask() ? CleanupKind::TaskFree : CleanupKind::Destructor,
+                    .ptr = allocaInst.result,
+                    .type = elemTy,
+                    .varName = (bindName != "_") ? bindName : std::string{},
+                    .dropFlag = dropFlagPtr,
+                });
+            }
+        }
+
+        if (!bindName.empty() && bindName != "_") {
+            Binding b;
+            b.ptr = allocaInst.result;
+            b.type = elemTy;
+            b.isConst = stmt.isConst;
+            b.dropFlag = dropFlagPtr;
+            setBinding(bindName, std::move(b));
+        }
     }
 }
 
@@ -2844,8 +4606,9 @@ void IRBuilder::lowerFor(ForStmt& stmt) {
 
     // Body
     setInsertBlock(bodyBlock);
-    loopStack_.push_back(LoopTarget{exitBlock->label, incBlock->label, cleanupScopes_.size()});
+    loopStack_.push_back(LoopTarget{exitBlock->label, incBlock->label, cleanupScopes_.size(), false});
     lowerStmt(*stmt.body);
+    bool bodyHasBreak = loopStack_.back().hasBreak;
     loopStack_.pop_back();
 
     if (currentBlock_ && !isCurrentBlockTerminated()) {
@@ -2869,6 +4632,17 @@ void IRBuilder::lowerFor(ForStmt& stmt) {
         toCond.interleaveCount = stmt.interleaveCount;
         toCond.vectorizeEnable = stmt.vectorizeEnable;
         emit(toCond);
+    }
+
+    if (!stmt.condition && !bodyHasBreak) {
+        auto it = std::find_if(currentFunction_->blocks.begin(), currentFunction_->blocks.end(),
+                               [&](const std::unique_ptr<BasicBlock>& b) { return b.get() == exitBlock; });
+        if (it != currentFunction_->blocks.end()) {
+            currentFunction_->blocks.erase(it);
+        }
+        currentBlock_ = nullptr;
+        popScope();
+        return;
     }
 
     setInsertBlock(exitBlock);
@@ -2903,8 +4677,14 @@ static void collectReferencedIdentifiers(const ast::Expr& expr,
             if (a.value) collectReferencedIdentifiers(*a.value, ids);
             break;
         }
+        case ast::ExprKind::This: {
+            ids.insert("__tamarin_uses_this");
+            break;
+        }
         case ast::ExprKind::Call: {
             auto& c = static_cast<const ast::CallExpr&>(expr);
+            if (!c.callee.empty()) ids.insert(c.callee);
+            if (c.calleeExpr) collectReferencedIdentifiers(*c.calleeExpr, ids);
             for (const auto& arg : c.args) {
                 if (arg) collectReferencedIdentifiers(*arg, ids);
             }
@@ -2969,6 +4749,42 @@ static void collectReferencedIdentifiers(const ast::Expr& expr,
             if (tr.operand) collectReferencedIdentifiers(*tr.operand, ids);
             break;
         }
+        case ast::ExprKind::Ternary: {
+            auto& t = static_cast<const ast::TernaryExpr&>(expr);
+            if (t.condition) collectReferencedIdentifiers(*t.condition, ids);
+            if (t.thenExpr) collectReferencedIdentifiers(*t.thenExpr, ids);
+            if (t.elseExpr) collectReferencedIdentifiers(*t.elseExpr, ids);
+            break;
+        }
+        case ast::ExprKind::Tuple: {
+            auto& tup = static_cast<const ast::TupleExpr&>(expr);
+            for (const auto& el : tup.elements) {
+                if (el) collectReferencedIdentifiers(*el, ids);
+            }
+            break;
+        }
+        case ast::ExprKind::TupleIndex: {
+            auto& ti = static_cast<const ast::TupleIndexExpr&>(expr);
+            if (ti.tuple) collectReferencedIdentifiers(*ti.tuple, ids);
+            break;
+        }
+        case ast::ExprKind::Range: {
+            auto& r = static_cast<const ast::RangeExpr&>(expr);
+            if (r.start) collectReferencedIdentifiers(*r.start, ids);
+            if (r.end) collectReferencedIdentifiers(*r.end, ids);
+            break;
+        }
+        case ast::ExprKind::Await: {
+            auto& aw = static_cast<const ast::AwaitExpr&>(expr);
+            if (aw.operand) collectReferencedIdentifiers(*aw.operand, ids);
+            break;
+        }
+        case ast::ExprKind::Lambda: {
+            auto& lam = static_cast<const ast::LambdaExpr&>(expr);
+            if (lam.exprBody) collectReferencedIdentifiers(*lam.exprBody, ids);
+            if (lam.blockBody) collectReferencedIdentifiers(*lam.blockBody, ids);
+            break;
+        }
         default:
             break;
     }
@@ -3013,6 +4829,22 @@ static void collectReferencedIdentifiers(const ast::Stmt& stmt,
         case ast::StmtKind::VarDecl: {
             auto& v = static_cast<const ast::VarDeclStmt&>(stmt);
             if (v.initializer) collectReferencedIdentifiers(*v.initializer, ids);
+            break;
+        }
+        case ast::StmtKind::DestructureVarDecl: {
+            auto& dv = static_cast<const ast::DestructureVarDeclStmt&>(stmt);
+            if (dv.initializer) collectReferencedIdentifiers(*dv.initializer, ids);
+            break;
+        }
+        case ast::StmtKind::Switch: {
+            auto& sw = static_cast<const ast::SwitchStmt&>(stmt);
+            if (sw.condition) collectReferencedIdentifiers(*sw.condition, ids);
+            for (const auto& cc : sw.cases) {
+                if (cc.value) collectReferencedIdentifiers(*cc.value, ids);
+                for (const auto& s : cc.body) {
+                    if (s) collectReferencedIdentifiers(*s, ids);
+                }
+            }
             break;
         }
         case ast::StmtKind::Return: {
@@ -3074,10 +4906,12 @@ static void collectReferencedIdentifiers(const ast::Stmt& stmt,
 void IRBuilder::lowerParallelFor(ParallelForStmt& stmt) {
     if (!currentBlock_ || isCurrentBlockTerminated()) return;
 
-    // 1. Identify induction variable and loop range
+    auto i64Ty = checker_.context().getI64();
+
+    // 1. Identify induction variable and loop start
     std::string indVarName = "i";
     const sema::Type* indVarType = checker_.context().getI32();
-    ValueId startVal = emitIntConstant(0, checker_.context().getI64());
+    ValueId startVal = emitIntConstant(0, i64Ty);
     if (stmt.init) {
         if (stmt.init->kind == StmtKind::VarDecl) {
             auto& vd = static_cast<VarDeclStmt&>(*stmt.init);
@@ -3087,43 +4921,306 @@ void IRBuilder::lowerParallelFor(ParallelForStmt& stmt) {
             }
             if (vd.initializer) {
                 startVal = lowerExpr(*vd.initializer);
-                startVal = emitCastIfNeeded(startVal, checker_.getExprType(vd.initializer.get()), checker_.context().getI64());
+                startVal = emitCastIfNeeded(startVal, checker_.getExprType(vd.initializer.get()), i64Ty);
             }
         } else if (stmt.init->kind == StmtKind::Expr) {
             auto& es = static_cast<ExprStmt&>(*stmt.init);
-            if (es.expr) {
+            if (es.expr && es.expr->kind == ExprKind::Assign) {
+                auto& ae = static_cast<AssignExpr&>(*es.expr);
+                if (ae.target && ae.target->kind == ExprKind::Identifier) {
+                    indVarName = static_cast<IdentifierExpr&>(*ae.target).name;
+                    if (const auto* b = lookupBinding(indVarName); b && b->type) {
+                        indVarType = b->type;
+                    }
+                }
+                if (ae.value) {
+                    startVal = lowerExpr(*ae.value);
+                    startVal = emitCastIfNeeded(startVal, checker_.getExprType(ae.value.get()), i64Ty);
+                }
+            } else if (es.expr) {
                 startVal = lowerExpr(*es.expr);
-                startVal = emitCastIfNeeded(startVal, checker_.getExprType(es.expr.get()), checker_.context().getI64());
+                startVal = emitCastIfNeeded(startVal, checker_.getExprType(es.expr.get()), i64Ty);
             }
         }
     }
 
-    ValueId endVal = emitIntConstant(0, checker_.context().getI64());
+    ValueId endVal = emitIntConstant(0, i64Ty);
+    bool isDescendingCond = false;
     if (stmt.condition) {
         if (stmt.condition->kind == ExprKind::Binary) {
             auto& bin = static_cast<BinaryExpr&>(*stmt.condition);
             endVal = lowerExpr(*bin.rhs);
-            endVal = emitCastIfNeeded(endVal, checker_.getExprType(bin.rhs.get()), checker_.context().getI64());
+            endVal = emitCastIfNeeded(endVal, checker_.getExprType(bin.rhs.get()), i64Ty);
             if (bin.op == BinaryOp::LtEq) {
                 Instruction addOne;
                 addOne.opcode = Opcode::Add;
                 addOne.result = nextValueId();
                 addOne.op1    = endVal;
-                addOne.op2    = emitIntConstant(1, checker_.context().getI64());
-                addOne.type   = checker_.context().getI64();
+                addOne.op2    = emitIntConstant(1, i64Ty);
+                addOne.type   = i64Ty;
                 emit(addOne);
                 endVal = addOne.result;
+            } else if (bin.op == BinaryOp::Gt) {
+                isDescendingCond = true;
+            } else if (bin.op == BinaryOp::GtEq) {
+                isDescendingCond = true;
+                Instruction subOne;
+                subOne.opcode = Opcode::Sub;
+                subOne.result = nextValueId();
+                subOne.op1    = endVal;
+                subOne.op2    = emitIntConstant(1, i64Ty);
+                subOne.type   = i64Ty;
+                emit(subOne);
+                endVal = subOne.result;
             }
         } else {
             endVal = lowerExpr(*stmt.condition);
-            endVal = emitCastIfNeeded(endVal, checker_.getExprType(stmt.condition.get()), checker_.context().getI64());
+            endVal = emitCastIfNeeded(endVal, checker_.getExprType(stmt.condition.get()), i64Ty);
         }
     }
 
-    ValueId grainVal = emitIntConstant(0, checker_.context().getI64());
+    // Extract step increment
+    bool hasConstStep = true;
+    int64_t constStep = 1;
+    ValueId stepVal = InvalidValue;
+    if (stmt.increment) {
+        if (stmt.increment->kind == ExprKind::Unary) {
+            auto& un = static_cast<UnaryExpr&>(*stmt.increment);
+            if (un.op == UnaryOp::PreDec || un.op == UnaryOp::PostDec) {
+                constStep = -1;
+            } else {
+                constStep = 1;
+            }
+        } else if (stmt.increment->kind == ExprKind::Assign) {
+            auto& ae = static_cast<AssignExpr&>(*stmt.increment);
+            auto negateStep = [&](ValueId v) -> ValueId {
+                Instruction neg;
+                neg.opcode = Opcode::Sub;
+                neg.result = nextValueId();
+                neg.op1    = emitIntConstant(0, i64Ty);
+                neg.op2    = v;
+                neg.type   = i64Ty;
+                emit(neg);
+                return neg.result;
+            };
+            if (ae.op == AssignOp::AddAssign && ae.value) {
+                auto eval = checker_.evalIntConstExpr(*ae.value);
+                if (eval.isConst && !eval.overflow && !eval.divByZero) {
+                    constStep = eval.value;
+                } else {
+                    hasConstStep = false;
+                    ValueId v = lowerExpr(*ae.value);
+                    stepVal = emitCastIfNeeded(v, checker_.getExprType(ae.value.get()), i64Ty);
+                }
+            } else if (ae.op == AssignOp::SubAssign && ae.value) {
+                auto eval = checker_.evalIntConstExpr(*ae.value);
+                if (eval.isConst && !eval.overflow && !eval.divByZero) {
+                    constStep = -eval.value;
+                } else {
+                    hasConstStep = false;
+                    ValueId v = lowerExpr(*ae.value);
+                    v = emitCastIfNeeded(v, checker_.getExprType(ae.value.get()), i64Ty);
+                    stepVal = negateStep(v);
+                }
+            } else if (ae.op == AssignOp::Assign && ae.value && ae.value->kind == ExprKind::Binary) {
+                auto& b = static_cast<BinaryExpr&>(*ae.value);
+                const Expr* stepExpr = nullptr;
+                bool negate = false;
+                if (b.op == BinaryOp::Add) {
+                    if (b.lhs && b.lhs->kind == ExprKind::Identifier &&
+                        static_cast<IdentifierExpr&>(*b.lhs).name == indVarName) {
+                        stepExpr = b.rhs.get();
+                    } else if (b.rhs && b.rhs->kind == ExprKind::Identifier &&
+                               static_cast<IdentifierExpr&>(*b.rhs).name == indVarName) {
+                        stepExpr = b.lhs.get();
+                    }
+                } else if (b.op == BinaryOp::Sub && b.lhs && b.lhs->kind == ExprKind::Identifier &&
+                           static_cast<IdentifierExpr&>(*b.lhs).name == indVarName) {
+                    stepExpr = b.rhs.get();
+                    negate = true;
+                }
+                if (stepExpr) {
+                    auto eval = checker_.evalIntConstExpr(*stepExpr);
+                    if (eval.isConst && !eval.overflow && !eval.divByZero) {
+                        constStep = negate ? -eval.value : eval.value;
+                    } else {
+                        hasConstStep = false;
+                        ValueId v = lowerExpr(*const_cast<Expr*>(stepExpr));
+                        v = emitCastIfNeeded(v, checker_.getExprType(stepExpr), i64Ty);
+                        stepVal = negate ? negateStep(v) : v;
+                    }
+                }
+            }
+        }
+    }
+    if (hasConstStep) {
+        stepVal = emitIntConstant(constStep, i64Ty);
+    }
+
+    const bool useDirectCanonical = (hasConstStep && constStep == 1 && !isDescendingCond);
+    ValueId pforStartVal = startVal;
+    ValueId pforEndVal = endVal;
+    ValueId origStartSlot = InvalidValue;
+    ValueId origStepSlot = InvalidValue;
+
+    if (!useDirectCanonical) {
+        // Normalize iteration space to [0, tripCount) and reconstruct indVar = start + k * step
+        Instruction sSlot;
+        sSlot.opcode = Opcode::Alloca;
+        sSlot.result = nextValueId();
+        sSlot.type   = i64Ty;
+        emit(sSlot);
+        origStartSlot = sSlot.result;
+
+        Instruction stStart;
+        stStart.opcode = Opcode::Store;
+        stStart.op1    = origStartSlot;
+        stStart.op2    = startVal;
+        emit(stStart);
+
+        Instruction stSlot;
+        stSlot.opcode = Opcode::Alloca;
+        stSlot.result = nextValueId();
+        stSlot.type   = i64Ty;
+        emit(stSlot);
+        origStepSlot = stSlot.result;
+
+        Instruction stStep;
+        stStep.opcode = Opcode::Store;
+        stStep.op1    = origStepSlot;
+        stStep.op2    = stepVal;
+        emit(stStep);
+
+        bool descending = isDescendingCond || (hasConstStep && constStep < 0);
+        Instruction tripSlot;
+        tripSlot.opcode = Opcode::Alloca;
+        tripSlot.result = nextValueId();
+        tripSlot.type   = i64Ty;
+        emit(tripSlot);
+
+        Instruction stZero;
+        stZero.opcode = Opcode::Store;
+        stZero.op1    = tripSlot.result;
+        stZero.op2    = emitIntConstant(0, i64Ty);
+        emit(stZero);
+
+        ValueId diffVal = InvalidValue;
+        ValueId absStep = stepVal;
+        if (descending) {
+            Instruction diff;
+            diff.opcode = Opcode::Sub;
+            diff.result = nextValueId();
+            diff.op1    = startVal;
+            diff.op2    = endVal;
+            diff.type   = i64Ty;
+            emit(diff);
+            diffVal = diff.result;
+
+            Instruction negS;
+            negS.opcode = Opcode::Sub;
+            negS.result = nextValueId();
+            negS.op1    = emitIntConstant(0, i64Ty);
+            negS.op2    = stepVal;
+            negS.type   = i64Ty;
+            emit(negS);
+            absStep = negS.result;
+        } else {
+            Instruction diff;
+            diff.opcode = Opcode::Sub;
+            diff.result = nextValueId();
+            diff.op1    = endVal;
+            diff.op2    = startVal;
+            diff.type   = i64Ty;
+            emit(diff);
+            diffVal = diff.result;
+        }
+
+        Instruction cmpPos;
+        cmpPos.opcode = Opcode::ICmpSGt;
+        cmpPos.result = nextValueId();
+        cmpPos.op1    = diffVal;
+        cmpPos.op2    = emitIntConstant(0, i64Ty);
+        cmpPos.type   = checker_.context().getBool();
+        emit(cmpPos);
+
+        Instruction stepPos;
+        stepPos.opcode = Opcode::ICmpSGt;
+        stepPos.result = nextValueId();
+        stepPos.op1    = absStep;
+        stepPos.op2    = emitIntConstant(0, i64Ty);
+        stepPos.type   = checker_.context().getBool();
+        emit(stepPos);
+
+        Instruction bothOk;
+        bothOk.opcode = Opcode::And;
+        bothOk.result = nextValueId();
+        bothOk.op1    = cmpPos.result;
+        bothOk.op2    = stepPos.result;
+        bothOk.type   = checker_.context().getBool();
+        emit(bothOk);
+
+        auto tripCalcBlk = currentFunction_->createBlock(nextLabel("pfor_trip_calc"));
+        auto tripDoneBlk = currentFunction_->createBlock(nextLabel("pfor_trip_done"));
+
+        Instruction brTrip;
+        brTrip.opcode = Opcode::Branch;
+        brTrip.op1    = bothOk.result;
+        brTrip.label1 = tripCalcBlk->label;
+        brTrip.label2 = tripDoneBlk->label;
+        emit(brTrip);
+
+        setInsertBlock(tripCalcBlk);
+        Instruction addStepMinus1;
+        addStepMinus1.opcode = Opcode::Add;
+        addStepMinus1.result = nextValueId();
+        addStepMinus1.op1    = diffVal;
+        addStepMinus1.op2    = absStep;
+        addStepMinus1.type   = i64Ty;
+        emit(addStepMinus1);
+
+        Instruction subOne;
+        subOne.opcode = Opcode::Sub;
+        subOne.result = nextValueId();
+        subOne.op1    = addStepMinus1.result;
+        subOne.op2    = emitIntConstant(1, i64Ty);
+        subOne.type   = i64Ty;
+        emit(subOne);
+
+        Instruction divTrip;
+        divTrip.opcode = Opcode::SDiv;
+        divTrip.result = nextValueId();
+        divTrip.op1    = subOne.result;
+        divTrip.op2    = absStep;
+        divTrip.type   = i64Ty;
+        emit(divTrip);
+
+        Instruction stTrip;
+        stTrip.opcode = Opcode::Store;
+        stTrip.op1    = tripSlot.result;
+        stTrip.op2    = divTrip.result;
+        emit(stTrip);
+
+        Instruction jmpDone;
+        jmpDone.opcode = Opcode::Jump;
+        jmpDone.label1 = tripDoneBlk->label;
+        emit(jmpDone);
+
+        setInsertBlock(tripDoneBlk);
+        Instruction loadTrip;
+        loadTrip.opcode = Opcode::Load;
+        loadTrip.result = nextValueId();
+        loadTrip.op1    = tripSlot.result;
+        loadTrip.type   = i64Ty;
+        emit(loadTrip);
+
+        pforStartVal = emitIntConstant(0, i64Ty);
+        pforEndVal = loadTrip.result;
+    }
+
+    ValueId grainVal = emitIntConstant(0, i64Ty);
     if (stmt.grainSize) {
         grainVal = lowerExpr(*stmt.grainSize);
-        grainVal = emitCastIfNeeded(grainVal, checker_.getExprType(stmt.grainSize.get()), checker_.context().getI64());
+        grainVal = emitCastIfNeeded(grainVal, checker_.getExprType(stmt.grainSize.get()), i64Ty);
     }
 
     // 2. Collect referenced outer identifiers
@@ -3149,139 +5246,102 @@ void IRBuilder::lowerParallelFor(ParallelForStmt& stmt) {
         }
     }
 
-    // 3. Allocate context array in parent function
+    // 3. Allocate context array in parent function (plus start/step slots if normalized)
+    const size_t extraCtxSlots = useDirectCanonical ? 0 : 2;
+    const size_t totalCtxSlots = capturedNames.size() + extraCtxSlots;
     ValueId ctxVal = InvalidValue;
     auto ptrTy = checker_.context().getReference(checker_.context().getI8());
-    if (!capturedNames.empty()) {
-        size_t slots = capturedNames.size();
+    if (totalCtxSlots > 0) {
         Instruction allocaCtx;
         allocaCtx.opcode = Opcode::Alloca;
         allocaCtx.result = nextValueId();
-        allocaCtx.type   = checker_.context().getArray(ptrTy, static_cast<int64_t>(slots));
+        allocaCtx.type   = checker_.context().getArray(ptrTy, static_cast<int64_t>(totalCtxSlots));
         emit(allocaCtx);
         ctxVal = allocaCtx.result;
 
-        for (size_t k = 0; k < capturedNames.size(); ++k) {
+        auto storeCtxSlot = [&](size_t idx, ValueId valPtr) {
             Instruction gepPtr;
             gepPtr.opcode = Opcode::GetArrayElemPtr;
             gepPtr.result = nextValueId();
             gepPtr.op1    = allocaCtx.result;
-            gepPtr.op2    = emitIntConstant(static_cast<int64_t>(k), checker_.context().getI64());
+            gepPtr.op2    = emitIntConstant(static_cast<int64_t>(idx), i64Ty);
             gepPtr.type   = ptrTy;
             emit(gepPtr);
 
             Instruction storePtr;
             storePtr.opcode = Opcode::Store;
             storePtr.op1    = gepPtr.result;
-            storePtr.op2    = capturedBindings[k].ptr;
+            storePtr.op2    = valPtr;
             emit(storePtr);
+        };
+
+        for (size_t k = 0; k < capturedNames.size(); ++k) {
+            storeCtxSlot(k, capturedBindings[k].ptr);
+        }
+        if (!useDirectCanonical) {
+            storeCtxSlot(capturedNames.size(), origStartSlot);
+            storeCtxSlot(capturedNames.size() + 1, origStepSlot);
         }
     }
 
-    // 4. Create and lower worker function
+    // 4. Create and lower worker function inside isolated OutlinedFunctionScope
     std::string workerName = nextLabel("__tamarin_pfor_worker");
-    auto* parentFn = currentFunction_;
-    auto* parentBlock = currentBlock_;
-    auto savedScopeStack = std::move(scopeStack_);
-    scopeStack_.clear();
-
     auto workerFn = currentModule_->createFunction(workerName, checker_.context().getVoid());
     ValueId pStart = nextValueId();
     ValueId pEnd   = nextValueId();
     ValueId pCtx   = nextValueId();
-    workerFn->params.push_back(IRParam{"chunk_start", checker_.context().getI64(), pStart});
-    workerFn->params.push_back(IRParam{"chunk_end", checker_.context().getI64(), pEnd});
+    workerFn->params.push_back(IRParam{"chunk_start", i64Ty, pStart});
+    workerFn->params.push_back(IRParam{"chunk_end", i64Ty, pEnd});
     workerFn->params.push_back(IRParam{"ctx", ptrTy, pCtx});
 
-    currentFunction_ = workerFn;
-    auto entryBlock = workerFn->createBlock("entry");
-    setInsertBlock(entryBlock);
-    pushScope();
+    {
+        OutlinedFunctionScope workerScope(*this);
+        currentFunction_ = workerFn;
+        auto entryBlock = workerFn->createBlock("entry");
+        setInsertBlock(entryBlock);
+        pushScope();
 
-    struct WorkerReduction {
-        ValueId outerPtr;
-        ValueId localPtr;
-        const sema::Type* type;
-        ast::ReductionOp op;
-    };
-    std::vector<WorkerReduction> workerReductions;
+        struct WorkerReduction {
+            ValueId outerPtr;
+            ValueId localPtr;
+            const sema::Type* type;
+            ast::ReductionOp op;
+        };
+        std::vector<WorkerReduction> workerReductions;
 
-    auto emitIdentityVal = [&](ast::ReductionOp op, const sema::Type* ty) -> ValueId {
-        bool isF = ty && ty->isFloat();
-        switch (op) {
-            case ast::ReductionOp::Add:
-            case ast::ReductionOp::BitOr:
-            case ast::ReductionOp::BitXor: {
-                if (isF) {
-                    Instruction c;
-                    c.opcode   = Opcode::FConst;
-                    c.result   = nextValueId();
-                    c.type     = ty;
-                    c.floatImm = 0.0;
-                    emit(c);
-                    return c.result;
-                }
-                return emitIntConstant(0, ty);
-            }
-            case ast::ReductionOp::Mul: {
-                if (isF) {
-                    Instruction c;
-                    c.opcode   = Opcode::FConst;
-                    c.result   = nextValueId();
-                    c.type     = ty;
-                    c.floatImm = 1.0;
-                    emit(c);
-                    return c.result;
-                }
-                return emitIntConstant(1, ty);
-            }
-            case ast::ReductionOp::BitAnd: {
-                return emitIntConstant(-1, ty);
-            }
-            case ast::ReductionOp::Min: {
-                if (isF) {
-                    Instruction c;
-                    c.opcode   = Opcode::FConst;
-                    c.result   = nextValueId();
-                    c.type     = ty;
-                    c.floatImm = std::numeric_limits<double>::infinity();
-                    emit(c);
-                    return c.result;
-                }
-                if (ty && ty->isUnsignedInteger()) {
+        auto emitIdentityVal = [&](ast::ReductionOp op, const sema::Type* ty) -> ValueId {
+            bool isF = ty && ty->isFloat();
+            switch (op) {
+                case ast::ReductionOp::Add:
+                case ast::ReductionOp::BitOr:
+                case ast::ReductionOp::BitXor:
+                    return isF ? emitFloatConstant(0.0, ty) : emitIntConstant(0, ty);
+                case ast::ReductionOp::Mul:
+                    return isF ? emitFloatConstant(1.0, ty) : emitIntConstant(1, ty);
+                case ast::ReductionOp::BitAnd:
                     return emitIntConstant(-1, ty);
+                case ast::ReductionOp::Min: {
+                    if (isF) return emitFloatConstant(std::numeric_limits<double>::infinity(), ty);
+                    if (ty && ty->isUnsignedInteger()) return emitIntConstant(-1, ty);
+                    int64_t maxVal = (ty && ty->kind == sema::TypeKind::I32) ? INT32_MAX : INT64_MAX;
+                    return emitIntConstant(maxVal, ty);
                 }
-                int64_t maxVal = (ty && ty->kind == sema::TypeKind::I32) ? INT32_MAX : INT64_MAX;
-                return emitIntConstant(maxVal, ty);
+                case ast::ReductionOp::Max: {
+                    if (isF) return emitFloatConstant(-std::numeric_limits<double>::infinity(), ty);
+                    if (ty && ty->isUnsignedInteger()) return emitIntConstant(0, ty);
+                    int64_t minVal = (ty && ty->kind == sema::TypeKind::I32) ? INT32_MIN : INT64_MIN;
+                    return emitIntConstant(minVal, ty);
+                }
             }
-            case ast::ReductionOp::Max: {
-                if (isF) {
-                    Instruction c;
-                    c.opcode   = Opcode::FConst;
-                    c.result   = nextValueId();
-                    c.type     = ty;
-                    c.floatImm = -std::numeric_limits<double>::infinity();
-                    emit(c);
-                    return c.result;
-                }
-                if (ty && ty->isUnsignedInteger()) {
-                    return emitIntConstant(0, ty);
-                }
-                int64_t minVal = (ty && ty->kind == sema::TypeKind::I32) ? INT32_MIN : INT64_MIN;
-                return emitIntConstant(minVal, ty);
-            }
-        }
-        return emitIntConstant(0, ty);
-    };
+            return emitIntConstant(0, ty);
+        };
 
-    // Unpack context in worker
-    if (!capturedNames.empty()) {
-        for (size_t k = 0; k < capturedNames.size(); ++k) {
+        auto loadCtxSlot = [&](size_t idx) -> ValueId {
             Instruction gepPtr;
             gepPtr.opcode = Opcode::GetArrayElemPtr;
             gepPtr.result = nextValueId();
             gepPtr.op1    = pCtx;
-            gepPtr.op2    = emitIntConstant(static_cast<int64_t>(k), checker_.context().getI64());
+            gepPtr.op2    = emitIntConstant(static_cast<int64_t>(idx), i64Ty);
             gepPtr.type   = ptrTy;
             emit(gepPtr);
 
@@ -3291,6 +5351,12 @@ void IRBuilder::lowerParallelFor(ParallelForStmt& stmt) {
             loadPtr.op1    = gepPtr.result;
             loadPtr.type   = ptrTy;
             emit(loadPtr);
+            return loadPtr.result;
+        };
+
+        // Unpack context in worker
+        for (size_t k = 0; k < capturedNames.size(); ++k) {
+            ValueId outerPtr = loadCtxSlot(k);
 
             auto itRed = redMap.find(capturedNames[k]);
             if (itRed != redMap.end()) {
@@ -3314,223 +5380,319 @@ void IRBuilder::lowerParallelFor(ParallelForStmt& stmt) {
                 b.isConst = false;
                 setBinding(capturedNames[k], std::move(b));
 
-                workerReductions.push_back({loadPtr.result, allocaRed.result, redValTy, itRed->second});
+                workerReductions.push_back({outerPtr, allocaRed.result, redValTy, itRed->second});
             } else {
                 Binding b;
-                b.ptr = loadPtr.result;
+                b.ptr = outerPtr;
                 b.type = capturedBindings[k].type;
                 b.isConst = capturedBindings[k].isConst;
                 b.isParameter = capturedBindings[k].isParameter;
                 b.constantArrayLen = capturedBindings[k].constantArrayLen;
                 if (capturedBindings[k].constantArrayLen >= 0) {
-                    b.arrayLenValueId = emitIntConstant(capturedBindings[k].constantArrayLen, checker_.context().getI64());
+                    b.arrayLenValueId = emitIntConstant(capturedBindings[k].constantArrayLen, i64Ty);
                 } else if (capturedBindings[k].type && capturedBindings[k].type->isArray() && capturedBindings[k].type->arraySize > 0) {
-                    b.arrayLenValueId = emitIntConstant(capturedBindings[k].type->arraySize, checker_.context().getI64());
+                    b.arrayLenValueId = emitIntConstant(capturedBindings[k].type->arraySize, i64Ty);
                 }
                 setBinding(capturedNames[k], std::move(b));
             }
         }
-    }
 
-    // Allocate and initialize induction variable
-    Instruction allocaInd;
-    allocaInd.opcode = Opcode::Alloca;
-    allocaInd.result = nextValueId();
-    allocaInd.type   = indVarType;
-    emit(allocaInd);
-
-    ValueId initVal = emitCastIfNeeded(pStart, checker_.context().getI64(), indVarType);
-
-    Instruction storeInit;
-    storeInit.opcode = Opcode::Store;
-    storeInit.op1    = allocaInd.result;
-    storeInit.op2    = initVal;
-    emit(storeInit);
-
-    Binding indBinding;
-    indBinding.ptr = allocaInd.result;
-    indBinding.type = indVarType;
-    setBinding(indVarName, std::move(indBinding));
-
-    // Canonical loop inside worker
-    auto condBlock = workerFn->createBlock("pfor_cond");
-    auto bodyBlock = workerFn->createBlock("pfor_body");
-    auto incBlock  = workerFn->createBlock("pfor_inc");
-    auto exitBlock = workerFn->createBlock("pfor_exit");
-
-    Instruction toCond;
-    toCond.opcode = Opcode::Jump;
-    toCond.label1 = condBlock->label;
-    emit(toCond);
-
-    // Condition
-    setInsertBlock(condBlock);
-    Instruction loadI;
-    loadI.opcode = Opcode::Load;
-    loadI.result = nextValueId();
-    loadI.op1    = allocaInd.result;
-    loadI.type   = indVarType;
-    emit(loadI);
-
-    ValueId loadI64 = emitCastIfNeeded(loadI.result, indVarType, checker_.context().getI64());
-
-    Instruction cmp;
-    cmp.opcode = Opcode::ICmpSLt;
-    cmp.result = nextValueId();
-    cmp.op1    = loadI64;
-    cmp.op2    = pEnd;
-    cmp.type   = checker_.context().getBool();
-    emit(cmp);
-
-    Instruction br;
-    br.opcode = Opcode::Branch;
-    br.op1    = cmp.result;
-    br.label1 = bodyBlock->label;
-    br.label2 = exitBlock->label;
-    br.unrollCount = stmt.unrollCount;
-    br.vectorizeWidth = stmt.vectorizeWidth;
-    br.interleaveCount = stmt.interleaveCount;
-    br.vectorizeEnable = stmt.vectorizeEnable;
-    emit(br);
-
-    // Body
-    setInsertBlock(bodyBlock);
-    loopStack_.push_back(LoopTarget{exitBlock->label, incBlock->label, cleanupScopes_.size()});
-    if (stmt.body) {
-        lowerStmt(*stmt.body);
-    }
-    loopStack_.pop_back();
-
-    if (currentBlock_ && !isCurrentBlockTerminated()) {
-        Instruction toInc;
-        toInc.opcode = Opcode::Jump;
-        toInc.label1 = incBlock->label;
-        emit(toInc);
-    }
-
-    // Increment
-    setInsertBlock(incBlock);
-    Instruction loadInc;
-    loadInc.opcode = Opcode::Load;
-    loadInc.result = nextValueId();
-    loadInc.op1    = allocaInd.result;
-    loadInc.type   = indVarType;
-    emit(loadInc);
-
-    Instruction addInc;
-    addInc.opcode = Opcode::Add;
-    addInc.result = nextValueId();
-    addInc.op1    = loadInc.result;
-    addInc.op2    = emitIntConstant(1, indVarType);
-    addInc.type   = indVarType;
-    emit(addInc);
-
-    Instruction storeInc;
-    storeInc.opcode = Opcode::Store;
-    storeInc.op1    = allocaInd.result;
-    storeInc.op2    = addInc.result;
-    emit(storeInc);
-
-    Instruction loopBack;
-    loopBack.opcode = Opcode::Jump;
-    loopBack.label1 = condBlock->label;
-    loopBack.unrollCount = stmt.unrollCount;
-    loopBack.vectorizeWidth = stmt.vectorizeWidth;
-    loopBack.interleaveCount = stmt.interleaveCount;
-    loopBack.vectorizeEnable = stmt.vectorizeEnable;
-    emit(loopBack);
-
-    // Exit
-    setInsertBlock(exitBlock);
-
-    for (const auto& wr : workerReductions) {
-        Instruction loadLocal;
-        loadLocal.opcode = Opcode::Load;
-        loadLocal.result = nextValueId();
-        loadLocal.op1    = wr.localPtr;
-        loadLocal.type   = wr.type;
-        emit(loadLocal);
-
-        if (wr.op == ast::ReductionOp::Mul) {
-            auto casLoop = workerFn->createBlock("pfor_mul_cas");
-            auto casCont = workerFn->createBlock("pfor_mul_cont");
-            Instruction toCas;
-            toCas.opcode = Opcode::Jump;
-            toCas.label1 = casLoop->label;
-            emit(toCas);
-
-            setInsertBlock(casLoop);
-            Instruction curLoad;
-            curLoad.opcode = Opcode::AtomicLoad;
-            curLoad.result = nextValueId();
-            curLoad.op1    = wr.outerPtr;
-            curLoad.type   = wr.type;
-            emit(curLoad);
-
-            Instruction mulInst;
-            mulInst.opcode = (wr.type && wr.type->isFloat()) ? Opcode::FMul : Opcode::Mul;
-            mulInst.result = nextValueId();
-            mulInst.op1    = curLoad.result;
-            mulInst.op2    = loadLocal.result;
-            mulInst.type   = wr.type;
-            emit(mulInst);
-
-            Instruction cmpx;
-            cmpx.opcode = Opcode::AtomicCmpXchg;
-            cmpx.result = nextValueId();
-            cmpx.op1    = wr.outerPtr;
-            cmpx.op2    = curLoad.result;
-            cmpx.op3    = mulInst.result;
-            cmpx.type   = checker_.context().getBool();
-            emit(cmpx);
-
-            Instruction brCas;
-            brCas.opcode = Opcode::Branch;
-            brCas.op1    = cmpx.result;
-            brCas.label1 = casCont->label;
-            brCas.label2 = casLoop->label;
-            emit(brCas);
-
-            setInsertBlock(casCont);
-            continue;
+        ValueId workerOrigStart = InvalidValue;
+        ValueId workerOrigStep  = InvalidValue;
+        if (!useDirectCanonical) {
+            ValueId sPtr = loadCtxSlot(capturedNames.size());
+            ValueId stPtr = loadCtxSlot(capturedNames.size() + 1);
+            Instruction ldS; ldS.opcode = Opcode::Load; ldS.result = nextValueId(); ldS.op1 = sPtr; ldS.type = i64Ty; emit(ldS);
+            Instruction ldSt; ldSt.opcode = Opcode::Load; ldSt.result = nextValueId(); ldSt.op1 = stPtr; ldSt.type = i64Ty; emit(ldSt);
+            workerOrigStart = ldS.result;
+            workerOrigStep  = ldSt.result;
         }
 
-        int64_t rmwOp = 0;
-        switch (wr.op) {
-            case ast::ReductionOp::Add:    rmwOp = 0; break;
-            case ast::ReductionOp::Min:    rmwOp = 3; break;
-            case ast::ReductionOp::Max:    rmwOp = 4; break;
-            case ast::ReductionOp::BitAnd: rmwOp = 5; break;
-            case ast::ReductionOp::BitOr:  rmwOp = 6; break;
-            case ast::ReductionOp::BitXor: rmwOp = 7; break;
-            default:                       rmwOp = 0; break;
+        // Allocate loop index (direct or normalized k)
+        const sema::Type* loopIdxTy = useDirectCanonical ? indVarType : i64Ty;
+        Instruction allocaLoopIdx;
+        allocaLoopIdx.opcode = Opcode::Alloca;
+        allocaLoopIdx.result = nextValueId();
+        allocaLoopIdx.type   = loopIdxTy;
+        emit(allocaLoopIdx);
+
+        ValueId initLoopVal = emitCastIfNeeded(pStart, i64Ty, loopIdxTy);
+        Instruction storeInit;
+        storeInit.opcode = Opcode::Store;
+        storeInit.op1    = allocaLoopIdx.result;
+        storeInit.op2    = initLoopVal;
+        emit(storeInit);
+
+        ValueId userIndAlloca = allocaLoopIdx.result;
+        if (!useDirectCanonical) {
+            Instruction allocaUser;
+            allocaUser.opcode = Opcode::Alloca;
+            allocaUser.result = nextValueId();
+            allocaUser.type   = indVarType;
+            emit(allocaUser);
+            userIndAlloca = allocaUser.result;
         }
 
-        Instruction atomRmw;
-        atomRmw.opcode = Opcode::AtomicRMW;
-        atomRmw.result = InvalidValue;
-        atomRmw.op1    = wr.outerPtr;
-        atomRmw.op2    = loadLocal.result;
-        atomRmw.type   = wr.type;
-        atomRmw.intImm = rmwOp;
-        emit(atomRmw);
+        Binding indBinding;
+        indBinding.ptr = userIndAlloca;
+        indBinding.type = indVarType;
+        setBinding(indVarName, std::move(indBinding));
+
+        // Canonical loop inside worker
+        auto condBlock = workerFn->createBlock("pfor_cond");
+        auto bodyBlock = workerFn->createBlock("pfor_body");
+        auto incBlock  = workerFn->createBlock("pfor_inc");
+        auto exitBlock = workerFn->createBlock("pfor_exit");
+
+        Instruction toCond;
+        toCond.opcode = Opcode::Jump;
+        toCond.label1 = condBlock->label;
+        emit(toCond);
+
+        // Condition
+        setInsertBlock(condBlock);
+        Instruction loadI;
+        loadI.opcode = Opcode::Load;
+        loadI.result = nextValueId();
+        loadI.op1    = allocaLoopIdx.result;
+        loadI.type   = loopIdxTy;
+        emit(loadI);
+
+        ValueId loadI64 = emitCastIfNeeded(loadI.result, loopIdxTy, i64Ty);
+
+        Instruction cmp;
+        cmp.opcode = Opcode::ICmpSLt;
+        cmp.result = nextValueId();
+        cmp.op1    = loadI64;
+        cmp.op2    = pEnd;
+        cmp.type   = checker_.context().getBool();
+        emit(cmp);
+
+        Instruction br;
+        br.opcode = Opcode::Branch;
+        br.op1    = cmp.result;
+        br.label1 = bodyBlock->label;
+        br.label2 = exitBlock->label;
+        br.unrollCount = stmt.unrollCount;
+        br.vectorizeWidth = stmt.vectorizeWidth;
+        br.interleaveCount = stmt.interleaveCount;
+        br.vectorizeEnable = stmt.vectorizeEnable;
+        emit(br);
+
+        // Body
+        setInsertBlock(bodyBlock);
+        if (!useDirectCanonical) {
+            Instruction loadK;
+            loadK.opcode = Opcode::Load;
+            loadK.result = nextValueId();
+            loadK.op1    = allocaLoopIdx.result;
+            loadK.type   = i64Ty;
+            emit(loadK);
+
+            Instruction mulStep;
+            mulStep.opcode = Opcode::Mul;
+            mulStep.result = nextValueId();
+            mulStep.op1    = loadK.result;
+            mulStep.op2    = workerOrigStep;
+            mulStep.type   = i64Ty;
+            emit(mulStep);
+
+            Instruction addStart;
+            addStart.opcode = Opcode::Add;
+            addStart.result = nextValueId();
+            addStart.op1    = workerOrigStart;
+            addStart.op2    = mulStep.result;
+            addStart.type   = i64Ty;
+            emit(addStart);
+
+            ValueId userVal = emitCastIfNeeded(addStart.result, i64Ty, indVarType);
+            Instruction stUser;
+            stUser.opcode = Opcode::Store;
+            stUser.op1    = userIndAlloca;
+            stUser.op2    = userVal;
+            emit(stUser);
+        }
+
+        loopStack_.push_back(LoopTarget{exitBlock->label, incBlock->label, cleanupScopes_.size(), false});
+        if (stmt.body) {
+            lowerStmt(*stmt.body);
+        }
+        loopStack_.pop_back();
+
+        if (currentBlock_ && !isCurrentBlockTerminated()) {
+            Instruction toInc;
+            toInc.opcode = Opcode::Jump;
+            toInc.label1 = incBlock->label;
+            emit(toInc);
+        }
+
+        // Increment
+        setInsertBlock(incBlock);
+        Instruction loadInc;
+        loadInc.opcode = Opcode::Load;
+        loadInc.result = nextValueId();
+        loadInc.op1    = allocaLoopIdx.result;
+        loadInc.type   = loopIdxTy;
+        emit(loadInc);
+
+        Instruction addInc;
+        addInc.opcode = Opcode::Add;
+        addInc.result = nextValueId();
+        addInc.op1    = loadInc.result;
+        addInc.op2    = emitIntConstant(1, loopIdxTy);
+        addInc.type   = loopIdxTy;
+        emit(addInc);
+
+        Instruction storeInc;
+        storeInc.opcode = Opcode::Store;
+        storeInc.op1    = allocaLoopIdx.result;
+        storeInc.op2    = addInc.result;
+        emit(storeInc);
+
+        Instruction loopBack;
+        loopBack.opcode = Opcode::Jump;
+        loopBack.label1 = condBlock->label;
+        loopBack.unrollCount = stmt.unrollCount;
+        loopBack.vectorizeWidth = stmt.vectorizeWidth;
+        loopBack.interleaveCount = stmt.interleaveCount;
+        loopBack.vectorizeEnable = stmt.vectorizeEnable;
+        emit(loopBack);
+
+        // Exit
+        setInsertBlock(exitBlock);
+
+        for (const auto& wr : workerReductions) {
+            Instruction loadLocal;
+            loadLocal.opcode = Opcode::Load;
+            loadLocal.result = nextValueId();
+            loadLocal.op1    = wr.localPtr;
+            loadLocal.type   = wr.type;
+            emit(loadLocal);
+
+            if (wr.op == ast::ReductionOp::Mul) {
+                bool isF = wr.type && wr.type->isFloat();
+                const sema::Type* intBitTy = isF
+                    ? (wr.type->bitWidth() == 32 ? checker_.context().getI32() : checker_.context().getI64())
+                    : wr.type;
+                ValueId bitsScratch = InvalidValue;
+                if (isF) {
+                    Instruction slot;
+                    slot.opcode = Opcode::Alloca;
+                    slot.result = nextValueId();
+                    slot.type   = intBitTy;
+                    emit(slot);
+                    bitsScratch = slot.result;
+                }
+
+                auto casLoop = workerFn->createBlock("pfor_mul_cas");
+                auto casCont = workerFn->createBlock("pfor_mul_cont");
+                Instruction toCas;
+                toCas.opcode = Opcode::Jump;
+                toCas.label1 = casLoop->label;
+                emit(toCas);
+
+                setInsertBlock(casLoop);
+                Instruction curLoad;
+                curLoad.opcode = Opcode::AtomicLoad;
+                curLoad.result = nextValueId();
+                curLoad.op1    = wr.outerPtr;
+                curLoad.type   = intBitTy;
+                emit(curLoad);
+
+                ValueId curValForMul = curLoad.result;
+                if (isF) {
+                    Instruction stBits;
+                    stBits.opcode = Opcode::Store;
+                    stBits.op1 = bitsScratch;
+                    stBits.op2 = curLoad.result;
+                    emit(stBits);
+
+                    Instruction ldFlt;
+                    ldFlt.opcode = Opcode::Load;
+                    ldFlt.result = nextValueId();
+                    ldFlt.op1 = bitsScratch;
+                    ldFlt.type = wr.type;
+                    emit(ldFlt);
+                    curValForMul = ldFlt.result;
+                }
+
+                Instruction mulInst;
+                mulInst.opcode = isF ? Opcode::FMul : Opcode::Mul;
+                mulInst.result = nextValueId();
+                mulInst.op1    = curValForMul;
+                mulInst.op2    = loadLocal.result;
+                mulInst.type   = wr.type;
+                emit(mulInst);
+
+                ValueId desBitsVal = mulInst.result;
+                if (isF) {
+                    Instruction stFlt;
+                    stFlt.opcode = Opcode::Store;
+                    stFlt.op1 = bitsScratch;
+                    stFlt.op2 = mulInst.result;
+                    emit(stFlt);
+
+                    Instruction ldBits;
+                    ldBits.opcode = Opcode::Load;
+                    ldBits.result = nextValueId();
+                    ldBits.op1 = bitsScratch;
+                    ldBits.type = intBitTy;
+                    emit(ldBits);
+                    desBitsVal = ldBits.result;
+                }
+
+                Instruction cmpx;
+                cmpx.opcode = Opcode::AtomicCmpXchg;
+                cmpx.result = nextValueId();
+                cmpx.op1    = wr.outerPtr;
+                cmpx.op2    = curLoad.result;
+                cmpx.op3    = desBitsVal;
+                cmpx.type   = checker_.context().getBool();
+                emit(cmpx);
+
+                Instruction brCas;
+                brCas.opcode = Opcode::Branch;
+                brCas.op1    = cmpx.result;
+                brCas.label1 = casCont->label;
+                brCas.label2 = casLoop->label;
+                emit(brCas);
+
+                setInsertBlock(casCont);
+                continue;
+            }
+
+            int64_t rmwOp = 0;
+            switch (wr.op) {
+                case ast::ReductionOp::Add:    rmwOp = 0; break;
+                case ast::ReductionOp::Min:    rmwOp = 3; break;
+                case ast::ReductionOp::Max:    rmwOp = 4; break;
+                case ast::ReductionOp::BitAnd: rmwOp = 5; break;
+                case ast::ReductionOp::BitOr:  rmwOp = 6; break;
+                case ast::ReductionOp::BitXor: rmwOp = 7; break;
+                default:                       rmwOp = 0; break;
+            }
+
+            Instruction atomRmw;
+            atomRmw.opcode = Opcode::AtomicRMW;
+            atomRmw.result = InvalidValue;
+            atomRmw.op1    = wr.outerPtr;
+            atomRmw.op2    = loadLocal.result;
+            atomRmw.type   = wr.type;
+            atomRmw.intImm = rmwOp;
+            emit(atomRmw);
+        }
+
+        Instruction ret;
+        ret.opcode = Opcode::Return;
+        emit(ret);
+
+        popScope();
     }
-
-    Instruction ret;
-    ret.opcode = Opcode::Return;
-    emit(ret);
-
-    popScope();
-    scopeStack_ = std::move(savedScopeStack);
-
-    // 5. Restore parent function and emit ParallelFor
-    currentFunction_ = parentFn;
-    setInsertBlock(parentBlock);
 
     Instruction pfor;
     pfor.opcode = Opcode::ParallelFor;
-    pfor.op1    = startVal;
-    pfor.op2    = endVal;
+    pfor.op1    = pforStartVal;
+    pfor.op2    = pforEndVal;
     pfor.op3    = grainVal;
     if (ctxVal != InvalidValue) {
         pfor.callArgs.push_back(ctxVal);
@@ -3542,11 +5704,18 @@ void IRBuilder::lowerParallelFor(ParallelForStmt& stmt) {
 void IRBuilder::lowerTaskScope(TaskScopeStmt& stmt) {
     if (!currentBlock_ || isCurrentBlockTerminated()) return;
 
+    pushScope();
+
     Instruction beginInst;
     beginInst.opcode = Opcode::TaskScopeBegin;
     beginInst.result = nextValueId();
     beginInst.type   = checker_.context().getI64();
     emit(beginInst);
+
+    cleanupScopes_.back().push_back(CleanupItem{
+        .kind = CleanupKind::TaskScopeEnd,
+        .ptr  = beginInst.result,
+    });
 
     taskScopeStack_.push_back(beginInst.result);
 
@@ -3555,11 +5724,7 @@ void IRBuilder::lowerTaskScope(TaskScopeStmt& stmt) {
     }
 
     taskScopeStack_.pop_back();
-
-    Instruction endInst;
-    endInst.opcode = Opcode::TaskScopeEnd;
-    endInst.op1    = beginInst.result;
-    emit(endInst);
+    popScope();
 }
 
 void IRBuilder::lowerSpawn(SpawnStmt& stmt) {
@@ -3612,67 +5777,61 @@ void IRBuilder::lowerSpawn(SpawnStmt& stmt) {
 
     // Outlined task worker function
     std::string taskWorkerName = nextLabel("__tamarin_task_worker");
-    auto* parentFn = currentFunction_;
-    auto* parentBlock = currentBlock_;
-    auto savedScopeStack = std::move(scopeStack_);
-    scopeStack_.clear();
-
     auto taskWorkerFn = currentModule_->createFunction(taskWorkerName, checker_.context().getVoid());
     ValueId pCtx = nextValueId();
     taskWorkerFn->params.push_back(IRParam{"ctx", ptrTy, pCtx});
 
-    currentFunction_ = taskWorkerFn;
-    auto entryBlock = taskWorkerFn->createBlock("entry");
-    setInsertBlock(entryBlock);
-    pushScope();
+    {
+        OutlinedFunctionScope taskScope(*this);
+        currentFunction_ = taskWorkerFn;
+        auto entryBlock = taskWorkerFn->createBlock("entry");
+        setInsertBlock(entryBlock);
+        pushScope();
 
-    if (!capturedNames.empty()) {
-        for (size_t k = 0; k < capturedNames.size(); ++k) {
-            Instruction gepPtr;
-            gepPtr.opcode = Opcode::GetArrayElemPtr;
-            gepPtr.result = nextValueId();
-            gepPtr.op1    = pCtx;
-            gepPtr.op2    = emitIntConstant(static_cast<int64_t>(k), checker_.context().getI64());
-            gepPtr.type   = ptrTy;
-            emit(gepPtr);
+        if (!capturedNames.empty()) {
+            for (size_t k = 0; k < capturedNames.size(); ++k) {
+                Instruction gepPtr;
+                gepPtr.opcode = Opcode::GetArrayElemPtr;
+                gepPtr.result = nextValueId();
+                gepPtr.op1    = pCtx;
+                gepPtr.op2    = emitIntConstant(static_cast<int64_t>(k), checker_.context().getI64());
+                gepPtr.type   = ptrTy;
+                emit(gepPtr);
 
-            Instruction loadPtr;
-            loadPtr.opcode = Opcode::Load;
-            loadPtr.result = nextValueId();
-            loadPtr.op1    = gepPtr.result;
-            loadPtr.type   = ptrTy;
-            emit(loadPtr);
+                Instruction loadPtr;
+                loadPtr.opcode = Opcode::Load;
+                loadPtr.result = nextValueId();
+                loadPtr.op1    = gepPtr.result;
+                loadPtr.type   = ptrTy;
+                emit(loadPtr);
 
-            Binding b;
-            b.ptr = loadPtr.result;
-            b.type = capturedBindings[k].type;
-            b.isConst = capturedBindings[k].isConst;
-            b.isParameter = capturedBindings[k].isParameter;
-            b.constantArrayLen = capturedBindings[k].constantArrayLen;
-            if (capturedBindings[k].constantArrayLen >= 0) {
-                b.arrayLenValueId = emitIntConstant(capturedBindings[k].constantArrayLen, checker_.context().getI64());
-            } else if (capturedBindings[k].type && capturedBindings[k].type->isArray() && capturedBindings[k].type->arraySize > 0) {
-                b.arrayLenValueId = emitIntConstant(capturedBindings[k].type->arraySize, checker_.context().getI64());
+                Binding b;
+                b.ptr = loadPtr.result;
+                b.type = capturedBindings[k].type;
+                b.isConst = capturedBindings[k].isConst;
+                b.isParameter = capturedBindings[k].isParameter;
+                b.constantArrayLen = capturedBindings[k].constantArrayLen;
+                if (capturedBindings[k].constantArrayLen >= 0) {
+                    b.arrayLenValueId = emitIntConstant(capturedBindings[k].constantArrayLen, checker_.context().getI64());
+                } else if (capturedBindings[k].type && capturedBindings[k].type->isArray() && capturedBindings[k].type->arraySize > 0) {
+                    b.arrayLenValueId = emitIntConstant(capturedBindings[k].type->arraySize, checker_.context().getI64());
+                }
+                setBinding(capturedNames[k], std::move(b));
             }
-            setBinding(capturedNames[k], std::move(b));
         }
+
+        if (stmt.body) {
+            lowerStmt(*stmt.body);
+        }
+
+        if (currentBlock_ && !isCurrentBlockTerminated()) {
+            Instruction ret;
+            ret.opcode = Opcode::Return;
+            emit(ret);
+        }
+
+        popScope();
     }
-
-    if (stmt.body) {
-        lowerStmt(*stmt.body);
-    }
-
-    if (currentBlock_ && !isCurrentBlockTerminated()) {
-        Instruction ret;
-        ret.opcode = Opcode::Return;
-        emit(ret);
-    }
-
-    popScope();
-    scopeStack_ = std::move(savedScopeStack);
-
-    currentFunction_ = parentFn;
-    setInsertBlock(parentBlock);
 
     Instruction spawnInst;
     spawnInst.opcode = Opcode::TaskSpawn;
@@ -3686,10 +5845,9 @@ void IRBuilder::lowerSelect(SelectStmt& stmt) {
     if (!currentBlock_ || isCurrentBlockTerminated()) return;
 
     auto* endBlock = currentFunction_->createBlock(nextLabel("select_end"));
+    bool anyCaseFallsThrough = false;
 
     if (stmt.hasDefault) {
-        // Non-blocking select: evaluate each case condition. If true, run body and jump to end.
-        // If all conditions fail, run default body and jump to end.
         for (size_t i = 0; i < stmt.cases.size(); ++i) {
             auto& sc = stmt.cases[i];
             auto* nextCheck = currentFunction_->createBlock(nextLabel("select_next"));
@@ -3716,6 +5874,7 @@ void IRBuilder::lowerSelect(SelectStmt& stmt) {
             }
             popScope();
             if (currentBlock_ && !isCurrentBlockTerminated()) {
+                anyCaseFallsThrough = true;
                 Instruction jmp;
                 jmp.opcode = Opcode::Jump;
                 jmp.label1 = endBlock->label;
@@ -3733,13 +5892,13 @@ void IRBuilder::lowerSelect(SelectStmt& stmt) {
         }
         popScope();
         if (currentBlock_ && !isCurrentBlockTerminated()) {
+            anyCaseFallsThrough = true;
             Instruction jmp;
             jmp.opcode = Opcode::Jump;
             jmp.label1 = endBlock->label;
             emit(jmp);
         }
     } else {
-        // Blocking select: loop until at least one case condition succeeds!
         auto* loopHeader = currentFunction_->createBlock(nextLabel("select_loop_header"));
         Instruction toHeader;
         toHeader.opcode = Opcode::Jump;
@@ -3774,6 +5933,7 @@ void IRBuilder::lowerSelect(SelectStmt& stmt) {
             }
             popScope();
             if (currentBlock_ && !isCurrentBlockTerminated()) {
+                anyCaseFallsThrough = true;
                 Instruction jmp;
                 jmp.opcode = Opcode::Jump;
                 jmp.label1 = endBlock->label;
@@ -3783,7 +5943,6 @@ void IRBuilder::lowerSelect(SelectStmt& stmt) {
             setInsertBlock(nextCheck);
         }
 
-        // If none matched, yield execution and loop back to header
         Instruction callYield;
         callYield.opcode = Opcode::Call;
         callYield.strImm = "tamarin_yield";
@@ -3794,6 +5953,16 @@ void IRBuilder::lowerSelect(SelectStmt& stmt) {
         jmpBack.opcode = Opcode::Jump;
         jmpBack.label1 = loopHeader->label;
         emit(jmpBack);
+    }
+
+    if (!anyCaseFallsThrough) {
+        auto it = std::find_if(currentFunction_->blocks.begin(), currentFunction_->blocks.end(),
+                               [&](const std::unique_ptr<BasicBlock>& b) { return b.get() == endBlock; });
+        if (it != currentFunction_->blocks.end()) {
+            currentFunction_->blocks.erase(it);
+        }
+        currentBlock_ = nullptr;
+        return;
     }
 
     setInsertBlock(endBlock);
@@ -3833,6 +6002,34 @@ ValueId IRBuilder::lowerBinaryOpNode(BinaryExpr& bin, ValueId lhs, ValueId rhs) 
         }
     }
     if (bin.op == BinaryOp::Sub) {
+        if (lhsTy && rhsTy && lhsTy->isPointer() && rhsTy->isPointer()) {
+            auto isizeTy = checker_.context().getIsize();
+            ValueId lInt = emitCastIfNeeded(lhs, lhsTy, isizeTy);
+            ValueId rInt = emitCastIfNeeded(rhs, rhsTy, isizeTy);
+
+            Instruction diff;
+            diff.opcode = Opcode::Sub;
+            diff.result = nextValueId();
+            diff.op1    = lInt;
+            diff.op2    = rInt;
+            diff.type   = isizeTy;
+            emit(diff);
+
+            const sema::Type* elemTy = lhsTy->elementType ? lhsTy->elementType : rhsTy->elementType;
+            int64_t elemSz = (elemTy && elemTy->size() > 0) ? static_cast<int64_t>(elemTy->size()) : 1;
+            ValueId resVal = diff.result;
+            if (elemSz > 1) {
+                Instruction divInst;
+                divInst.opcode = Opcode::SDiv;
+                divInst.result = nextValueId();
+                divInst.op1    = diff.result;
+                divInst.op2    = emitIntConstant(elemSz, isizeTy);
+                divInst.type   = isizeTy;
+                emit(divInst);
+                resVal = divInst.result;
+            }
+            return emitCastIfNeeded(resVal, isizeTy, ty ? ty : checker_.context().getI64());
+        }
         if (lhsTy && lhsTy->isPointer() && rhsTy && rhsTy->isInteger()) {
             Instruction zeroConst;
             zeroConst.opcode = Opcode::IConst;
@@ -3860,6 +6057,17 @@ ValueId IRBuilder::lowerBinaryOpNode(BinaryExpr& bin, ValueId lhs, ValueId rhs) 
         }
     }
 
+    if (bin.op == BinaryOp::EqEq || bin.op == BinaryOp::NotEq) {
+        if (!(lhsTy && lhsTy->isSIMDVector()) && !(rhsTy && rhsTy->isSIMDVector())) {
+            bool isNonScalar =
+                (lhsTy && (lhsTy->isEnum() || lhsTy->isArrayView() || lhsTy->isArray() || lhsTy->isRecord() || lhsTy->isTuple())) ||
+                (rhsTy && (rhsTy->isEnum() || rhsTy->isArrayView() || rhsTy->isArray() || rhsTy->isRecord() || rhsTy->isTuple()));
+            if (isNonScalar) {
+                return emitEqualityComparison(lhs, lhsTy, rhs, rhsTy, bin.op == BinaryOp::NotEq);
+            }
+        }
+    }
+
     if (bin.op == BinaryOp::Lt || bin.op == BinaryOp::LtEq ||
         bin.op == BinaryOp::Gt || bin.op == BinaryOp::GtEq ||
         bin.op == BinaryOp::EqEq || bin.op == BinaryOp::NotEq) {
@@ -3873,7 +6081,29 @@ ValueId IRBuilder::lowerBinaryOpNode(BinaryExpr& bin, ValueId lhs, ValueId rhs) 
                 lhs = emitCastIfNeeded(lhs, lhsTy, rhsTy);
                 lhsTy = rhsTy;
             }
-        } else {
+        } else if (lhsTy && lhsTy->isSIMDVector() && rhsTy && rhsTy->isNumeric()) {
+            const sema::Type* elemTy = lhsTy->elementType ? lhsTy->elementType : checker_.context().getF32();
+            ValueId casted = emitCastIfNeeded(rhs, rhsTy, elemTy);
+            Instruction splat;
+            splat.opcode = Opcode::VecSplat;
+            splat.result = nextValueId();
+            splat.op1    = casted;
+            splat.type   = lhsTy;
+            emit(splat);
+            rhs = splat.result;
+            rhsTy = lhsTy;
+        } else if (rhsTy && rhsTy->isSIMDVector() && lhsTy && lhsTy->isNumeric()) {
+            const sema::Type* elemTy = rhsTy->elementType ? rhsTy->elementType : checker_.context().getF32();
+            ValueId casted = emitCastIfNeeded(lhs, lhsTy, elemTy);
+            Instruction splat;
+            splat.opcode = Opcode::VecSplat;
+            splat.result = nextValueId();
+            splat.op1    = casted;
+            splat.type   = rhsTy;
+            emit(splat);
+            lhs = splat.result;
+            lhsTy = rhsTy;
+        } else if (!(lhsTy && lhsTy->isSIMDVector()) && !(rhsTy && rhsTy->isSIMDVector())) {
             const sema::Type* commonTy = lhsTy;
             if (lhsTy && rhsTy && *lhsTy != *rhsTy) {
                 commonTy = checker_.context().getCommonArithmeticType(lhsTy, rhsTy);
@@ -3885,6 +6115,8 @@ ValueId IRBuilder::lowerBinaryOpNode(BinaryExpr& bin, ValueId lhs, ValueId rhs) 
         }
     } else {
         if (lhsTy && lhsTy->isSIMDVector() && rhsTy && rhsTy->isNumeric()) {
+            const sema::Type* elemTy = lhsTy->elementType ? lhsTy->elementType : checker_.context().getF32();
+            rhs = emitCastIfNeeded(rhs, rhsTy, elemTy);
             Instruction splat;
             splat.opcode = Opcode::VecSplat;
             splat.result = nextValueId();
@@ -3894,6 +6126,8 @@ ValueId IRBuilder::lowerBinaryOpNode(BinaryExpr& bin, ValueId lhs, ValueId rhs) 
             rhs = splat.result;
             rhsTy = lhsTy;
         } else if (rhsTy && rhsTy->isSIMDVector() && lhsTy && lhsTy->isNumeric()) {
+            const sema::Type* elemTy = rhsTy->elementType ? rhsTy->elementType : checker_.context().getF32();
+            lhs = emitCastIfNeeded(lhs, lhsTy, elemTy);
             Instruction splat;
             splat.opcode = Opcode::VecSplat;
             splat.result = nextValueId();
@@ -3908,6 +6142,138 @@ ValueId IRBuilder::lowerBinaryOpNode(BinaryExpr& bin, ValueId lhs, ValueId rhs) 
             lhsTy = ty;
             rhsTy = ty;
         }
+    }
+
+    // Component-wise SIMD vector comparison returning vector mask of matching element type
+    if (lhsTy && lhsTy->isSIMDVector() && rhsTy && rhsTy->isSIMDVector() &&
+        (bin.op == BinaryOp::Lt || bin.op == BinaryOp::Gt ||
+         bin.op == BinaryOp::LtEq || bin.op == BinaryOp::GtEq ||
+         bin.op == BinaryOp::EqEq || bin.op == BinaryOp::NotEq)) {
+        const sema::Type* vecTy = (ty && ty->isSIMDVector()) ? ty : lhsTy;
+        const sema::Type* elemTy = vecTy->elementType ? vecTy->elementType : checker_.context().getF32();
+        uint32_t width = vecTy->vectorWidth > 0 ? vecTy->vectorWidth : 4;
+        bool elemFloat = elemTy->isFloat();
+        bool elemUnsigned = elemTy->isUnsignedInteger();
+
+        Opcode cmpOp = Opcode::ICmpEq;
+        switch (bin.op) {
+            case BinaryOp::Lt:    cmpOp = elemFloat ? Opcode::FCmpLt : (elemUnsigned ? Opcode::ICmpULt : Opcode::ICmpSLt); break;
+            case BinaryOp::Gt:    cmpOp = elemFloat ? Opcode::FCmpGt : (elemUnsigned ? Opcode::ICmpUGt : Opcode::ICmpSGt); break;
+            case BinaryOp::LtEq:  cmpOp = elemFloat ? Opcode::FCmpLe : (elemUnsigned ? Opcode::ICmpULe : Opcode::ICmpSLe); break;
+            case BinaryOp::GtEq:  cmpOp = elemFloat ? Opcode::FCmpGe : (elemUnsigned ? Opcode::ICmpUGe : Opcode::ICmpSGe); break;
+            case BinaryOp::EqEq:  cmpOp = elemFloat ? Opcode::FCmpEq : Opcode::ICmpEq; break;
+            case BinaryOp::NotEq: cmpOp = elemFloat ? Opcode::FCmpNe : Opcode::ICmpNe; break;
+            default: break;
+        }
+
+        const sema::Type* maskIntTy = elemFloat
+            ? (elemTy->bitWidth() == 32 ? checker_.context().getI32() : checker_.context().getI64())
+            : elemTy;
+        ValueId allOnesBits = emitIntConstant(-1, maskIntTy);
+        ValueId zeroBits    = emitIntConstant(0, maskIntTy);
+        ValueId trueMaskVal = allOnesBits;
+        ValueId falseMaskVal = zeroBits;
+        if (elemFloat) {
+            Instruction allOnesSlot;
+            allOnesSlot.opcode = Opcode::Alloca;
+            allOnesSlot.result = nextValueId();
+            allOnesSlot.type   = maskIntTy;
+            emit(allOnesSlot);
+            Instruction stOnes;
+            stOnes.opcode = Opcode::Store;
+            stOnes.op1    = allOnesSlot.result;
+            stOnes.op2    = allOnesBits;
+            emit(stOnes);
+            Instruction ldOnesF;
+            ldOnesF.opcode = Opcode::Load;
+            ldOnesF.result = nextValueId();
+            ldOnesF.op1    = allOnesSlot.result;
+            ldOnesF.type   = elemTy;
+            emit(ldOnesF);
+            trueMaskVal = ldOnesF.result;
+            falseMaskVal = emitFloatConstant(0.0, elemTy);
+        }
+
+        ValueId resVec = InvalidValue;
+        for (uint32_t k = 0; k < width; ++k) {
+            Instruction exL;
+            exL.opcode = Opcode::VecExtract;
+            exL.result = nextValueId();
+            exL.op1    = lhs;
+            exL.intImm = static_cast<int64_t>(k);
+            exL.type   = elemTy;
+            emit(exL);
+
+            Instruction exR;
+            exR.opcode = Opcode::VecExtract;
+            exR.result = nextValueId();
+            exR.op1    = rhs;
+            exR.intImm = static_cast<int64_t>(k);
+            exR.type   = elemTy;
+            emit(exR);
+
+            Instruction scmp;
+            scmp.opcode = cmpOp;
+            scmp.result = nextValueId();
+            scmp.op1    = exL.result;
+            scmp.op2    = exR.result;
+            scmp.type   = checker_.context().getBool();
+            emit(scmp);
+
+            Instruction laneSlot;
+            laneSlot.opcode = Opcode::Alloca;
+            laneSlot.result = nextValueId();
+            laneSlot.type   = elemTy;
+            emit(laneSlot);
+
+            auto tBlk = currentFunction_->createBlock(nextLabel("vcmp_t"));
+            auto fBlk = currentFunction_->createBlock(nextLabel("vcmp_f"));
+            auto mBlk = currentFunction_->createBlock(nextLabel("vcmp_m"));
+
+            Instruction br;
+            br.opcode = Opcode::Branch;
+            br.op1    = scmp.result;
+            br.label1 = tBlk->label;
+            br.label2 = fBlk->label;
+            emit(br);
+
+            setInsertBlock(tBlk);
+            Instruction stT; stT.opcode = Opcode::Store; stT.op1 = laneSlot.result; stT.op2 = trueMaskVal; emit(stT);
+            Instruction jT; jT.opcode = Opcode::Jump; jT.label1 = mBlk->label; emit(jT);
+
+            setInsertBlock(fBlk);
+            Instruction stF; stF.opcode = Opcode::Store; stF.op1 = laneSlot.result; stF.op2 = falseMaskVal; emit(stF);
+            Instruction jF; jF.opcode = Opcode::Jump; jF.label1 = mBlk->label; emit(jF);
+
+            setInsertBlock(mBlk);
+            Instruction ldMask;
+            ldMask.opcode = Opcode::Load;
+            ldMask.result = nextValueId();
+            ldMask.op1    = laneSlot.result;
+            ldMask.type   = elemTy;
+            emit(ldMask);
+
+            if (k == 0) {
+                Instruction splat;
+                splat.opcode = Opcode::VecSplat;
+                splat.result = nextValueId();
+                splat.op1    = ldMask.result;
+                splat.type   = vecTy;
+                emit(splat);
+                resVec = splat.result;
+            } else {
+                Instruction ins;
+                ins.opcode = Opcode::VecInsert;
+                ins.result = nextValueId();
+                ins.op1    = resVec;
+                ins.op2    = ldMask.result;
+                ins.intImm = static_cast<int64_t>(k);
+                ins.type   = vecTy;
+                emit(ins);
+                resVec = ins.result;
+            }
+        }
+        return resVec;
     }
 
     bool isFloat = (lhsTy && lhsTy->isSIMDVector() && lhsTy->elementType && lhsTy->elementType->isFloat()) ||
@@ -3943,6 +6309,317 @@ ValueId IRBuilder::lowerBinaryOpNode(BinaryExpr& bin, ValueId lhs, ValueId rhs) 
     inst.type   = ty ? ty : checker_.context().getI32();
     emit(inst);
     return inst.result;
+}
+
+ValueId IRBuilder::emitCompoundAssign(ValueId ptr,
+                                        const sema::Type* targetTy,
+                                        AssignOp op,
+                                        ValueId rhsVal,
+                                        const sema::Type* rhsTy) {
+    if (op == AssignOp::Assign) {
+        rhsVal = emitCastIfNeeded(rhsVal, rhsTy, targetTy);
+        Instruction store;
+        store.opcode = Opcode::Store;
+        store.op1    = ptr;
+        store.op2    = rhsVal;
+        emit(store);
+        return rhsVal;
+    }
+
+    if (targetTy && targetTy->isRecord()) {
+        std::string opMethod;
+        std::string fallbackOp;
+        switch (op) {
+            case AssignOp::AddAssign: opMethod = "operator+="; fallbackOp = "operator+"; break;
+            case AssignOp::SubAssign: opMethod = "operator-="; fallbackOp = "operator-"; break;
+            case AssignOp::MulAssign: opMethod = "operator*="; fallbackOp = "operator*"; break;
+            case AssignOp::DivAssign: opMethod = "operator/="; fallbackOp = "operator/"; break;
+            case AssignOp::ModAssign: opMethod = "operator%="; fallbackOp = "operator%"; break;
+            default: break;
+        }
+        if (const sema::MethodType* m = targetTy->findMethod(opMethod, 1)) {
+            const sema::Type* expTy = !m->paramTypes.empty() ? m->paramTypes[0] : nullptr;
+            ValueId castedRhs = expTy ? emitCastIfNeeded(rhsVal, rhsTy, expTy) : rhsVal;
+            Instruction callInst;
+            callInst.opcode = Opcode::Call;
+            callInst.result = (m->returnType && !m->returnType->isVoid()) ? nextValueId() : InvalidValue;
+            callInst.type   = m->returnType ? m->returnType : checker_.context().getVoid();
+            callInst.strImm = sema::mangleMethodName(m->definingClass.empty() ? targetTy->structName : m->definingClass, opMethod, 1);
+            callInst.callArgs = { ptr, castedRhs };
+            emit(callInst);
+            if (callInst.result != InvalidValue) return callInst.result;
+            Instruction ld; ld.opcode = Opcode::Load; ld.result = nextValueId(); ld.op1 = ptr; ld.type = targetTy; emit(ld);
+            return ld.result;
+        }
+        if (const sema::MethodType* m = targetTy->findMethod(fallbackOp, 1)) {
+            const sema::Type* expTy = !m->paramTypes.empty() ? m->paramTypes[0] : nullptr;
+            ValueId castedRhs = expTy ? emitCastIfNeeded(rhsVal, rhsTy, expTy) : rhsVal;
+            Instruction callInst;
+            callInst.opcode = Opcode::Call;
+            callInst.result = nextValueId();
+            callInst.type   = targetTy;
+            callInst.strImm = sema::mangleMethodName(m->definingClass.empty() ? targetTy->structName : m->definingClass, fallbackOp, 1);
+            callInst.callArgs = { ptr, castedRhs };
+            emit(callInst);
+
+            Instruction st;
+            st.opcode = Opcode::Store;
+            st.op1    = ptr;
+            st.op2    = callInst.result;
+            emit(st);
+            return callInst.result;
+        }
+    }
+
+    if (!targetTy || !targetTy->isPointer()) {
+        rhsVal = emitCastIfNeeded(rhsVal, rhsTy, targetTy);
+    }
+
+    Instruction load;
+    load.opcode = Opcode::Load;
+    load.result = nextValueId();
+    load.op1    = ptr;
+    load.type   = targetTy;
+    emit(load);
+
+    ValueId newVal = rhsVal;
+    if (targetTy && targetTy->isPointer() && (op == AssignOp::AddAssign || op == AssignOp::SubAssign)) {
+        ValueId stepVal = rhsVal;
+        if (op == AssignOp::SubAssign) {
+            Instruction zeroConst;
+            zeroConst.opcode = Opcode::IConst;
+            zeroConst.result = nextValueId();
+            zeroConst.intImm = 0;
+            zeroConst.type   = rhsTy ? rhsTy : checker_.context().getI64();
+            emit(zeroConst);
+
+            Instruction neg;
+            neg.opcode = Opcode::Sub;
+            neg.result = nextValueId();
+            neg.op1    = zeroConst.result;
+            neg.op2    = rhsVal;
+            neg.type   = rhsTy ? rhsTy : checker_.context().getI64();
+            emit(neg);
+            stepVal = neg.result;
+        }
+        Instruction gep;
+        gep.opcode = Opcode::GetArrayElemPtr;
+        gep.result = nextValueId();
+        gep.op1    = load.result;
+        gep.op2    = stepVal;
+        gep.type   = targetTy->elementType ? targetTy->elementType : checker_.context().getI8();
+        emit(gep);
+        newVal = gep.result;
+    } else {
+        bool isFloat = (targetTy && targetTy->isSIMDVector() && targetTy->elementType && targetTy->elementType->isFloat()) ||
+                       (targetTy && targetTy->isFloat());
+        bool isUnsigned = targetTy && targetTy->isUnsignedInteger();
+        Opcode binOp = Opcode::Add;
+        switch (op) {
+            case AssignOp::AddAssign: binOp = isFloat ? Opcode::FAdd : Opcode::Add; break;
+            case AssignOp::SubAssign: binOp = isFloat ? Opcode::FSub : Opcode::Sub; break;
+            case AssignOp::MulAssign: binOp = isFloat ? Opcode::FMul : Opcode::Mul; break;
+            case AssignOp::DivAssign: binOp = isFloat ? Opcode::FDiv : (isUnsigned ? Opcode::UDiv : Opcode::SDiv); break;
+            case AssignOp::ModAssign: binOp = isUnsigned ? Opcode::URem : Opcode::SRem; break;
+            case AssignOp::AndAssign: binOp = Opcode::And; break;
+            case AssignOp::OrAssign:  binOp = Opcode::Or; break;
+            case AssignOp::XorAssign: binOp = Opcode::Xor; break;
+            case AssignOp::ShlAssign: binOp = Opcode::Shl; break;
+            case AssignOp::ShrAssign: binOp = isUnsigned ? Opcode::LShr : Opcode::AShr; break;
+            default: break;
+        }
+
+        Instruction bin;
+        bin.opcode = binOp;
+        bin.result = nextValueId();
+        bin.op1    = load.result;
+        bin.op2    = rhsVal;
+        bin.type   = targetTy;
+        emit(bin);
+        newVal = bin.result;
+    }
+
+    Instruction store;
+    store.opcode = Opcode::Store;
+    store.op1    = ptr;
+    store.op2    = newVal;
+    emit(store);
+    return newVal;
+}
+
+std::optional<std::pair<ValueId, const sema::Type*>> IRBuilder::tryEmitSoAFieldPtr(FieldExpr& fe) {
+    if (!fe.object || fe.object->kind != ExprKind::Index) {
+        return std::nullopt;
+    }
+    auto& idx = static_cast<IndexExpr&>(*fe.object);
+    auto arrTy = checker_.getExprType(idx.array.get());
+    if (arrTy && arrTy->isReference()) arrTy = arrTy->elementType;
+    if (!arrTy || !arrTy->isArray() || !arrTy->elementType ||
+        !arrTy->elementType->isRecord() || arrTy->elementType->layoutDirective != 2 /* Scan / SoA */) {
+        return std::nullopt;
+    }
+
+    auto elemRecTy = arrTy->elementType;
+    int fieldIdx = elemRecTy->getFieldIndex(fe.fieldName);
+    auto f = elemRecTy->findField(fe.fieldName);
+    auto fieldTy = f ? f->type : checker_.context().getI32();
+
+    auto bundlePtr = getStructPointer(*idx.array);
+    auto idxVal = lowerExpr(*idx.index);
+
+    if (arrTy->arraySize >= 0) {
+        Instruction chk;
+        chk.opcode = Opcode::BoundsCheck;
+        chk.op1    = idxVal;
+        chk.op2    = bundlePtr;
+        emit(chk);
+    }
+
+    Instruction soaGfp;
+    soaGfp.opcode = Opcode::SoAGetFieldPtr;
+    soaGfp.result = nextValueId();
+    soaGfp.op1    = bundlePtr;
+    soaGfp.op2    = idxVal;
+    soaGfp.intImm = fieldIdx;
+    soaGfp.strImm = elemRecTy->structName;
+    soaGfp.type   = fieldTy;
+    emit(soaGfp);
+
+    return std::make_pair(soaGfp.result, fieldTy);
+}
+
+ValueId IRBuilder::lowerCallArg(Expr& argExpr, const sema::Type* expectedParamTy) {
+    auto argTy = checker_.getExprType(&argExpr);
+    if (expectedParamTy && expectedParamTy->isReference()) {
+        const sema::Type* expectedElem = expectedParamTy->elementType;
+        if (expectedParamTy->isPointer() &&
+            !(expectedElem && (expectedElem->isArrayView() || expectedElem->isArray()))) {
+            if (argTy && (argTy->isArrayView() || argTy->isArray())) {
+                ValueId baseVal = lowerExpr(argExpr);
+                Instruction gep;
+                gep.opcode = Opcode::GetArrayElemPtr;
+                gep.result = nextValueId();
+                gep.op1    = baseVal;
+                gep.op2    = emitIntConstant(0, checker_.context().getI64());
+                gep.type   = argTy->elementType ? argTy->elementType : checker_.context().getU8();
+                emit(gep);
+                return gep.result;
+            }
+            if (argTy && argTy->isPointer()) {
+                return lowerExpr(argExpr);
+            }
+            if (argExpr.kind == ExprKind::IntLiteral &&
+                static_cast<const IntLiteralExpr&>(argExpr).value == 0) {
+                Instruction nullConst;
+                nullConst.opcode = Opcode::IConst;
+                nullConst.result = nextValueId();
+                nullConst.intImm = 0;
+                nullConst.type   = checker_.context().getReference(checker_.context().getVoid(), false, true);
+                emit(nullConst);
+                return nullConst.result;
+            }
+            return getStructPointer(argExpr);
+        }
+
+        // Non-raw reference (&T, &T[], const &T[], &T[N]):
+        // If passing fixed array T[N] to T[]& / const T[]&, materialize {ptr, len} view temp.
+        if (expectedElem && expectedElem->isArrayView() && argTy && argTy->isArray()) {
+            ValueId viewVal = lowerExpr(argExpr);
+            Instruction tmpView;
+            tmpView.opcode = Opcode::Alloca;
+            tmpView.result = nextValueId();
+            tmpView.type   = expectedElem;
+            emit(tmpView);
+
+            Instruction st;
+            st.opcode = Opcode::Store;
+            st.op1    = tmpView.result;
+            st.op2    = viewVal;
+            emit(st);
+            return tmpView.result;
+        }
+        if (argTy && argTy->isPointer()) {
+            return lowerExpr(argExpr);
+        }
+        return getStructPointer(argExpr);
+    }
+
+    ValueId argVal = lowerExpr(argExpr);
+    if (expectedParamTy) {
+        argVal = emitCastIfNeeded(argVal, argTy, expectedParamTy);
+    }
+    return argVal;
+}
+
+ValueId IRBuilder::lowerConstructRecord(const sema::Type& recTy, const std::vector<ExprPtr>& args) {
+    Instruction allocaInst;
+    allocaInst.opcode = Opcode::Alloca;
+    allocaInst.result = nextValueId();
+    allocaInst.type   = &recTy;
+    emit(allocaInst);
+
+    if (recTy.isPolymorphic) {
+        Instruction gv;
+        gv.opcode = Opcode::GetVTablePtr;
+        gv.result = nextValueId();
+        gv.strImm = recTy.structName;
+        gv.type   = checker_.context().getReference(checker_.context().getI8());
+        emit(gv);
+
+        Instruction gfp;
+        gfp.opcode = Opcode::GetFieldPtr;
+        gfp.result = nextValueId();
+        gfp.op1    = allocaInst.result;
+        gfp.intImm = 0;
+        gfp.type   = gv.type;
+        gfp.strImm = recTy.structName;
+        emit(gfp);
+
+        Instruction st;
+        st.opcode = Opcode::Store;
+        st.op1    = gfp.result;
+        st.op2    = gv.result;
+        emit(st);
+    }
+
+    const sema::ConstructorType* matchedCtor = nullptr;
+    if (recTy.constructors.size() == 1) {
+        matchedCtor = &recTy.constructors[0];
+    } else {
+        for (const auto& ct : recTy.constructors) {
+            if (ct.paramTypes.size() == args.size()) {
+                matchedCtor = &ct;
+                break;
+            }
+        }
+    }
+
+    std::string ctorName = recTy.constructors.size() == 1
+        ? (recTy.structName + "_" + recTy.structName)
+        : (recTy.structName + "_" + recTy.structName + "_" + std::to_string(args.size()));
+    std::vector<ValueId> cargs;
+    cargs.push_back(allocaInst.result);
+    for (size_t i = 0; i < args.size(); ++i) {
+        const sema::Type* expTy = (matchedCtor && i < matchedCtor->paramTypes.size())
+                                      ? matchedCtor->paramTypes[i]
+                                      : nullptr;
+        cargs.push_back(lowerCallArg(*args[i], expTy));
+    }
+
+    Instruction callCtor;
+    callCtor.opcode = Opcode::Call;
+    callCtor.type   = checker_.context().getVoid();
+    callCtor.strImm = ctorName;
+    callCtor.callArgs = std::move(cargs);
+    emit(callCtor);
+
+    Instruction load;
+    load.opcode = Opcode::Load;
+    load.result = nextValueId();
+    load.op1    = allocaInst.result;
+    load.type   = &recTy;
+    emit(load);
+    return load.result;
 }
 
 ValueId IRBuilder::lowerExpr(Expr& expr) {
@@ -4017,11 +6694,23 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
                     emit(loadRef);
 
                     if (ty->isRef()) {
+                        const sema::Type* inner = ty->elementType ? ty->elementType : checker_.context().getI32();
+                        if (inner->isArray()) {
+                            ValueId lenVal = emitIntConstant(inner->arraySize > 0 ? inner->arraySize : 0, checker_.context().getI32());
+                            Instruction mkView;
+                            mkView.opcode = Opcode::MakeView;
+                            mkView.result = nextValueId();
+                            mkView.op1    = loadRef.result;
+                            mkView.op2    = lenVal;
+                            mkView.type   = checker_.context().getArrayView(inner->elementType);
+                            emit(mkView);
+                            return mkView.result;
+                        }
                         Instruction loadVal;
                         loadVal.opcode = Opcode::Load;
                         loadVal.result = nextValueId();
                         loadVal.op1    = loadRef.result;
-                        loadVal.type   = ty->elementType ? ty->elementType : checker_.context().getI32();
+                        loadVal.type   = inner;
                         emit(loadVal);
                         return loadVal.result;
                     }
@@ -4166,15 +6855,10 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
                 std::string targetFn = id.name;
                 std::string thunkName = "__tamarin_thunk_" + id.name;
                 if (createdThunks_.insert(thunkName).second) {
-                    auto* parentFn = currentFunction_;
-                    auto* parentBlock = currentBlock_;
-                    auto savedScopeStack = std::move(scopeStack_);
-                    auto savedCleanupScopes = std::move(cleanupScopes_);
-                    scopeStack_.clear();
-                    cleanupScopes_.clear();
-
                     const sema::Type* retTy = exprTy->returnType ? exprTy->returnType : checker_.context().getVoid();
                     auto thunkFn = currentModule_->createFunction(thunkName, retTy);
+
+                    OutlinedFunctionScope thunkScope(*this);
 
                     // Param 0: hidden __env (ptr)
                     ValueId envVal = nextValueId();
@@ -4206,11 +6890,6 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
                     retInst.opcode = Opcode::Return;
                     retInst.op1 = callInst.result;
                     emit(retInst);
-
-                    currentFunction_ = parentFn;
-                    setInsertBlock(parentBlock);
-                    scopeStack_ = std::move(savedScopeStack);
-                    cleanupScopes_ = std::move(savedCleanupScopes);
                 }
 
                 Instruction fnInst;
@@ -4457,6 +7136,149 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
                 case UnaryOp::PostInc:
                 case UnaryOp::PreDec:
                 case UnaryOp::PostDec: {
+                    bool isPre = (un.op == UnaryOp::PreInc || un.op == UnaryOp::PreDec);
+
+                    if (un.operand->kind == ExprKind::Field) {
+                        auto& fe = static_cast<FieldExpr&>(*un.operand);
+                        auto baseTy = checker_.getExprType(fe.object.get());
+                        if (baseTy && baseTy->isReference()) baseTy = baseTy->elementType;
+                        if (baseTy && baseTy->isSIMDVector()) {
+                            ValueId vecPtr = getStructPointer(*fe.object);
+                            const sema::Type* elemTy = baseTy->elementType ? baseTy->elementType : checker_.context().getF32();
+                            int64_t lane = 0;
+                            if (fe.fieldName == "y" || fe.fieldName == "g") lane = 1;
+                            else if (fe.fieldName == "z" || fe.fieldName == "b") lane = 2;
+                            else if (fe.fieldName == "w" || fe.fieldName == "a") lane = 3;
+
+                            Instruction loadVec;
+                            loadVec.opcode = Opcode::Load;
+                            loadVec.result = nextValueId();
+                            loadVec.op1    = vecPtr;
+                            loadVec.type   = baseTy;
+                            emit(loadVec);
+
+                            Instruction ext;
+                            ext.opcode = Opcode::VecExtract;
+                            ext.result = nextValueId();
+                            ext.op1    = loadVec.result;
+                            ext.intImm = lane;
+                            ext.type   = elemTy;
+                            emit(ext);
+
+                            ValueId updatedVal = emitScalarIncDec(ext.result, elemTy, un.op);
+
+                            Instruction ins;
+                            ins.opcode = Opcode::VecInsert;
+                            ins.result = nextValueId();
+                            ins.op1    = loadVec.result;
+                            ins.op2    = updatedVal;
+                            ins.intImm = lane;
+                            ins.type   = baseTy;
+                            emit(ins);
+
+                            Instruction st;
+                            st.opcode = Opcode::Store;
+                            st.op1    = vecPtr;
+                            st.op2    = ins.result;
+                            emit(st);
+                            return isPre ? updatedVal : ext.result;
+                        }
+                    } else if (un.operand->kind == ExprKind::Index) {
+                        auto& idxExpr = static_cast<IndexExpr&>(*un.operand);
+                        auto arrTy = checker_.getExprType(idxExpr.array.get());
+                        if (arrTy && arrTy->isReference()) arrTy = arrTy->elementType;
+                        if (arrTy && arrTy->isSIMDVector()) {
+                            ValueId vecPtr = getStructPointer(*idxExpr.array);
+                            ValueId idxVal = lowerExpr(*idxExpr.index);
+                            ValueId idx32 = emitCastIfNeeded(idxVal, checker_.getExprType(idxExpr.index.get()), checker_.context().getI32());
+                            const sema::Type* elemTy = arrTy->elementType ? arrTy->elementType : checker_.context().getF32();
+
+                            Instruction loadVec;
+                            loadVec.opcode = Opcode::Load;
+                            loadVec.result = nextValueId();
+                            loadVec.op1    = vecPtr;
+                            loadVec.type   = arrTy;
+                            emit(loadVec);
+
+                            Instruction ext;
+                            ext.opcode = Opcode::VecExtract;
+                            ext.result = nextValueId();
+                            ext.op1    = loadVec.result;
+                            ext.op2    = idx32;
+                            ext.type   = elemTy;
+                            emit(ext);
+
+                            ValueId updatedVal = emitScalarIncDec(ext.result, elemTy, un.op);
+
+                            Instruction ins;
+                            ins.opcode = Opcode::VecInsert;
+                            ins.result = nextValueId();
+                            ins.op1    = loadVec.result;
+                            ins.op2    = updatedVal;
+                            ins.op3    = idx32;
+                            ins.type   = arrTy;
+                            emit(ins);
+
+                            Instruction st;
+                            st.opcode = Opcode::Store;
+                            st.op1    = vecPtr;
+                            st.op2    = ins.result;
+                            emit(st);
+                            return isPre ? updatedVal : ext.result;
+                        }
+                        if (arrTy && arrTy->isRecord()) {
+                            ValueId objPtr = getStructPointer(*idxExpr.array);
+                            ValueId idxVal = lowerExpr(*idxExpr.index);
+                            std::string recName = arrTy->structName;
+                            std::string getMethod = !idxExpr.overloadedMethod.empty() ? idxExpr.overloadedMethod : "get";
+                            const sema::MethodType* getM = arrTy->findMethod(getMethod, 1);
+                            if (!getM && getMethod != "get") getM = arrTy->findMethod("get", 1);
+                            const sema::Type* elemTy = (getM && getM->returnType) ? getM->returnType : checker_.getExprType(un.operand.get());
+                            if (!elemTy) elemTy = checker_.context().getI32();
+
+                            Instruction getCall;
+                            getCall.opcode   = Opcode::Call;
+                            getCall.result   = nextValueId();
+                            getCall.type     = elemTy;
+                            getCall.strImm   = sema::mangleMethodName(
+                                (getM && !getM->definingClass.empty()) ? getM->definingClass : recName,
+                                getM ? getM->name : getMethod,
+                                1);
+                            getCall.callArgs = { objPtr, idxVal };
+                            emit(getCall);
+
+                            if (elemTy->isReference()) {
+                                const sema::Type* innerTy = elemTy->elementType ? elemTy->elementType : checker_.context().getI32();
+                                Instruction loadRef;
+                                loadRef.opcode = Opcode::Load;
+                                loadRef.result = nextValueId();
+                                loadRef.op1    = getCall.result;
+                                loadRef.type   = innerTy;
+                                emit(loadRef);
+
+                                ValueId updatedVal = emitScalarIncDec(loadRef.result, innerTy, un.op);
+                                Instruction st;
+                                st.opcode = Opcode::Store;
+                                st.op1    = getCall.result;
+                                st.op2    = updatedVal;
+                                emit(st);
+                                return isPre ? updatedVal : loadRef.result;
+                            }
+
+                            ValueId updatedVal = emitScalarIncDec(getCall.result, elemTy, un.op);
+                            const sema::MethodType* setM = arrTy->findMethod("set", 2);
+                            std::string setRec = (setM && !setM->definingClass.empty()) ? setM->definingClass : recName;
+                            Instruction setCall;
+                            setCall.opcode   = Opcode::Call;
+                            setCall.result   = InvalidValue;
+                            setCall.type     = checker_.context().getVoid();
+                            setCall.strImm   = sema::mangleMethodName(setRec, "set", 2);
+                            setCall.callArgs = { objPtr, idxVal, updatedVal };
+                            emit(setCall);
+                            return isPre ? updatedVal : getCall.result;
+                        }
+                    }
+
                     auto [ptr, ty] = getLValuePointer(*un.operand);
                     if (ptr == InvalidValue) return InvalidValue;
 
@@ -4467,52 +7289,7 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
                     load.type   = ty;
                     emit(load);
 
-                    ValueId updatedVal = InvalidValue;
-                    if (ty && ty->isPointer()) {
-                        ValueId stepVal = emitIntConstant(
-                            (un.op == UnaryOp::PreInc || un.op == UnaryOp::PostInc) ? 1 : -1,
-                            checker_.context().getI64());
-                        Instruction gep;
-                        gep.opcode = Opcode::GetArrayElemPtr;
-                        gep.result = nextValueId();
-                        gep.op1    = load.result;
-                        gep.op2    = stepVal;
-                        gep.type   = ty->elementType ? ty->elementType : checker_.context().getI8();
-                        emit(gep);
-                        updatedVal = gep.result;
-                    } else if (ty && ty->isFloat()) {
-                        Instruction one;
-                        one.opcode = Opcode::FConst;
-                        one.result = nextValueId();
-                        one.floatImm = 1.0;
-                        one.type = ty;
-                        emit(one);
-
-                        Instruction bin;
-                        bin.opcode = (un.op == UnaryOp::PreInc || un.op == UnaryOp::PostInc) ? Opcode::FAdd : Opcode::FSub;
-                        bin.result = nextValueId();
-                        bin.op1 = load.result;
-                        bin.op2 = one.result;
-                        bin.type = ty;
-                        emit(bin);
-                        updatedVal = bin.result;
-                    } else {
-                        Instruction one;
-                        one.opcode = Opcode::IConst;
-                        one.result = nextValueId();
-                        one.intImm = 1;
-                        one.type = ty ? ty : checker_.context().getI32();
-                        emit(one);
-
-                        Instruction bin;
-                        bin.opcode = (un.op == UnaryOp::PreInc || un.op == UnaryOp::PostInc) ? Opcode::Add : Opcode::Sub;
-                        bin.result = nextValueId();
-                        bin.op1 = load.result;
-                        bin.op2 = one.result;
-                        bin.type = ty ? ty : checker_.context().getI32();
-                        emit(bin);
-                        updatedVal = bin.result;
-                    }
+                    ValueId updatedVal = emitScalarIncDec(load.result, ty, un.op);
 
                     Instruction store;
                     store.opcode = Opcode::Store;
@@ -4520,7 +7297,7 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
                     store.op2    = updatedVal;
                     emit(store);
 
-                    return (un.op == UnaryOp::PreInc || un.op == UnaryOp::PreDec) ? updatedVal : load.result;
+                    return isPre ? updatedVal : load.result;
                 }
                 case UnaryOp::Not: {
                     auto operand = lowerExpr(*un.operand);
@@ -4580,9 +7357,35 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
         }
         case ExprKind::Assign: {
             auto& a = static_cast<AssignExpr&>(expr);
-            auto val = lowerExpr(*a.value);
-            auto valTy = checker_.getExprType(a.value.get());
 
+            auto applyScalarOp = [&](ValueId lhsVal, const sema::Type* elemTy, AssignOp op, ValueId rhsVal) -> ValueId {
+                bool isFloat = elemTy && elemTy->isFloat();
+                bool isUnsigned = elemTy && elemTy->isUnsignedInteger();
+                Opcode binOp = Opcode::Add;
+                switch (op) {
+                    case AssignOp::AddAssign: binOp = isFloat ? Opcode::FAdd : Opcode::Add; break;
+                    case AssignOp::SubAssign: binOp = isFloat ? Opcode::FSub : Opcode::Sub; break;
+                    case AssignOp::MulAssign: binOp = isFloat ? Opcode::FMul : Opcode::Mul; break;
+                    case AssignOp::DivAssign: binOp = isFloat ? Opcode::FDiv : (isUnsigned ? Opcode::UDiv : Opcode::SDiv); break;
+                    case AssignOp::ModAssign: binOp = isUnsigned ? Opcode::URem : Opcode::SRem; break;
+                    case AssignOp::AndAssign: binOp = Opcode::And; break;
+                    case AssignOp::OrAssign:  binOp = Opcode::Or; break;
+                    case AssignOp::XorAssign: binOp = Opcode::Xor; break;
+                    case AssignOp::ShlAssign: binOp = Opcode::Shl; break;
+                    case AssignOp::ShrAssign: binOp = isUnsigned ? Opcode::LShr : Opcode::AShr; break;
+                    default: break;
+                }
+                Instruction bin;
+                bin.opcode = binOp;
+                bin.result = nextValueId();
+                bin.op1    = lhsVal;
+                bin.op2    = rhsVal;
+                bin.type   = elemTy;
+                emit(bin);
+                return bin.result;
+            };
+
+            // Evaluate LHS lvalue address BEFORE RHS (LTR evaluation order)
             if (a.target->kind == ExprKind::Identifier) {
                 auto& id = static_cast<IdentifierExpr&>(*a.target);
                 auto* b = lookupBinding(id.name);
@@ -4592,17 +7395,15 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
                 if (b) {
                     ptr = b->ptr;
                     ty  = b->type;
-                    if (ty && ty->isReference()) {
-                        if (ty->isRef()) {
-                            Instruction loadRef;
-                            loadRef.opcode = Opcode::Load;
-                            loadRef.result = nextValueId();
-                            loadRef.op1    = ptr;
-                            loadRef.type   = ty;
-                            emit(loadRef);
-                            ptr = loadRef.result;
-                            ty = ty->elementType;
-                        }
+                    if (ty && ty->isReference() && ty->isRef()) {
+                        Instruction loadRef;
+                        loadRef.opcode = Opcode::Load;
+                        loadRef.result = nextValueId();
+                        loadRef.op1    = ptr;
+                        loadRef.type   = ty;
+                        emit(loadRef);
+                        ptr = loadRef.result;
+                        ty = ty->elementType;
                     }
                 } else if (currentRecord_ && currentRecord_->findField(id.name)) {
                     int fIdx = currentRecord_->getFieldIndex(id.name);
@@ -4632,177 +7433,81 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
                     }
                 }
 
-                if (a.op == AssignOp::Assign) {
+                ValueId val = lowerExpr(*a.value);
+                auto valTy = checker_.getExprType(a.value.get());
+                if (a.op == AssignOp::Assign && ty && (ty->hasNonTrivialDestructor() || ty->isTask()) && ptr != InvalidValue) {
                     val = emitCastIfNeeded(val, valTy, ty);
-                    if (ty && ty->hasNonTrivialDestructor() && ptr != InvalidValue) {
-                        markVariableReassigned(id.name, ptr, ty);
-                    }
+                    markVariableReassigned(id.name, ptr, ty);
                     Instruction store;
                     store.opcode = Opcode::Store;
                     store.op1    = ptr;
                     store.op2    = val;
                     emit(store);
                     return val;
-                } else {
-                    if (!ty || !ty->isPointer()) {
-                        val = emitCastIfNeeded(val, valTy, ty);
-                    }
-                    Instruction load;
-                    load.opcode = Opcode::Load;
-                    load.result = nextValueId();
-                    load.op1    = ptr;
-                    load.type   = ty;
-                    emit(load);
-
-                    bool isFloat = ty && ty->isFloat();
-                    bool isUnsigned = ty && ty->isUnsignedInteger();
-
-                    if (ty && ty->isPointer() && (a.op == AssignOp::AddAssign || a.op == AssignOp::SubAssign)) {
-                        ValueId stepVal = val;
-                        if (a.op == AssignOp::SubAssign) {
-                            Instruction zeroConst;
-                            zeroConst.opcode = Opcode::IConst;
-                            zeroConst.result = nextValueId();
-                            zeroConst.intImm = 0;
-                            zeroConst.type   = valTy ? valTy : checker_.context().getI64();
-                            emit(zeroConst);
-
-                            Instruction neg;
-                            neg.opcode = Opcode::Sub;
-                            neg.result = nextValueId();
-                            neg.op1    = zeroConst.result;
-                            neg.op2    = val;
-                            neg.type   = valTy ? valTy : checker_.context().getI64();
-                            emit(neg);
-                            stepVal = neg.result;
-                        }
-                        Instruction gep;
-                        gep.opcode = Opcode::GetArrayElemPtr;
-                        gep.result = nextValueId();
-                        gep.op1    = load.result;
-                        gep.op2    = stepVal;
-                        gep.type   = ty->elementType ? ty->elementType : checker_.context().getI8();
-                        emit(gep);
-
-                        Instruction store;
-                        store.opcode = Opcode::Store;
-                        store.op1    = ptr;
-                        store.op2    = gep.result;
-                        emit(store);
-                        return gep.result;
-                    }
-
-                    Opcode binOp = Opcode::Add;
-                    switch (a.op) {
-                        case AssignOp::AddAssign: binOp = isFloat ? Opcode::FAdd : Opcode::Add; break;
-                        case AssignOp::SubAssign: binOp = isFloat ? Opcode::FSub : Opcode::Sub; break;
-                        case AssignOp::MulAssign: binOp = isFloat ? Opcode::FMul : Opcode::Mul; break;
-                        case AssignOp::DivAssign: binOp = isFloat ? Opcode::FDiv : (isUnsigned ? Opcode::UDiv : Opcode::SDiv); break;
-                        case AssignOp::ModAssign: binOp = isUnsigned ? Opcode::URem : Opcode::SRem; break;
-                        case AssignOp::AndAssign: binOp = Opcode::And; break;
-                        case AssignOp::OrAssign:  binOp = Opcode::Or; break;
-                        case AssignOp::XorAssign: binOp = Opcode::Xor; break;
-                        case AssignOp::ShlAssign: binOp = Opcode::Shl; break;
-                        case AssignOp::ShrAssign: binOp = isUnsigned ? Opcode::LShr : Opcode::AShr; break;
-                        default: break;
-                    }
-
-                    Instruction bin;
-                    bin.opcode = binOp;
-                    bin.result = nextValueId();
-                    bin.op1    = load.result;
-                    bin.op2    = val;
-                    bin.type   = ty;
-                    emit(bin);
-
-                    Instruction store;
-                    store.opcode = Opcode::Store;
-                    store.op1    = ptr;
-                    store.op2    = bin.result;
-                    emit(store);
-                    return bin.result;
                 }
+                return emitCompoundAssign(ptr, ty, a.op, val, valTy);
             } else if (a.target->kind == ExprKind::Field) {
                 auto& fe = static_cast<FieldExpr&>(*a.target);
 
-                // Structure-of-Arrays (SoA) field store
-                if (fe.object->kind == ExprKind::Index) {
-                    auto& idx = static_cast<IndexExpr&>(*fe.object);
-                    auto arrTy = checker_.getExprType(idx.array.get());
-                    if (arrTy && arrTy->isArray() && arrTy->elementType &&
-                        arrTy->elementType->isRecord() && arrTy->elementType->layoutDirective == 2 /* SoA */) {
-                        auto elemRecTy = arrTy->elementType;
-                        int fieldIdx = elemRecTy->getFieldIndex(fe.fieldName);
-                        auto f = elemRecTy->findField(fe.fieldName);
-                        auto fieldTy = f ? f->type : checker_.context().getI32();
+                if (auto soaRes = tryEmitSoAFieldPtr(fe)) {
+                    ValueId val = lowerExpr(*a.value);
+                    auto valTy = checker_.getExprType(a.value.get());
+                    return emitCompoundAssign(soaRes->first, soaRes->second, a.op, val, valTy);
+                }
 
-                        auto bundlePtr = getStructPointer(*idx.array);
-                        auto idxVal = lowerExpr(*idx.index);
+                auto baseTy = checker_.getExprType(fe.object.get());
+                if (baseTy && baseTy->isReference()) baseTy = baseTy->elementType;
 
-                        Instruction soaGfp;
-                        soaGfp.opcode = Opcode::SoAGetFieldPtr;
-                        soaGfp.result = nextValueId();
-                        soaGfp.op1    = bundlePtr;
-                        soaGfp.op2    = idxVal;
-                        soaGfp.intImm = fieldIdx;
-                        soaGfp.strImm = elemRecTy->structName;
-                        soaGfp.type   = fieldTy;
-                        emit(soaGfp);
+                if (baseTy && baseTy->isSIMDVector()) {
+                    ValueId vecPtr = getStructPointer(*fe.object);
+                    ValueId val = lowerExpr(*a.value);
+                    auto valTy = checker_.getExprType(a.value.get());
+                    const sema::Type* elemTy = baseTy->elementType ? baseTy->elementType : checker_.context().getF32();
 
-                        val = emitCastIfNeeded(val, valTy, fieldTy);
+                    uint32_t lane = 0;
+                    if (fe.fieldName == "x" || fe.fieldName == "r") lane = 0;
+                    else if (fe.fieldName == "y" || fe.fieldName == "g") lane = 1;
+                    else if (fe.fieldName == "z" || fe.fieldName == "b") lane = 2;
+                    else if (fe.fieldName == "w" || fe.fieldName == "a") lane = 3;
 
-                        if (a.op == AssignOp::Assign) {
-                            Instruction store;
-                            store.opcode = Opcode::Store;
-                            store.op1    = soaGfp.result;
-                            store.op2    = val;
-                            emit(store);
-                            return val;
-                        } else {
-                            Instruction load;
-                            load.opcode = Opcode::Load;
-                            load.result = nextValueId();
-                            load.op1    = soaGfp.result;
-                            load.type   = fieldTy;
-                            emit(load);
+                    Instruction loadVec;
+                    loadVec.opcode = Opcode::Load;
+                    loadVec.result = nextValueId();
+                    loadVec.op1    = vecPtr;
+                    loadVec.type   = baseTy;
+                    emit(loadVec);
 
-                            bool isFloat = fieldTy && fieldTy->isFloat();
-                            bool isUnsigned = fieldTy && fieldTy->isUnsignedInteger();
-                            Opcode binOp = isFloat ? Opcode::FAdd : Opcode::Add;
-                            switch (a.op) {
-                                case AssignOp::AddAssign: binOp = isFloat ? Opcode::FAdd : Opcode::Add; break;
-                                case AssignOp::SubAssign: binOp = isFloat ? Opcode::FSub : Opcode::Sub; break;
-                                case AssignOp::MulAssign: binOp = isFloat ? Opcode::FMul : Opcode::Mul; break;
-                                case AssignOp::DivAssign: binOp = isFloat ? Opcode::FDiv : (isUnsigned ? Opcode::UDiv : Opcode::SDiv); break;
-                                case AssignOp::ModAssign: binOp = isUnsigned ? Opcode::URem : Opcode::SRem; break;
-                                case AssignOp::AndAssign: binOp = Opcode::And; break;
-                                case AssignOp::OrAssign:  binOp = Opcode::Or; break;
-                                case AssignOp::XorAssign: binOp = Opcode::Xor; break;
-                                case AssignOp::ShlAssign: binOp = Opcode::Shl; break;
-                                case AssignOp::ShrAssign: binOp = isUnsigned ? Opcode::LShr : Opcode::AShr; break;
-                                default: break;
-                            }
-                            Instruction bin;
-                            bin.opcode = binOp;
-                            bin.result = nextValueId();
-                            bin.op1    = load.result;
-                            bin.op2    = val;
-                            bin.type   = fieldTy;
-                            emit(bin);
-
-                            Instruction store;
-                            store.opcode = Opcode::Store;
-                            store.op1    = soaGfp.result;
-                            store.op2    = bin.result;
-                            emit(store);
-                            return bin.result;
-                        }
+                    ValueId rhsScalar = emitCastIfNeeded(val, valTy, elemTy);
+                    ValueId newScalar = rhsScalar;
+                    if (a.op != AssignOp::Assign) {
+                        Instruction ext;
+                        ext.opcode = Opcode::VecExtract;
+                        ext.result = nextValueId();
+                        ext.op1    = loadVec.result;
+                        ext.intImm = static_cast<int64_t>(lane);
+                        ext.type   = elemTy;
+                        emit(ext);
+                        newScalar = applyScalarOp(ext.result, elemTy, a.op, rhsScalar);
                     }
+
+                    Instruction ins;
+                    ins.opcode = Opcode::VecInsert;
+                    ins.result = nextValueId();
+                    ins.op1    = loadVec.result;
+                    ins.op2    = newScalar;
+                    ins.intImm = static_cast<int64_t>(lane);
+                    ins.type   = baseTy;
+                    emit(ins);
+
+                    Instruction st;
+                    st.opcode = Opcode::Store;
+                    st.op1    = vecPtr;
+                    st.op2    = ins.result;
+                    emit(st);
+                    return newScalar;
                 }
 
                 auto structPtr = getStructPointer(*fe.object);
-                auto baseTy = checker_.getExprType(fe.object.get());
-                if (baseTy && baseTy->isReference()) baseTy = baseTy->elementType;
                 int fieldIdx = baseTy ? baseTy->getFieldIndex(fe.fieldName) : 0;
                 auto f = baseTy ? baseTy->findField(fe.fieldName) : nullptr;
                 auto fieldTy = f ? f->type : checker_.context().getI32();
@@ -4816,114 +7521,111 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
                 gfp.strImm = baseTy ? baseTy->structName : "";
                 emit(gfp);
 
-                if (a.op == AssignOp::Assign) {
-                    val = emitCastIfNeeded(val, valTy, fieldTy);
-                    Instruction store;
-                    store.opcode = Opcode::Store;
-                    store.op1    = gfp.result;
-                    store.op2    = val;
-                    emit(store);
-                    return val;
-                } else {
-                    if (!fieldTy || !fieldTy->isPointer()) {
-                        val = emitCastIfNeeded(val, valTy, fieldTy);
-                    }
-                    Instruction load;
-                    load.opcode = Opcode::Load;
-                    load.result = nextValueId();
-                    load.op1    = gfp.result;
-                    load.type   = fieldTy;
-                    emit(load);
-
-                    bool isFloat = fieldTy && fieldTy->isFloat();
-                    bool isUnsigned = fieldTy && fieldTy->isUnsignedInteger();
-
-                    if (fieldTy && fieldTy->isPointer() && (a.op == AssignOp::AddAssign || a.op == AssignOp::SubAssign)) {
-                        ValueId stepVal = val;
-                        if (a.op == AssignOp::SubAssign) {
-                            Instruction zeroConst;
-                            zeroConst.opcode = Opcode::IConst;
-                            zeroConst.result = nextValueId();
-                            zeroConst.intImm = 0;
-                            zeroConst.type   = valTy ? valTy : checker_.context().getI64();
-                            emit(zeroConst);
-
-                            Instruction neg;
-                            neg.opcode = Opcode::Sub;
-                            neg.result = nextValueId();
-                            neg.op1    = zeroConst.result;
-                            neg.op2    = val;
-                            neg.type   = valTy ? valTy : checker_.context().getI64();
-                            emit(neg);
-                            stepVal = neg.result;
-                        }
-                        Instruction gep;
-                        gep.opcode = Opcode::GetArrayElemPtr;
-                        gep.result = nextValueId();
-                        gep.op1    = load.result;
-                        gep.op2    = stepVal;
-                        gep.type   = fieldTy->elementType ? fieldTy->elementType : checker_.context().getI8();
-                        emit(gep);
-
-                        Instruction store;
-                        store.opcode = Opcode::Store;
-                        store.op1    = gfp.result;
-                        store.op2    = gep.result;
-                        emit(store);
-                        return gep.result;
-                    }
-
-                    Opcode binOp = Opcode::Add;
-                    switch (a.op) {
-                        case AssignOp::AddAssign: binOp = isFloat ? Opcode::FAdd : Opcode::Add; break;
-                        case AssignOp::SubAssign: binOp = isFloat ? Opcode::FSub : Opcode::Sub; break;
-                        case AssignOp::MulAssign: binOp = isFloat ? Opcode::FMul : Opcode::Mul; break;
-                        case AssignOp::DivAssign: binOp = isFloat ? Opcode::FDiv : (isUnsigned ? Opcode::UDiv : Opcode::SDiv); break;
-                        case AssignOp::ModAssign: binOp = isUnsigned ? Opcode::URem : Opcode::SRem; break;
-                        case AssignOp::AndAssign: binOp = Opcode::And; break;
-                        case AssignOp::OrAssign:  binOp = Opcode::Or; break;
-                        case AssignOp::XorAssign: binOp = Opcode::Xor; break;
-                        case AssignOp::ShlAssign: binOp = Opcode::Shl; break;
-                        case AssignOp::ShrAssign: binOp = isUnsigned ? Opcode::LShr : Opcode::AShr; break;
-                        default: break;
-                    }
-
-                    Instruction bin;
-                    bin.opcode = binOp;
-                    bin.result = nextValueId();
-                    bin.op1    = load.result;
-                    bin.op2    = val;
-                    bin.type   = fieldTy;
-                    emit(bin);
-
-                    Instruction store;
-                    store.opcode = Opcode::Store;
-                    store.op1    = gfp.result;
-                    store.op2    = bin.result;
-                    emit(store);
-                    return bin.result;
-                }
+                ValueId val = lowerExpr(*a.value);
+                auto valTy = checker_.getExprType(a.value.get());
+                return emitCompoundAssign(gfp.result, fieldTy, a.op, val, valTy);
             } else if (a.target->kind == ExprKind::Index) {
                 auto& idxExpr = static_cast<IndexExpr&>(*a.target);
                 auto arrTy = checker_.getExprType(idxExpr.array.get());
                 if (arrTy && arrTy->isReference()) arrTy = arrTy->elementType;
+
+                if (arrTy && arrTy->isSIMDVector()) {
+                    ValueId vecPtr = getStructPointer(*idxExpr.array);
+                    ValueId idxVal = lowerExpr(*idxExpr.index);
+                    ValueId idx32 = emitCastIfNeeded(idxVal, checker_.getExprType(idxExpr.index.get()), checker_.context().getI32());
+                    ValueId val = lowerExpr(*a.value);
+                    auto valTy = checker_.getExprType(a.value.get());
+                    const sema::Type* elemTy = arrTy->elementType ? arrTy->elementType : checker_.context().getF32();
+
+                    Instruction loadVec;
+                    loadVec.opcode = Opcode::Load;
+                    loadVec.result = nextValueId();
+                    loadVec.op1    = vecPtr;
+                    loadVec.type   = arrTy;
+                    emit(loadVec);
+
+                    ValueId rhsScalar = emitCastIfNeeded(val, valTy, elemTy);
+                    ValueId newScalar = rhsScalar;
+                    if (a.op != AssignOp::Assign) {
+                        Instruction ext;
+                        ext.opcode = Opcode::VecExtract;
+                        ext.result = nextValueId();
+                        ext.op1    = loadVec.result;
+                        ext.op2    = idx32;
+                        ext.type   = elemTy;
+                        emit(ext);
+                        newScalar = applyScalarOp(ext.result, elemTy, a.op, rhsScalar);
+                    }
+
+                    Instruction ins;
+                    ins.opcode = Opcode::VecInsert;
+                    ins.result = nextValueId();
+                    ins.op1    = loadVec.result;
+                    ins.op2    = newScalar;
+                    ins.op3    = idx32;
+                    ins.type   = arrTy;
+                    emit(ins);
+
+                    Instruction st;
+                    st.opcode = Opcode::Store;
+                    st.op1    = vecPtr;
+                    st.op2    = ins.result;
+                    emit(st);
+                    return newScalar;
+                }
+
                 if (arrTy && arrTy->isRecord()) {
                     auto objPtr = getStructPointer(*idxExpr.array);
                     auto idxVal = lowerExpr(*idxExpr.index);
+                    ValueId val = lowerExpr(*a.value);
+                    auto valTy = checker_.getExprType(a.value.get());
                     std::string recName = arrTy->structName;
+
+                    ValueId storedVal = val;
+                    if (a.op != AssignOp::Assign) {
+                        std::string getMethod = !idxExpr.overloadedMethod.empty() ? idxExpr.overloadedMethod : "get";
+                        const sema::MethodType* getM = arrTy->findMethod(getMethod, 1);
+                        if (!getM && getMethod != "get") getM = arrTy->findMethod("get", 1);
+                        const sema::Type* elemTy = (getM && getM->returnType) ? getM->returnType : checker_.getExprType(&expr);
+                        if (!elemTy) elemTy = valTy ? valTy : checker_.context().getI32();
+
+                        Instruction getCall;
+                        getCall.opcode = Opcode::Call;
+                        getCall.result = nextValueId();
+                        getCall.type   = elemTy;
+                        getCall.strImm = sema::mangleMethodName(
+                            (getM && !getM->definingClass.empty()) ? getM->definingClass : recName,
+                            getM ? getM->name : getMethod,
+                            1);
+                        getCall.callArgs = { objPtr, idxVal };
+                        emit(getCall);
+
+                        if (elemTy->isReference()) {
+                            return emitCompoundAssign(getCall.result, elemTy->elementType, a.op, val, valTy);
+                        }
+                        ValueId castedRhs = emitCastIfNeeded(val, valTy, elemTy);
+                        storedVal = applyScalarOp(getCall.result, elemTy, a.op, castedRhs);
+                    }
+
+                    const sema::MethodType* setM = arrTy->findMethod("set", 2);
+                    std::string setRec = (setM && !setM->definingClass.empty()) ? setM->definingClass : recName;
                     Instruction callInst;
                     callInst.opcode = Opcode::Call;
                     callInst.result = InvalidValue;
                     callInst.type   = checker_.context().getVoid();
-                    callInst.strImm = recName + "_set";
-                    callInst.callArgs = { objPtr, idxVal, val };
+                    callInst.strImm = sema::mangleMethodName(setRec, "set", 2);
+                    callInst.callArgs = { objPtr, idxVal, storedVal };
                     emit(callInst);
-                    return val;
+                    return storedVal;
                 }
+
                 if (arrTy && arrTy->isSlab()) {
                     auto slabPtr = getStructPointer(*idxExpr.array);
                     auto hVal = lowerExpr(*idxExpr.index);
+                    ValueId val = lowerExpr(*a.value);
+                    auto valTy = checker_.getExprType(a.value.get());
                     auto elemTy = checker_.getExprType(&expr);
+
                     Instruction getInst;
                     getInst.opcode = Opcode::SlabGet;
                     getInst.result = nextValueId();
@@ -4932,88 +7634,19 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
                     getInst.op2    = hVal;
                     emit(getInst);
 
-                    val = emitCastIfNeeded(val, valTy, elemTy);
-
-                    if (a.op != AssignOp::Assign) {
-                        Instruction load;
-                        load.opcode = Opcode::Load;
-                        load.result = nextValueId();
-                        load.op1    = getInst.result;
-                        load.type   = elemTy;
-                        emit(load);
-
-                        if (elemTy && elemTy->isPointer() && (a.op == AssignOp::AddAssign || a.op == AssignOp::SubAssign)) {
-                            ValueId stepVal = val;
-                            if (a.op == AssignOp::SubAssign) {
-                                Instruction zeroConst;
-                                zeroConst.opcode = Opcode::IConst;
-                                zeroConst.result = nextValueId();
-                                zeroConst.intImm = 0;
-                                zeroConst.type   = valTy ? valTy : checker_.context().getI64();
-                                emit(zeroConst);
-
-                                Instruction neg;
-                                neg.opcode = Opcode::Sub;
-                                neg.result = nextValueId();
-                                neg.op1    = zeroConst.result;
-                                neg.op2    = val;
-                                neg.type   = valTy ? valTy : checker_.context().getI64();
-                                emit(neg);
-                                stepVal = neg.result;
-                            }
-                            Instruction gep;
-                            gep.opcode = Opcode::GetArrayElemPtr;
-                            gep.result = nextValueId();
-                            gep.op1    = load.result;
-                            gep.op2    = stepVal;
-                            gep.type   = elemTy->elementType ? elemTy->elementType : checker_.context().getI8();
-                            emit(gep);
-                            val = gep.result;
-                        } else {
-                            bool isFloat = elemTy && elemTy->isFloat();
-                            bool isUnsigned = elemTy && elemTy->isUnsignedInteger();
-                            Opcode binOp = isFloat ? Opcode::FAdd : Opcode::Add;
-                            switch (a.op) {
-                                case AssignOp::AddAssign: binOp = isFloat ? Opcode::FAdd : Opcode::Add; break;
-                                case AssignOp::SubAssign: binOp = isFloat ? Opcode::FSub : Opcode::Sub; break;
-                                case AssignOp::MulAssign: binOp = isFloat ? Opcode::FMul : Opcode::Mul; break;
-                                case AssignOp::DivAssign: binOp = isFloat ? Opcode::FDiv : (isUnsigned ? Opcode::UDiv : Opcode::SDiv); break;
-                                case AssignOp::ModAssign: binOp = isUnsigned ? Opcode::URem : Opcode::SRem; break;
-                                case AssignOp::AndAssign: binOp = Opcode::And; break;
-                                case AssignOp::OrAssign:  binOp = Opcode::Or; break;
-                                case AssignOp::XorAssign: binOp = Opcode::Xor; break;
-                                case AssignOp::ShlAssign: binOp = Opcode::Shl; break;
-                                case AssignOp::ShrAssign: binOp = isUnsigned ? Opcode::LShr : Opcode::AShr; break;
-                                default: break;
-                            }
-                            Instruction bin;
-                            bin.opcode = binOp;
-                            bin.result = nextValueId();
-                            bin.type   = elemTy;
-                            bin.op1    = load.result;
-                            bin.op2    = val;
-                            emit(bin);
-                            val = bin.result;
-                        }
-                    }
-
-                    Instruction store;
-                    store.opcode = Opcode::Store;
-                    store.op1    = getInst.result;
-                    store.op2    = val;
-                    emit(store);
-                    return val;
+                    return emitCompoundAssign(getInst.result, elemTy, a.op, val, valTy);
                 }
 
                 auto arrVal = lowerExpr(*idxExpr.array);
                 auto idxVal = lowerExpr(*idxExpr.index);
+                ValueId val = lowerExpr(*a.value);
+                auto valTy = checker_.getExprType(a.value.get());
                 auto elemTy = checker_.getExprType(&expr);
 
                 if (a.op == AssignOp::Assign || (!elemTy || !elemTy->isPointer())) {
                     val = emitCastIfNeeded(val, valTy, elemTy);
                 }
 
-                // Insert bounds check if known size or view
                 if (arrTy && (arrTy->isArrayView() || arrTy->arraySize >= 0)) {
                     Instruction chk;
                     chk.opcode = Opcode::BoundsCheck;
@@ -5059,31 +7692,7 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
                         emit(gep);
                         val = gep.result;
                     } else {
-                        bool isFloat = elemTy && elemTy->isFloat();
-                        bool isUnsigned = elemTy && elemTy->isUnsignedInteger();
-                        Opcode binOp = isFloat ? Opcode::FAdd : Opcode::Add;
-                        switch (a.op) {
-                            case AssignOp::AddAssign: binOp = isFloat ? Opcode::FAdd : Opcode::Add; break;
-                            case AssignOp::SubAssign: binOp = isFloat ? Opcode::FSub : Opcode::Sub; break;
-                            case AssignOp::MulAssign: binOp = isFloat ? Opcode::FMul : Opcode::Mul; break;
-                            case AssignOp::DivAssign: binOp = isFloat ? Opcode::FDiv : (isUnsigned ? Opcode::UDiv : Opcode::SDiv); break;
-                            case AssignOp::ModAssign: binOp = isUnsigned ? Opcode::URem : Opcode::SRem; break;
-                            case AssignOp::AndAssign: binOp = Opcode::And; break;
-                            case AssignOp::OrAssign:  binOp = Opcode::Or; break;
-                            case AssignOp::XorAssign: binOp = Opcode::Xor; break;
-                            case AssignOp::ShlAssign: binOp = Opcode::Shl; break;
-                            case AssignOp::ShrAssign: binOp = isUnsigned ? Opcode::LShr : Opcode::AShr; break;
-                            default: break;
-                        }
-
-                        Instruction bin;
-                        bin.opcode = binOp;
-                        bin.result = nextValueId();
-                        bin.op1    = load.result;
-                        bin.op2    = val;
-                        bin.type   = elemTy;
-                        emit(bin);
-                        val = bin.result;
+                        val = applyScalarOp(load.result, elemTy, a.op, val);
                     }
                 }
 
@@ -5094,93 +7703,18 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
                 store.op3    = val;
                 emit(store);
                 return val;
-            } else if (a.target->kind == ExprKind::Unary) {
+            } else if (a.target->kind == ExprKind::Unary &&
+                       static_cast<UnaryExpr&>(*a.target).op == UnaryOp::Deref) {
                 auto& un = static_cast<UnaryExpr&>(*a.target);
-                if (un.op == UnaryOp::Deref) {
-                    auto ptrVal = lowerExpr(*un.operand);
-                    auto elemTy = checker_.getExprType(&expr);
-                    if (a.op == AssignOp::Assign || (!elemTy || !elemTy->isPointer())) {
-                        val = emitCastIfNeeded(val, valTy, elemTy);
-                    }
-
-                    if (a.op != AssignOp::Assign) {
-                        Instruction load;
-                        load.opcode = Opcode::Load;
-                        load.result = nextValueId();
-                        load.op1    = ptrVal;
-                        load.type   = elemTy;
-                        emit(load);
-
-                        if (elemTy && elemTy->isPointer() && (a.op == AssignOp::AddAssign || a.op == AssignOp::SubAssign)) {
-                            ValueId stepVal = val;
-                            if (a.op == AssignOp::SubAssign) {
-                                Instruction zeroConst;
-                                zeroConst.opcode = Opcode::IConst;
-                                zeroConst.result = nextValueId();
-                                zeroConst.intImm = 0;
-                                zeroConst.type   = valTy ? valTy : checker_.context().getI64();
-                                emit(zeroConst);
-
-                                Instruction neg;
-                                neg.opcode = Opcode::Sub;
-                                neg.result = nextValueId();
-                                neg.op1    = zeroConst.result;
-                                neg.op2    = val;
-                                neg.type   = valTy ? valTy : checker_.context().getI64();
-                                emit(neg);
-                                stepVal = neg.result;
-                            }
-                            Instruction gep;
-                            gep.opcode = Opcode::GetArrayElemPtr;
-                            gep.result = nextValueId();
-                            gep.op1    = load.result;
-                            gep.op2    = stepVal;
-                            gep.type   = elemTy->elementType ? elemTy->elementType : checker_.context().getI8();
-                            emit(gep);
-                            val = gep.result;
-                        } else {
-                            bool isFloat = elemTy && elemTy->isFloat();
-                            bool isUnsigned = elemTy && elemTy->isUnsignedInteger();
-                            Opcode binOp = isFloat ? Opcode::FAdd : Opcode::Add;
-                            switch (a.op) {
-                                case AssignOp::AddAssign: binOp = isFloat ? Opcode::FAdd : Opcode::Add; break;
-                                case AssignOp::SubAssign: binOp = isFloat ? Opcode::FSub : Opcode::Sub; break;
-                                case AssignOp::MulAssign: binOp = isFloat ? Opcode::FMul : Opcode::Mul; break;
-                                case AssignOp::DivAssign: binOp = isFloat ? Opcode::FDiv : (isUnsigned ? Opcode::UDiv : Opcode::SDiv); break;
-                                case AssignOp::ModAssign: binOp = isUnsigned ? Opcode::URem : Opcode::SRem; break;
-                                case AssignOp::AndAssign: binOp = Opcode::And; break;
-                                case AssignOp::OrAssign:  binOp = Opcode::Or; break;
-                                case AssignOp::XorAssign: binOp = Opcode::Xor; break;
-                                case AssignOp::ShlAssign: binOp = Opcode::Shl; break;
-                                case AssignOp::ShrAssign: binOp = isUnsigned ? Opcode::LShr : Opcode::AShr; break;
-                                default: break;
-                            }
-                            Instruction bin;
-                            bin.opcode = binOp;
-                            bin.result = nextValueId();
-                            bin.op1    = load.result;
-                            bin.op2    = val;
-                            bin.type   = elemTy;
-                            emit(bin);
-                            val = bin.result;
-                        }
-                    }
-
-                    Instruction store;
-                    store.opcode = Opcode::Store;
-                    store.op1    = ptrVal;
-                    store.op2    = val;
-                    emit(store);
-                    return val;
-                }
+                auto ptrVal = lowerExpr(*un.operand);
+                auto elemTy = checker_.getExprType(&expr);
+                ValueId val = lowerExpr(*a.value);
+                auto valTy = checker_.getExprType(a.value.get());
+                return emitCompoundAssign(ptrVal, elemTy, a.op, val, valTy);
             } else if (a.target->kind == ExprKind::TupleIndex) {
                 auto& tie = static_cast<TupleIndexExpr&>(*a.target);
                 auto basePtr = getStructPointer(*tie.tuple);
                 auto elemTy = checker_.getExprType(&expr);
-                if (a.op == AssignOp::Assign || (!elemTy || !elemTy->isPointer())) {
-                    val = emitCastIfNeeded(val, valTy, elemTy);
-                }
-
                 Instruction gfp;
                 gfp.opcode = Opcode::GetFieldPtr;
                 gfp.result = nextValueId();
@@ -5189,155 +7723,18 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
                 gfp.type   = elemTy;
                 emit(gfp);
 
-                if (a.op != AssignOp::Assign) {
-                    Instruction load;
-                    load.opcode = Opcode::Load;
-                    load.result = nextValueId();
-                    load.op1    = gfp.result;
-                    load.type   = elemTy;
-                    emit(load);
-
-                    if (elemTy && elemTy->isPointer() && (a.op == AssignOp::AddAssign || a.op == AssignOp::SubAssign)) {
-                        ValueId stepVal = val;
-                        if (a.op == AssignOp::SubAssign) {
-                            Instruction zeroConst;
-                            zeroConst.opcode = Opcode::IConst;
-                            zeroConst.result = nextValueId();
-                            zeroConst.intImm = 0;
-                            zeroConst.type   = valTy ? valTy : checker_.context().getI64();
-                            emit(zeroConst);
-
-                            Instruction neg;
-                            neg.opcode = Opcode::Sub;
-                            neg.result = nextValueId();
-                            neg.op1    = zeroConst.result;
-                            neg.op2    = val;
-                            neg.type   = valTy ? valTy : checker_.context().getI64();
-                            emit(neg);
-                            stepVal = neg.result;
-                        }
-                        Instruction gep;
-                        gep.opcode = Opcode::GetArrayElemPtr;
-                        gep.result = nextValueId();
-                        gep.op1    = load.result;
-                        gep.op2    = stepVal;
-                        gep.type   = elemTy->elementType ? elemTy->elementType : checker_.context().getI8();
-                        emit(gep);
-                        val = gep.result;
-                    } else {
-                        bool isFloat = elemTy && elemTy->isFloat();
-                        bool isUnsigned = elemTy && elemTy->isUnsignedInteger();
-                        Opcode binOp = isFloat ? Opcode::FAdd : Opcode::Add;
-                        switch (a.op) {
-                            case AssignOp::AddAssign: binOp = isFloat ? Opcode::FAdd : Opcode::Add; break;
-                            case AssignOp::SubAssign: binOp = isFloat ? Opcode::FSub : Opcode::Sub; break;
-                            case AssignOp::MulAssign: binOp = isFloat ? Opcode::FMul : Opcode::Mul; break;
-                            case AssignOp::DivAssign: binOp = isFloat ? Opcode::FDiv : (isUnsigned ? Opcode::UDiv : Opcode::SDiv); break;
-                            case AssignOp::ModAssign: binOp = isUnsigned ? Opcode::URem : Opcode::SRem; break;
-                            case AssignOp::AndAssign: binOp = Opcode::And; break;
-                            case AssignOp::OrAssign:  binOp = Opcode::Or; break;
-                            case AssignOp::XorAssign: binOp = Opcode::Xor; break;
-                            case AssignOp::ShlAssign: binOp = Opcode::Shl; break;
-                            case AssignOp::ShrAssign: binOp = isUnsigned ? Opcode::LShr : Opcode::AShr; break;
-                            default: break;
-                        }
-
-                        Instruction bin;
-                        bin.opcode = binOp;
-                        bin.result = nextValueId();
-                        bin.op1    = load.result;
-                        bin.op2    = val;
-                        bin.type   = elemTy;
-                        emit(bin);
-                        val = bin.result;
-                    }
-                }
-
-                Instruction store;
-                store.opcode = Opcode::Store;
-                store.op1    = gfp.result;
-                store.op2    = val;
-                emit(store);
-                return val;
+                ValueId val = lowerExpr(*a.value);
+                auto valTy = checker_.getExprType(a.value.get());
+                return emitCompoundAssign(gfp.result, elemTy, a.op, val, valTy);
             } else {
                 auto [ptr, elemTy] = getLValuePointer(*a.target);
+                ValueId val = lowerExpr(*a.value);
+                auto valTy = checker_.getExprType(a.value.get());
                 if (ptr != InvalidValue) {
-                    if (a.op == AssignOp::Assign || (!elemTy || !elemTy->isPointer())) {
-                        val = emitCastIfNeeded(val, valTy, elemTy);
-                    }
-                    if (a.op != AssignOp::Assign) {
-                        Instruction load;
-                        load.opcode = Opcode::Load;
-                        load.result = nextValueId();
-                        load.op1    = ptr;
-                        load.type   = elemTy;
-                        emit(load);
-
-                        if (elemTy && elemTy->isPointer() && (a.op == AssignOp::AddAssign || a.op == AssignOp::SubAssign)) {
-                            ValueId stepVal = val;
-                            if (a.op == AssignOp::SubAssign) {
-                                Instruction zeroConst;
-                                zeroConst.opcode = Opcode::IConst;
-                                zeroConst.result = nextValueId();
-                                zeroConst.intImm = 0;
-                                zeroConst.type   = valTy ? valTy : checker_.context().getI64();
-                                emit(zeroConst);
-
-                                Instruction neg;
-                                neg.opcode = Opcode::Sub;
-                                neg.result = nextValueId();
-                                neg.op1    = zeroConst.result;
-                                neg.op2    = val;
-                                neg.type   = valTy ? valTy : checker_.context().getI64();
-                                emit(neg);
-                                stepVal = neg.result;
-                            }
-                            Instruction gep;
-                            gep.opcode = Opcode::GetArrayElemPtr;
-                            gep.result = nextValueId();
-                            gep.op1    = load.result;
-                            gep.op2    = stepVal;
-                            gep.type   = elemTy->elementType ? elemTy->elementType : checker_.context().getI8();
-                            emit(gep);
-                            val = gep.result;
-                        } else {
-                            bool isFloat = elemTy && elemTy->isFloat();
-                            bool isUnsigned = elemTy && elemTy->isUnsignedInteger();
-                            Opcode binOp = isFloat ? Opcode::FAdd : Opcode::Add;
-                            switch (a.op) {
-                                case AssignOp::AddAssign: binOp = isFloat ? Opcode::FAdd : Opcode::Add; break;
-                                case AssignOp::SubAssign: binOp = isFloat ? Opcode::FSub : Opcode::Sub; break;
-                                case AssignOp::MulAssign: binOp = isFloat ? Opcode::FMul : Opcode::Mul; break;
-                                case AssignOp::DivAssign: binOp = isFloat ? Opcode::FDiv : (isUnsigned ? Opcode::UDiv : Opcode::SDiv); break;
-                                case AssignOp::ModAssign: binOp = isUnsigned ? Opcode::URem : Opcode::SRem; break;
-                                case AssignOp::AndAssign: binOp = Opcode::And; break;
-                                case AssignOp::OrAssign:  binOp = Opcode::Or; break;
-                                case AssignOp::XorAssign: binOp = Opcode::Xor; break;
-                                case AssignOp::ShlAssign: binOp = Opcode::Shl; break;
-                                case AssignOp::ShrAssign: binOp = isUnsigned ? Opcode::LShr : Opcode::AShr; break;
-                                default: break;
-                            }
-
-                            Instruction bin;
-                            bin.opcode = binOp;
-                            bin.result = nextValueId();
-                            bin.op1    = load.result;
-                            bin.op2    = val;
-                            bin.type   = elemTy;
-                            emit(bin);
-                            val = bin.result;
-                        }
-                    }
-
-                    Instruction store;
-                    store.opcode = Opcode::Store;
-                    store.op1    = ptr;
-                    store.op2    = val;
-                    emit(store);
-                    return val;
+                    return emitCompoundAssign(ptr, elemTy, a.op, val, valTy);
                 }
+                return val;
             }
-            return val;
         }
         case ExprKind::Call: {
             auto& call = static_cast<CallExpr&>(expr);
@@ -6031,8 +8428,18 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
 
             // If not a global function, check if it's an unqualified method call on 'this'
             const sema::MethodType* thisMethod = nullptr;
-            if (!fnTy && currentRecord_) {
-                thisMethod = currentRecord_->findMethod(call.callee);
+            if (!fnTy && !call.calleeExpr && currentRecord_) {
+                thisMethod = currentRecord_->findMethod(call.callee, call.args.size());
+                if (!thisMethod) {
+                    thisMethod = currentRecord_->findMethod(call.callee);
+                }
+            }
+
+            // Rvalue constructor syntax `Vec2(1, 2)` without `new`
+            if (!fnTy && !thisMethod && !call.calleeExpr) {
+                if (const sema::Type* recTy = checker_.context().findRecord(call.callee)) {
+                    return lowerConstructRecord(*recTy, call.args);
+                }
             }
 
             std::vector<ValueId> args;
@@ -6040,49 +8447,13 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
                 args.push_back(currentThisValue_); // this receiver
                 for (size_t i = 0; i < call.args.size(); ++i) {
                     const sema::Type* expectedParamTy = (i < thisMethod->paramTypes.size()) ? thisMethod->paramTypes[i] : nullptr;
-                    ValueId argVal = InvalidValue;
-                    auto argTy = checker_.getExprType(call.args[i].get());
-                    if (expectedParamTy && expectedParamTy->isReference()) {
-                        if (argTy && (argTy->isArrayView() || argTy->isArray())) {
-                            ValueId baseVal = lowerExpr(*call.args[i]);
-                            Instruction zeroConst;
-                            zeroConst.opcode = Opcode::IConst;
-                            zeroConst.result = nextValueId();
-                            zeroConst.intImm = 0;
-                            zeroConst.type   = checker_.context().getI64();
-                            emit(zeroConst);
-
-                            Instruction gep;
-                            gep.opcode = Opcode::GetArrayElemPtr;
-                            gep.result = nextValueId();
-                            gep.op1    = baseVal;
-                            gep.op2    = zeroConst.result;
-                            gep.type   = (argTy->elementType) ? argTy->elementType : checker_.context().getU8();
-                            emit(gep);
-                            argVal = gep.result;
-                        } else if (argTy && argTy->isPointer()) {
-                            argVal = lowerExpr(*call.args[i]);
-                        } else if (call.args[i]->kind == ExprKind::IntLiteral && static_cast<const IntLiteralExpr*>(call.args[i].get())->value == 0) {
-                            Instruction nullConst;
-                            nullConst.opcode = Opcode::IConst;
-                            nullConst.result = nextValueId();
-                            nullConst.intImm = 0;
-                            nullConst.type   = checker_.context().getReference(checker_.context().getVoid(), false, /*isPointer=*/true);
-                            emit(nullConst);
-                            argVal = nullConst.result;
-                        } else {
-                            argVal = getStructPointer(*call.args[i]);
-                        }
-                    } else {
-                        argVal = lowerExpr(*call.args[i]);
-                        if (expectedParamTy) {
-                            argVal = emitCastIfNeeded(argVal, argTy, expectedParamTy);
-                        }
-                    }
-                    args.push_back(argVal);
+                    args.push_back(lowerCallArg(*call.args[i], expectedParamTy));
                 }
 
                 auto retTy = checker_.getExprType(&expr);
+                if (thisMethod->isAsync && retTy && !retTy->isTask()) {
+                    retTy = checker_.context().getTask(retTy);
+                }
                 if (thisMethod->isVirtual) {
                     Instruction cv;
                     cv.opcode   = Opcode::CallVirtual;
@@ -6100,7 +8471,7 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
                     callInst.opcode   = Opcode::Call;
                     callInst.result   = (retTy && !retTy->isVoid()) ? nextValueId() : InvalidValue;
                     callInst.type     = retTy;
-                    callInst.strImm   = recName + "_" + call.callee;
+                    callInst.strImm   = sema::mangleMethodName(recName, call.callee, call.args.size());
                     callInst.callArgs = std::move(args);
                     emit(callInst);
                     return callInst.result;
@@ -6109,6 +8480,7 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
                 ValueId indirectFnPtr = InvalidValue;
                 if (call.calleeExpr) {
                     indirectFnPtr = lowerExpr(*call.calleeExpr);
+                    fnTy = checker_.getExprType(call.calleeExpr.get());
                 } else {
                     auto* b = lookupBinding(call.callee);
                     if (b && b->type && b->type->isFunction()) {
@@ -6124,46 +8496,7 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
 
                 for (size_t i = 0; i < call.args.size(); ++i) {
                     const sema::Type* expectedParamTy = (fnTy && i < fnTy->paramTypes.size()) ? fnTy->paramTypes[i] : nullptr;
-                    ValueId argVal = InvalidValue;
-                    auto argTy = checker_.getExprType(call.args[i].get());
-                    if (expectedParamTy && expectedParamTy->isReference()) {
-                        if (argTy && (argTy->isArrayView() || argTy->isArray())) {
-                            ValueId baseVal = lowerExpr(*call.args[i]);
-                            Instruction zeroConst;
-                            zeroConst.opcode = Opcode::IConst;
-                            zeroConst.result = nextValueId();
-                            zeroConst.intImm = 0;
-                            zeroConst.type   = checker_.context().getI64();
-                            emit(zeroConst);
-
-                            Instruction gep;
-                            gep.opcode = Opcode::GetArrayElemPtr;
-                            gep.result = nextValueId();
-                            gep.op1    = baseVal;
-                            gep.op2    = zeroConst.result;
-                            gep.type   = (argTy->elementType) ? argTy->elementType : checker_.context().getU8();
-                            emit(gep);
-                            argVal = gep.result;
-                        } else if (argTy && argTy->isPointer()) {
-                            argVal = lowerExpr(*call.args[i]);
-                        } else if (call.args[i]->kind == ExprKind::IntLiteral && static_cast<const IntLiteralExpr*>(call.args[i].get())->value == 0) {
-                            Instruction nullConst;
-                            nullConst.opcode = Opcode::IConst;
-                            nullConst.result = nextValueId();
-                            nullConst.intImm = 0;
-                            nullConst.type   = checker_.context().getReference(checker_.context().getVoid(), false, /*isPointer=*/true);
-                            emit(nullConst);
-                            argVal = nullConst.result;
-                        } else {
-                            argVal = getStructPointer(*call.args[i]);
-                        }
-                    } else {
-                        argVal = lowerExpr(*call.args[i]);
-                        if (expectedParamTy) {
-                            argVal = emitCastIfNeeded(argVal, argTy, expectedParamTy);
-                        }
-                    }
-                    args.push_back(argVal);
+                    args.push_back(lowerCallArg(*call.args[i], expectedParamTy));
                 }
 
                 auto retTy = checker_.getExprType(&expr);
@@ -6195,6 +8528,8 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
                 auto& range = static_cast<RangeExpr&>(*idx.index);
                 auto elemTy = (arrTy && arrTy->elementType) ? arrTy->elementType : checker_.context().getI32();
                 bool isView = arrTy && arrTy->isArrayView();
+                auto i64Ty = checker_.context().getI64();
+                auto boolTy = checker_.context().getBool();
 
                 ValueId arrVal = lowerExpr(*idx.array);
 
@@ -6205,31 +8540,127 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
                     getLen.opcode = Opcode::GetLen;
                     getLen.result = nextValueId();
                     getLen.op1    = arrVal;
-                    getLen.type   = checker_.context().getI64();
+                    getLen.type   = i64Ty;
                     emit(getLen);
                     lenVal = getLen.result;
                 } else if (arrTy && arrTy->arraySize >= 0) {
-                    lenVal = emitIntConstant(arrTy->arraySize, checker_.context().getI64());
+                    lenVal = emitIntConstant(arrTy->arraySize, i64Ty);
                 } else {
-                    lenVal = emitIntConstant(0, checker_.context().getI64());
+                    lenVal = emitIntConstant(0, i64Ty);
                 }
 
                 // Start offset
                 ValueId startVal = InvalidValue;
                 if (range.start) {
                     startVal = lowerExpr(*range.start);
-                    startVal = emitCastIfNeeded(startVal, checker_.getExprType(range.start.get()), checker_.context().getI64());
+                    startVal = emitCastIfNeeded(startVal, checker_.getExprType(range.start.get()), i64Ty);
                 } else {
-                    startVal = emitIntConstant(0, checker_.context().getI64());
+                    startVal = emitIntConstant(0, i64Ty);
                 }
 
                 // End offset
                 ValueId endVal = InvalidValue;
                 if (range.end) {
                     endVal = lowerExpr(*range.end);
-                    endVal = emitCastIfNeeded(endVal, checker_.getExprType(range.end.get()), checker_.context().getI64());
+                    endVal = emitCastIfNeeded(endVal, checker_.getExprType(range.end.get()), i64Ty);
                 } else {
                     endVal = lenVal;
+                }
+
+                // Runtime slice bounds checks: require 0 <= start <= end <= len
+                if (arrTy && (isView || arrTy->arraySize >= 0) && currentFunction_) {
+                    ValueId zero64 = emitIntConstant(0, i64Ty);
+
+                    Instruction badStartNeg;
+                    badStartNeg.opcode = Opcode::ICmpSLt;
+                    badStartNeg.result = nextValueId();
+                    badStartNeg.op1    = startVal;
+                    badStartNeg.op2    = zero64;
+                    badStartNeg.type   = boolTy;
+                    emit(badStartNeg);
+
+                    Instruction badEndLtStart;
+                    badEndLtStart.opcode = Opcode::ICmpSLt;
+                    badEndLtStart.result = nextValueId();
+                    badEndLtStart.op1    = endVal;
+                    badEndLtStart.op2    = startVal;
+                    badEndLtStart.type   = boolTy;
+                    emit(badEndLtStart);
+
+                    Instruction badEndGtLen;
+                    badEndGtLen.opcode = Opcode::ICmpSGt;
+                    badEndGtLen.result = nextValueId();
+                    badEndGtLen.op1    = endVal;
+                    badEndGtLen.op2    = lenVal;
+                    badEndGtLen.type   = boolTy;
+                    emit(badEndGtLen);
+
+                    Instruction bad12;
+                    bad12.opcode = Opcode::Or;
+                    bad12.result = nextValueId();
+                    bad12.op1    = badStartNeg.result;
+                    bad12.op2    = badEndLtStart.result;
+                    bad12.type   = boolTy;
+                    emit(bad12);
+
+                    Instruction anyBad;
+                    anyBad.opcode = Opcode::Or;
+                    anyBad.result = nextValueId();
+                    anyBad.op1    = bad12.result;
+                    anyBad.op2    = badEndGtLen.result;
+                    anyBad.type   = boolTy;
+                    emit(anyBad);
+
+                    auto failBlk = currentFunction_->createBlock(nextLabel("slice_fail"));
+                    auto okBlk   = currentFunction_->createBlock(nextLabel("slice_ok"));
+
+                    Instruction br;
+                    br.opcode = Opcode::Branch;
+                    br.op1    = anyBad.result;
+                    br.label1 = failBlk->label;
+                    br.label2 = okBlk->label;
+                    emit(br);
+
+                    setInsertBlock(failBlk);
+                    Instruction errCall;
+                    errCall.opcode = Opcode::Call;
+                    errCall.result = InvalidValue;
+                    errCall.type   = checker_.context().getVoid();
+                    errCall.strImm = "__tamarin_bounds_error";
+                    emit(errCall);
+
+                    const sema::Type* fnRetTy = currentFunction_->returnType;
+                    ValueId trapRetVal = InvalidValue;
+                    if (fnRetTy && !fnRetTy->isVoid()) {
+                        if (fnRetTy->isBool()) {
+                            trapRetVal = emitBoolConstant(false);
+                        } else if (fnRetTy->isInteger() || fnRetTy->isPointer() ||
+                                   fnRetTy->isHandle() || fnRetTy->isTask()) {
+                            trapRetVal = emitIntConstant(0, fnRetTy);
+                        } else if (fnRetTy->isFloat()) {
+                            trapRetVal = emitFloatConstant(0.0, fnRetTy);
+                        } else {
+                            Instruction dummyAlloca;
+                            dummyAlloca.opcode = Opcode::Alloca;
+                            dummyAlloca.result = nextValueId();
+                            dummyAlloca.type   = fnRetTy;
+                            emit(dummyAlloca);
+
+                            Instruction dummyLoad;
+                            dummyLoad.opcode = Opcode::Load;
+                            dummyLoad.result = nextValueId();
+                            dummyLoad.op1    = dummyAlloca.result;
+                            dummyLoad.type   = fnRetTy;
+                            emit(dummyLoad);
+                            trapRetVal = dummyLoad.result;
+                        }
+                    }
+                    Instruction trapRet;
+                    trapRet.opcode = Opcode::Return;
+                    trapRet.op1    = trapRetVal;
+                    emit(trapRet);
+
+                    setInsertBlock(okBlk);
                 }
 
                 // sliceLen = end - start
@@ -6238,7 +8669,7 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
                 subInst.result = nextValueId();
                 subInst.op1    = endVal;
                 subInst.op2    = startVal;
-                subInst.type   = checker_.context().getI64();
+                subInst.type   = i64Ty;
                 emit(subInst);
                 ValueId sliceLen = subInst.result;
 
@@ -6265,6 +8696,7 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
             if (arrTy && arrTy->isSIMDVector()) {
                 auto vecVal = lowerExpr(*idx.array);
                 auto idxVal = lowerExpr(*idx.index);
+                idxVal = emitCastIfNeeded(idxVal, checker_.getExprType(idx.index.get()), checker_.context().getI32());
                 Instruction ext;
                 ext.opcode = Opcode::VecExtract;
                 ext.result = nextValueId();
@@ -6357,37 +8789,14 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
             auto& fe = static_cast<FieldExpr&>(expr);
 
             // Structure-of-Arrays (SoA) field load
-            if (fe.object->kind == ExprKind::Index) {
-                auto& idx = static_cast<IndexExpr&>(*fe.object);
-                auto arrTy = checker_.getExprType(idx.array.get());
-                if (arrTy && arrTy->isArray() && arrTy->elementType &&
-                    arrTy->elementType->isRecord() && arrTy->elementType->layoutDirective == 2 /* SoA */) {
-                    auto elemRecTy = arrTy->elementType;
-                    int fieldIdx = elemRecTy->getFieldIndex(fe.fieldName);
-                    auto f = elemRecTy->findField(fe.fieldName);
-                    auto fieldTy = f ? f->type : checker_.context().getI32();
-
-                    auto bundlePtr = getStructPointer(*idx.array);
-                    auto idxVal = lowerExpr(*idx.index);
-
-                    Instruction soaGfp;
-                    soaGfp.opcode = Opcode::SoAGetFieldPtr;
-                    soaGfp.result = nextValueId();
-                    soaGfp.op1    = bundlePtr;
-                    soaGfp.op2    = idxVal;
-                    soaGfp.intImm = fieldIdx;
-                    soaGfp.strImm = elemRecTy->structName;
-                    soaGfp.type   = fieldTy;
-                    emit(soaGfp);
-
-                    Instruction load;
-                    load.opcode = Opcode::Load;
-                    load.result = nextValueId();
-                    load.op1    = soaGfp.result;
-                    load.type   = fieldTy;
-                    emit(load);
-                    return load.result;
-                }
+            if (auto soaRes = tryEmitSoAFieldPtr(fe)) {
+                Instruction load;
+                load.opcode = Opcode::Load;
+                load.result = nextValueId();
+                load.op1    = soaRes->first;
+                load.type   = soaRes->second;
+                emit(load);
+                return load.result;
             }
 
             auto baseTy = checker_.getExprType(fe.object.get());
@@ -6571,8 +8980,11 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
                 else if (ce.typeName == "int8") simdTy = checker_.context().getInt8();
                 else if (ce.typeName == "int16") simdTy = checker_.context().getInt16();
 
+                const sema::Type* elemTy = (simdTy && simdTy->elementType) ? simdTy->elementType : checker_.context().getF32();
+
                 if (ce.args.size() == 1) {
                     auto scalarVal = lowerExpr(*ce.args[0]);
+                    scalarVal = emitCastIfNeeded(scalarVal, checker_.getExprType(ce.args[0].get()), elemTy);
                     Instruction splat;
                     splat.opcode = Opcode::VecSplat;
                     splat.result = nextValueId();
@@ -6585,6 +8997,7 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
                 ValueId currentVec = InvalidValue;
                 for (size_t i = 0; i < ce.args.size(); ++i) {
                     auto compVal = lowerExpr(*ce.args[i]);
+                    compVal = emitCastIfNeeded(compVal, checker_.getExprType(ce.args[i].get()), elemTy);
                     if (i == 0) {
                         Instruction splat;
                         splat.opcode = Opcode::VecSplat;
@@ -6610,60 +9023,7 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
 
             auto recTy = checker_.context().findRecord(ce.typeName);
             if (!recTy) return InvalidValue;
-
-            Instruction allocaInst;
-            allocaInst.opcode = Opcode::Alloca;
-            allocaInst.result = nextValueId();
-            allocaInst.type   = recTy;
-            emit(allocaInst);
-
-            // Initialize _vptr if polymorphic
-            if (recTy->isPolymorphic) {
-                Instruction gv;
-                gv.opcode = Opcode::GetVTablePtr;
-                gv.result = nextValueId();
-                gv.strImm = recTy->structName;
-                gv.type   = checker_.context().getReference(checker_.context().getI8());
-                emit(gv);
-
-                Instruction gfp;
-                gfp.opcode = Opcode::GetFieldPtr;
-                gfp.result = nextValueId();
-                gfp.op1    = allocaInst.result;
-                gfp.intImm = 0;
-                gfp.type   = gv.type;
-                gfp.strImm = recTy->structName;
-                emit(gfp);
-
-                Instruction st;
-                st.opcode = Opcode::Store;
-                st.op1    = gfp.result;
-                st.op2    = gv.result;
-                emit(st);
-            }
-
-            std::string ctorName = recTy->constructors.size() == 1
-                ? (recTy->structName + "_" + recTy->structName)
-                : (recTy->structName + "_" + recTy->structName + "_" + std::to_string(ce.args.size()));
-            std::vector<ValueId> cargs;
-            cargs.push_back(allocaInst.result); // this
-            for (auto& arg : ce.args) {
-                cargs.push_back(lowerExpr(*arg));
-            }
-            Instruction callCtor;
-            callCtor.opcode = Opcode::Call;
-            callCtor.type   = checker_.context().getVoid();
-            callCtor.strImm = ctorName;
-            callCtor.callArgs = std::move(cargs);
-            emit(callCtor);
-
-            Instruction load;
-            load.opcode = Opcode::Load;
-            load.result = nextValueId();
-            load.op1    = allocaInst.result;
-            load.type   = recTy;
-            emit(load);
-            return load.result;
+            return lowerConstructRecord(*recTy, ce.args);
         }
 
         case ExprKind::MethodCall: {
@@ -6750,7 +9110,8 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
                     rmInst.op1    = slabPtr;
                     rmInst.op2    = hVal;
                     if (objTy->elementType && objTy->elementType->hasNonTrivialDestructor()) {
-                        rmInst.strImm = objTy->elementType->structName + "_destructor";
+                        ensureDestructor(objTy->elementType);
+                        rmInst.strImm = objTy->elementType->destructorName();
                     }
                     emit(rmInst);
                     return rmInst.result;
@@ -6778,7 +9139,8 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
                     clrInst.opcode = Opcode::SlabClear;
                     clrInst.op1    = slabPtr;
                     if (objTy->elementType && objTy->elementType->hasNonTrivialDestructor()) {
-                        clrInst.strImm = objTy->elementType->structName + "_destructor";
+                        ensureDestructor(objTy->elementType);
+                        clrInst.strImm = objTy->elementType->destructorName();
                     }
                     emit(clrInst);
                     return InvalidValue;
@@ -6845,37 +9207,15 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
             auto objPtr = getStructPointer(*mc.object);
             if (!objTy || !objTy->isRecord()) return InvalidValue;
 
-            const sema::MethodType* m = objTy->findMethod(mc.methodName);
+            const sema::MethodType* m = objTy->findMethod(mc.methodName, mc.args.size());
+            if (!m) m = objTy->findMethod(mc.methodName);
             auto retTy = checker_.getExprType(&expr);
 
             std::vector<ValueId> args;
             args.push_back(objPtr); // this
             for (size_t i = 0; i < mc.args.size(); ++i) {
                 const sema::Type* expectedParamTy = (m && i < m->paramTypes.size()) ? m->paramTypes[i] : nullptr;
-                ValueId argVal = InvalidValue;
-                if (expectedParamTy && expectedParamTy->isReference()) {
-                    auto argTy = checker_.getExprType(mc.args[i].get());
-                    if (argTy && argTy->isPointer()) {
-                        argVal = lowerExpr(*mc.args[i]);
-                    } else if (mc.args[i]->kind == ExprKind::IntLiteral && static_cast<const IntLiteralExpr*>(mc.args[i].get())->value == 0) {
-                        Instruction nullConst;
-                        nullConst.opcode = Opcode::IConst;
-                        nullConst.result = nextValueId();
-                        nullConst.intImm = 0;
-                        nullConst.type   = checker_.context().getReference(checker_.context().getVoid(), false, /*isPointer=*/true);
-                        emit(nullConst);
-                        argVal = nullConst.result;
-                    } else {
-                        argVal = getStructPointer(*mc.args[i]);
-                    }
-                } else {
-                    argVal = lowerExpr(*mc.args[i]);
-                    auto argTy = checker_.getExprType(mc.args[i].get());
-                    if (expectedParamTy) {
-                        argVal = emitCastIfNeeded(argVal, argTy, expectedParamTy);
-                    }
-                }
-                args.push_back(argVal);
+                args.push_back(lowerCallArg(*mc.args[i], expectedParamTy));
             }
 
             if (m && m->isVirtual) {
@@ -7001,10 +9341,17 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
                 resVal = loadInst.result;
             }
 
-            Instruction freeInst;
-            freeInst.opcode = Opcode::AsyncTaskFree;
-            freeInst.op1    = taskVal;
-            emit(freeInst);
+            // Free immediately ONLY for direct rvalue call/temporary task expressions;
+            // named Task<T> bindings are cleaned up deterministically via scope-exit RAII.
+            if (aw.operand->kind == ExprKind::Call ||
+                aw.operand->kind == ExprKind::MethodCall ||
+                aw.operand->kind == ExprKind::Ternary ||
+                aw.operand->kind == ExprKind::Match) {
+                Instruction freeInst;
+                freeInst.opcode = Opcode::AsyncTaskFree;
+                freeInst.op1    = taskVal;
+                emit(freeInst);
+            }
 
             return resVal;
         }
@@ -7086,6 +9433,18 @@ ValueId IRBuilder::getStructPointer(Expr& objExpr) {
         return InvalidValue;
     } else if (objExpr.kind == ExprKind::Field) {
         auto& innerFe = static_cast<FieldExpr&>(objExpr);
+        if (auto soaRes = tryEmitSoAFieldPtr(innerFe)) {
+            if (soaRes->second && soaRes->second->isReference()) {
+                Instruction loadRef;
+                loadRef.opcode = Opcode::Load;
+                loadRef.result = nextValueId();
+                loadRef.op1    = soaRes->first;
+                loadRef.type   = soaRes->second;
+                emit(loadRef);
+                return loadRef.result;
+            }
+            return soaRes->first;
+        }
         auto basePtr = getStructPointer(*innerFe.object);
         auto baseTy = checker_.getExprType(innerFe.object.get());
         if (baseTy && baseTy->isReference()) baseTy = baseTy->elementType;
@@ -7128,21 +9487,7 @@ ValueId IRBuilder::getStructPointer(Expr& objExpr) {
             return getInst.result;
         }
 
-        ValueId arrVal = InvalidValue;
-        if (idx.array->kind == ExprKind::Identifier) {
-            auto& id = static_cast<IdentifierExpr&>(*idx.array);
-            auto* b = lookupBinding(id.name);
-            if (b) {
-                if (b->type && b->type->isArrayView()) {
-                    arrVal = lowerExpr(*idx.array);
-                } else {
-                    arrVal = b->ptr;
-                }
-            }
-        }
-        if (arrVal == InvalidValue) {
-            arrVal = lowerExpr(*idx.array);
-        }
+        ValueId arrVal = lowerExpr(*idx.array);
         auto idxVal = lowerExpr(*idx.index);
         auto elemTy = checker_.getExprType(&objExpr);
 
@@ -7243,6 +9588,9 @@ std::pair<ValueId, const sema::Type*> IRBuilder::getLValuePointer(Expr& expr) {
         }
     } else if (expr.kind == ExprKind::Field) {
         auto& fe = static_cast<FieldExpr&>(expr);
+        if (auto soaRes = tryEmitSoAFieldPtr(fe)) {
+            return *soaRes;
+        }
         auto structPtr = getStructPointer(*fe.object);
         auto baseTy = checker_.getExprType(fe.object.get());
         if (baseTy && baseTy->isReference()) baseTy = baseTy->elementType;
@@ -7277,6 +9625,20 @@ std::pair<ValueId, const sema::Type*> IRBuilder::getLValuePointer(Expr& expr) {
         auto arrTy = checker_.getExprType(idx.array.get());
         if (arrTy && arrTy->isReference()) arrTy = arrTy->elementType;
         auto elemTy = checker_.getExprType(&expr);
+
+        if (arrTy && arrTy->isSlab()) {
+            auto slabPtr = getStructPointer(*idx.array);
+            auto hVal = lowerExpr(*idx.index);
+            Instruction getInst;
+            getInst.opcode = Opcode::SlabGet;
+            getInst.result = nextValueId();
+            getInst.type   = checker_.context().getReference(elemTy);
+            getInst.op1    = slabPtr;
+            getInst.op2    = hVal;
+            emit(getInst);
+            return { getInst.result, elemTy };
+        }
+
         auto arrVal = lowerExpr(*idx.array);
         auto idxVal = lowerExpr(*idx.index);
 
@@ -7315,281 +9677,10 @@ std::pair<ValueId, const sema::Type*> IRBuilder::getLValuePointer(Expr& expr) {
 }
 
 ValueId IRBuilder::lowerMatchExpr(MatchExpr& expr) {
-    if (!currentBlock_ || isCurrentBlockTerminated() || !expr.expr) {
-        return InvalidValue;
-    }
-
-    auto targetTy = checker_.getExprType(expr.expr.get());
-    if (targetTy && targetTy->isReference()) {
-        targetTy = targetTy->elementType;
-    }
-    if (!targetTy) return InvalidValue;
-
+    if (!expr.expr) return InvalidValue;
     auto resultTy = checker_.getExprType(&expr);
     if (!resultTy) resultTy = checker_.context().getI32();
-
-    Instruction resultSlot;
-    resultSlot.opcode = Opcode::Alloca;
-    resultSlot.result = nextValueId();
-    resultSlot.type   = resultTy;
-    emit(resultSlot);
-
-    ValueId targetVal = lowerExpr(*expr.expr);
-    if (expr.expr->kind == ast::ExprKind::Identifier) {
-        const auto& id = static_cast<const ast::IdentifierExpr&>(*expr.expr);
-        markVariableMoved(id.name);
-    }
-
-    ValueId tagVal = InvalidValue;
-    ValueId enumSlotPtr = InvalidValue;
-
-    if (targetTy->isEnum()) {
-        if (targetTy->isNicheOptimized) {
-            Instruction tagInst;
-            tagInst.opcode = Opcode::TagGet;
-            tagInst.result = nextValueId();
-            tagInst.op1    = targetVal;
-            tagInst.type   = checker_.context().getI32();
-            emit(tagInst);
-            tagVal = tagInst.result;
-        } else {
-            if (expr.expr->kind == ast::ExprKind::Identifier) {
-                const auto& id = static_cast<const ast::IdentifierExpr&>(*expr.expr);
-                auto* b = lookupBinding(id.name);
-                if (b && b->ptr != InvalidValue) {
-                    enumSlotPtr = b->ptr;
-                }
-            }
-            if (enumSlotPtr == InvalidValue) {
-                Instruction allocaInst;
-                allocaInst.opcode = Opcode::Alloca;
-                allocaInst.result = nextValueId();
-                allocaInst.type   = targetTy;
-                emit(allocaInst);
-                enumSlotPtr = allocaInst.result;
-
-                Instruction store;
-                store.opcode = Opcode::Store;
-                store.op1    = enumSlotPtr;
-                store.op2    = targetVal;
-                emit(store);
-            }
-
-            Instruction tagInst;
-            tagInst.opcode = Opcode::TagGet;
-            tagInst.result = nextValueId();
-            tagInst.op1    = enumSlotPtr;
-            tagInst.type   = checker_.context().getI32();
-            emit(tagInst);
-            tagVal = tagInst.result;
-        }
-    } else {
-        tagVal = targetVal;
-    }
-
-    auto mergeBlock = currentFunction_->createBlock(nextLabel("match_merge"));
-    BasicBlock* defaultBlock = nullptr;
-    std::vector<std::pair<int64_t, std::string>> switchCases;
-    std::vector<BasicBlock*> caseBlocks;
-
-    for (size_t i = 0; i < expr.cases.size(); ++i) {
-        auto cb = currentFunction_->createBlock(nextLabel("match_case"));
-        caseBlocks.push_back(cb);
-        const auto& pat = expr.cases[i].pattern;
-
-        if (pat.kind == MatchPatternKind::Wildcard || pat.kind == MatchPatternKind::Binding) {
-            defaultBlock = cb;
-        } else if (pat.kind == MatchPatternKind::Variant) {
-            int vIdx = targetTy->isEnum() ? targetTy->getVariantIndex(pat.variantName) : -1;
-            if (vIdx >= 0) {
-                switchCases.push_back({ static_cast<int64_t>(vIdx), cb->label });
-            }
-        } else if (pat.kind == MatchPatternKind::Literal && pat.literalExpr) {
-            if (pat.literalExpr->kind == ExprKind::IntLiteral) {
-                auto& lit = static_cast<IntLiteralExpr&>(*pat.literalExpr);
-                switchCases.push_back({ lit.value, cb->label });
-            }
-        }
-    }
-
-    bool synthesizedDefault = false;
-    if (!defaultBlock) {
-        defaultBlock = currentFunction_->createBlock(nextLabel("match_default"));
-        synthesizedDefault = true;
-    }
-
-    Instruction sw;
-    sw.opcode = Opcode::Switch;
-    sw.op1 = tagVal;
-    sw.label1 = defaultBlock->label;
-    sw.switchCases = std::move(switchCases);
-    emit(sw);
-
-    bool anyCaseFallsThrough = false;
-
-    for (size_t i = 0; i < expr.cases.size(); ++i) {
-        setInsertBlock(caseBlocks[i]);
-        pushScope();
-
-        const auto& pat = expr.cases[i].pattern;
-        if (pat.kind == MatchPatternKind::Binding && !pat.bindings.empty()) {
-            const std::string& bName = pat.bindings[0];
-            if (!bName.empty()) {
-                Instruction bindSlot;
-                bindSlot.opcode = Opcode::Alloca;
-                bindSlot.result = nextValueId();
-                bindSlot.type   = targetTy;
-                emit(bindSlot);
-
-                Instruction bindStore;
-                bindStore.opcode = Opcode::Store;
-                bindStore.op1    = bindSlot.result;
-                bindStore.op2    = targetVal;
-                emit(bindStore);
-
-                setBinding(bName, Binding{ bindSlot.result, targetTy });
-            }
-        } else if (pat.kind == MatchPatternKind::Variant && targetTy->isEnum()) {
-            int vIdx = targetTy->getVariantIndex(pat.variantName);
-            if (vIdx >= 0 && !pat.bindings.empty()) {
-                const auto& variant = targetTy->enumVariants[vIdx];
-                for (size_t k = 0; k < pat.bindings.size(); ++k) {
-                    const std::string& bName = pat.bindings[k];
-                    const sema::Type* pTy = (k < variant.payloadTypes.size()) ? variant.payloadTypes[k] : nullptr;
-                    ValueId extractedVal = InvalidValue;
-
-                    if (targetTy->isNicheOptimized) {
-                        extractedVal = targetVal;
-                    } else {
-                        int64_t currentOffset = 0;
-                        for (size_t prev = 0; prev < k; ++prev) {
-                            const auto* prevTy = variant.payloadTypes[prev];
-                            size_t a = prevTy ? prevTy->alignment() : 1;
-                            if (a == 0) a = 1;
-                            currentOffset = (currentOffset + a - 1) & ~(a - 1);
-                            if (prevTy) currentOffset += prevTy->size();
-                        }
-                        if (pTy) {
-                            size_t a = pTy->alignment();
-                            if (a == 0) a = 1;
-                            currentOffset = (currentOffset + a - 1) & ~(a - 1);
-                        }
-
-                        Instruction gfp;
-                        gfp.opcode = Opcode::VariantPayloadPtr;
-                        gfp.result = nextValueId();
-                        gfp.op1    = enumSlotPtr;
-                        gfp.intImm = static_cast<int64_t>(k);
-                        gfp.intImm2 = currentOffset;
-                        gfp.type   = targetTy;
-                        emit(gfp);
-
-                        Instruction loadPayload;
-                        loadPayload.opcode = Opcode::Load;
-                        loadPayload.result = nextValueId();
-                        loadPayload.op1    = gfp.result;
-                        loadPayload.type   = pTy ? pTy : checker_.context().getI32();
-                        emit(loadPayload);
-                        extractedVal = loadPayload.result;
-                    }
-
-                    if (!bName.empty() && bName != "_") {
-                        Instruction subSlot;
-                        subSlot.opcode = Opcode::Alloca;
-                        subSlot.result = nextValueId();
-                        subSlot.type   = pTy;
-                        emit(subSlot);
-
-                        Instruction storeSub;
-                        storeSub.opcode = Opcode::Store;
-                        storeSub.op1    = subSlot.result;
-                        storeSub.op2    = extractedVal;
-                        emit(storeSub);
-
-                        setBinding(bName, Binding{ subSlot.result, pTy });
-
-                        if (pTy && pTy->hasNonTrivialDestructor() && !cleanupScopes_.empty()) {
-                            ensureDestructor(pTy);
-                            cleanupScopes_.back().push_back(CleanupItem{
-                                .kind = CleanupKind::Destructor,
-                                .ptr = subSlot.result,
-                                .type = pTy,
-                                .varName = bName,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        if (expr.cases[i].body) {
-            if (expr.cases[i].body->kind == StmtKind::Expr) {
-                auto& es = static_cast<ExprStmt&>(*expr.cases[i].body);
-                if (es.expr) {
-                    ValueId caseVal = lowerExpr(*es.expr);
-                    caseVal = emitCastIfNeeded(caseVal, checker_.getExprType(es.expr.get()), resultTy);
-                    Instruction storeRes;
-                    storeRes.opcode = Opcode::Store;
-                    storeRes.op1    = resultSlot.result;
-                    storeRes.op2    = caseVal;
-                    emit(storeRes);
-                }
-            } else {
-                lowerStmt(*expr.cases[i].body);
-            }
-        }
-
-        popScope();
-
-        if (currentBlock_ && !isCurrentBlockTerminated()) {
-            anyCaseFallsThrough = true;
-            Instruction jmp;
-            jmp.opcode = Opcode::Jump;
-            jmp.label1 = mergeBlock->label;
-            emit(jmp);
-        }
-    }
-
-    if (synthesizedDefault) {
-        setInsertBlock(defaultBlock);
-        if (anyCaseFallsThrough) {
-            Instruction jmp;
-            jmp.opcode = Opcode::Jump;
-            jmp.label1 = mergeBlock->label;
-            emit(jmp);
-        } else {
-            if (currentFunction_->returnType && !currentFunction_->returnType->isVoid()) {
-                Instruction ret;
-                ret.opcode = Opcode::Return;
-                ret.op1    = emitIntConstant(0, currentFunction_->returnType);
-                emit(ret);
-            } else {
-                Instruction ret;
-                ret.opcode = Opcode::Return;
-                ret.op1    = InvalidValue;
-                emit(ret);
-            }
-        }
-    }
-
-    if (!anyCaseFallsThrough) {
-        auto it = std::find_if(currentFunction_->blocks.begin(), currentFunction_->blocks.end(),
-                               [&](const std::unique_ptr<BasicBlock>& b) { return b.get() == mergeBlock; });
-        if (it != currentFunction_->blocks.end()) {
-            currentFunction_->blocks.erase(it);
-        }
-        currentBlock_ = nullptr;
-        return InvalidValue;
-    }
-
-    setInsertBlock(mergeBlock);
-    Instruction loadRes;
-    loadRes.opcode = Opcode::Load;
-    loadRes.result = nextValueId();
-    loadRes.op1    = resultSlot.result;
-    loadRes.type   = resultTy;
-    emit(loadRes);
-    return loadRes.result;
+    return lowerMatchImpl(*expr.expr, expr.cases, resultTy);
 }
 
 ValueId IRBuilder::lowerTryExpr(TryExpr& expr) {
@@ -7603,6 +9694,10 @@ ValueId IRBuilder::lowerTryExpr(TryExpr& expr) {
     }
 
     ValueId val = lowerExpr(*expr.operand);
+    if (expr.operand->kind == ExprKind::Identifier && exprTy->hasNonTrivialDestructor()) {
+        const auto& id = static_cast<const IdentifierExpr&>(*expr.operand);
+        markVariableMoved(id.name);
+    }
 
     ValueId trySlotPtr = InvalidValue;
     ValueId tagVal = InvalidValue;
@@ -7657,13 +9752,118 @@ ValueId IRBuilder::lowerTryExpr(TryExpr& expr) {
     br.label2 = errBlock->label;
     emit(br);
 
-    // In errBlock: early-return val
+    // In errBlock: convert Err/None to enclosing return Result/Option type and return (or store async result)
     setInsertBlock(errBlock);
-    emitCleanupsUpTo(0);
-    Instruction retInst;
-    retInst.opcode = Opcode::Return;
-    retInst.op1    = val;
-    emit(retInst);
+    const sema::Type* fnRetTy = isCurrentFunctionAsync_
+        ? currentAsyncUnderlyingRetTy_
+        : (currentFunction_ ? currentFunction_->returnType : nullptr);
+
+    ValueId retErrVal = val;
+    if (fnRetTy && *fnRetTy != *exprTy) {
+        if (fnRetTy->isEnum() && fnRetTy->enumVariants.size() >= 2) {
+            if (fnRetTy->isNicheOptimized) {
+                retErrVal = emitIntConstant(0, fnRetTy);
+            } else {
+                Instruction resSlot;
+                resSlot.opcode = Opcode::Alloca;
+                resSlot.result = nextValueId();
+                resSlot.type   = fnRetTy;
+                emit(resSlot);
+
+                Instruction tagSet;
+                tagSet.opcode = Opcode::TagSet;
+                tagSet.op1    = resSlot.result;
+                tagSet.type   = fnRetTy;
+                tagSet.intImm = 1;
+                emit(tagSet);
+
+                const auto& dstErrVar = fnRetTy->enumVariants[1];
+                if (!dstErrVar.payloadTypes.empty() && exprTy->enumVariants.size() >= 2) {
+                    const auto& srcErrVar = exprTy->enumVariants[1];
+                    int64_t srcOffset = 0;
+                    int64_t dstOffset = 0;
+                    size_t copyCount = std::min(srcErrVar.payloadTypes.size(), dstErrVar.payloadTypes.size());
+                    for (size_t k = 0; k < copyCount; ++k) {
+                        const sema::Type* srcPTy = srcErrVar.payloadTypes[k];
+                        const sema::Type* dstPTy = dstErrVar.payloadTypes[k];
+                        if (!srcPTy || !dstPTy) continue;
+
+                        size_t sa = std::max<size_t>(1, srcPTy->alignment());
+                        srcOffset = (srcOffset + sa - 1) & ~(sa - 1);
+                        size_t da = std::max<size_t>(1, dstPTy->alignment());
+                        dstOffset = (dstOffset + da - 1) & ~(da - 1);
+
+                        Instruction srcPtr;
+                        srcPtr.opcode  = Opcode::VariantPayloadPtr;
+                        srcPtr.result  = nextValueId();
+                        srcPtr.op1     = trySlotPtr;
+                        srcPtr.intImm  = static_cast<int64_t>(k);
+                        srcPtr.intImm2 = srcOffset;
+                        srcPtr.type    = exprTy;
+                        emit(srcPtr);
+
+                        Instruction ldErr;
+                        ldErr.opcode = Opcode::Load;
+                        ldErr.result = nextValueId();
+                        ldErr.op1    = srcPtr.result;
+                        ldErr.type   = srcPTy;
+                        emit(ldErr);
+
+                        ValueId castedErr = emitCastIfNeeded(ldErr.result, srcPTy, dstPTy);
+
+                        Instruction dstPtr;
+                        dstPtr.opcode  = Opcode::VariantPayloadPtr;
+                        dstPtr.result  = nextValueId();
+                        dstPtr.op1     = resSlot.result;
+                        dstPtr.intImm  = static_cast<int64_t>(k);
+                        dstPtr.intImm2 = dstOffset;
+                        dstPtr.type    = fnRetTy;
+                        emit(dstPtr);
+
+                        Instruction stErr;
+                        stErr.opcode = Opcode::Store;
+                        stErr.op1    = dstPtr.result;
+                        stErr.op2    = castedErr;
+                        emit(stErr);
+
+                        srcOffset += static_cast<int64_t>(srcPTy->size());
+                        dstOffset += static_cast<int64_t>(dstPTy->size());
+                    }
+                }
+
+                Instruction ldRes;
+                ldRes.opcode = Opcode::Load;
+                ldRes.result = nextValueId();
+                ldRes.op1    = resSlot.result;
+                ldRes.type   = fnRetTy;
+                emit(ldRes);
+                retErrVal = ldRes.result;
+            }
+        } else {
+            retErrVal = emitCastIfNeeded(val, exprTy, fnRetTy);
+        }
+    }
+
+    if (isCurrentFunctionAsync_) {
+        if (currentAsyncResultPtr_ != InvalidValue && fnRetTy && !fnRetTy->isVoid()) {
+            Instruction stAsync;
+            stAsync.opcode = Opcode::Store;
+            stAsync.op1    = currentAsyncResultPtr_;
+            stAsync.op2    = retErrVal;
+            emit(stAsync);
+        }
+        emitCleanupsUpTo(0);
+        Instruction retInst;
+        retInst.opcode = Opcode::Return;
+        retInst.op1    = InvalidValue;
+        emit(retInst);
+    } else {
+        emitCleanupsUpTo(0);
+        Instruction retInst;
+        retInst.opcode = Opcode::Return;
+        retInst.op1    = retErrVal;
+        emit(retInst);
+    }
     currentBlock_ = nullptr;
 
     // In successBlock: extract payload 0
@@ -7777,15 +9977,43 @@ ValueId IRBuilder::lowerLambda(ast::LambdaExpr& expr) {
                                   : checker_.context().getI32();
 
     const auto* caps = checker_.getLambdaCaptures(&expr);
-    bool hasCaptures = (caps && !caps->empty());
+    ValueId outerThisVal = currentThisValue_;
+    const sema::Type* outerRecTy = currentRecord_;
+    bool outerMethodConst = isCurrentMethodConst_;
+    bool captureThis = false;
+    if (outerThisVal != InvalidValue && outerRecTy != nullptr) {
+        std::unordered_set<std::string> referencedIds;
+        if (expr.exprBody) collectReferencedIdentifiers(*expr.exprBody, referencedIds);
+        if (expr.blockBody) collectReferencedIdentifiers(*expr.blockBody, referencedIds);
+        if (referencedIds.count("__tamarin_uses_this")) {
+            captureThis = true;
+        } else {
+            for (const auto& id : referencedIds) {
+                if (outerRecTy->findField(id) || outerRecTy->findMethod(id)) {
+                    captureThis = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    size_t localCapCount = caps ? caps->size() : 0;
+    bool hasCaptures = (localCapCount > 0) || captureThis;
 
     ValueId envAllocPtr = InvalidValue;
     const sema::Type* envStructTy = nullptr;
     std::vector<const sema::Type*> envElemTypes;
+    size_t thisFieldIdx = localCapCount;
 
     if (hasCaptures) {
-        for (const auto& cap : *caps) {
-            envElemTypes.push_back(checker_.context().getReference(cap.type, false));
+        if (caps) {
+            for (const auto& cap : *caps) {
+                envElemTypes.push_back(checker_.context().getReference(cap.type, false));
+            }
+        }
+        if (captureThis) {
+            thisFieldIdx = envElemTypes.size();
+            envElemTypes.push_back(checker_.context().getReference(outerRecTy, outerMethodConst));
         }
         envStructTy = checker_.context().getTuple(envElemTypes);
 
@@ -7796,145 +10024,178 @@ ValueId IRBuilder::lowerLambda(ast::LambdaExpr& expr) {
         emit(envAlloca);
         envAllocPtr = envAlloca.result;
 
-        for (size_t i = 0; i < caps->size(); ++i) {
-            const auto& cap = (*caps)[i];
-            const Binding* b = lookupBinding(cap.name);
+        if (caps) {
+            for (size_t i = 0; i < caps->size(); ++i) {
+                const auto& cap = (*caps)[i];
+                const Binding* b = lookupBinding(cap.name);
 
+                Instruction gfp;
+                gfp.opcode = Opcode::GetFieldPtr;
+                gfp.result = nextValueId();
+                gfp.op1    = envAlloca.result;
+                gfp.intImm = static_cast<int64_t>(i);
+                gfp.type   = envElemTypes[i];
+                emit(gfp);
+
+                Instruction storeInst;
+                storeInst.opcode = Opcode::Store;
+                storeInst.op1    = gfp.result;
+                storeInst.op2    = b ? b->ptr : InvalidValue;
+                emit(storeInst);
+            }
+        }
+        if (captureThis) {
             Instruction gfp;
             gfp.opcode = Opcode::GetFieldPtr;
             gfp.result = nextValueId();
             gfp.op1    = envAlloca.result;
-            gfp.intImm = static_cast<int64_t>(i);
-            gfp.type   = envElemTypes[i];
+            gfp.intImm = static_cast<int64_t>(thisFieldIdx);
+            gfp.type   = envElemTypes[thisFieldIdx];
             emit(gfp);
 
             Instruction storeInst;
             storeInst.opcode = Opcode::Store;
             storeInst.op1    = gfp.result;
-            storeInst.op2    = b ? b->ptr : InvalidValue;
+            storeInst.op2    = outerThisVal;
             emit(storeInst);
         }
     }
 
-    auto* parentFn = currentFunction_;
-    auto* parentBlock = currentBlock_;
-    auto savedScopeStack = std::move(scopeStack_);
-    auto savedCleanupScopes = std::move(cleanupScopes_);
-    scopeStack_.clear();
-    cleanupScopes_.clear();
-
     auto lambdaFn = currentModule_->createFunction(lambdaName, retTy);
+    {
+        OutlinedFunctionScope lambdaScope(*this);
 
-    // Param 0: hidden __env (ptr)
-    ValueId envParamVal = nextValueId();
-    const sema::Type* envPtrTy = hasCaptures
-        ? checker_.context().getReference(envStructTy, false)
-        : checker_.context().getReference(checker_.context().getI8(), false);
-    lambdaFn->params.push_back(IRParam{"__env", envPtrTy, envParamVal});
+        // Param 0: hidden __env (ptr)
+        ValueId envParamVal = nextValueId();
+        const sema::Type* envPtrTy = hasCaptures
+            ? checker_.context().getReference(envStructTy, false)
+            : checker_.context().getReference(checker_.context().getI8(), false);
+        lambdaFn->params.push_back(IRParam{"__env", envPtrTy, envParamVal});
 
-    for (const auto& param : expr.params) {
-        ValueId pVal = nextValueId();
-        const sema::Type* pTy = nullptr;
-        if (param.type && param.type->kind != ast::TypeNodeKind::Auto) {
-            pTy = checker_.resolveType(*param.type);
-        } else {
-            pTy = checker_.context().getI32();
+        for (const auto& param : expr.params) {
+            ValueId pVal = nextValueId();
+            const sema::Type* pTy = nullptr;
+            if (param.type && param.type->kind != ast::TypeNodeKind::Auto) {
+                pTy = checker_.resolveType(*param.type);
+            } else {
+                pTy = checker_.context().getI32();
+            }
+            if (param.isArray) {
+                pTy = checker_.context().getArrayView(pTy, param.isConst);
+            }
+            lambdaFn->params.push_back(IRParam{param.name, pTy, pVal});
         }
-        if (param.isArray) {
-            pTy = checker_.context().getArrayView(pTy, param.isConst);
+
+        currentFunction_ = lambdaFn;
+        auto entryBlock = lambdaFn->createBlock("entry");
+        setInsertBlock(entryBlock);
+        pushScope();
+
+        // Bind captures
+        if (hasCaptures) {
+            if (caps) {
+                for (size_t i = 0; i < caps->size(); ++i) {
+                    const auto& cap = (*caps)[i];
+
+                    Instruction gfp;
+                    gfp.opcode = Opcode::GetFieldPtr;
+                    gfp.result = nextValueId();
+                    gfp.op1    = envParamVal;
+                    gfp.intImm = static_cast<int64_t>(i);
+                    gfp.type   = envElemTypes[i];
+                    emit(gfp);
+
+                    Instruction loadPtr;
+                    loadPtr.opcode = Opcode::Load;
+                    loadPtr.result = nextValueId();
+                    loadPtr.op1    = gfp.result;
+                    loadPtr.type   = envElemTypes[i];
+                    emit(loadPtr);
+
+                    Binding b;
+                    b.ptr = loadPtr.result;
+                    b.type = cap.type;
+                    b.isConst = !cap.isMutable;
+                    if (cap.type && cap.type->isArray() && cap.type->arraySize >= 0) {
+                        b.arrayLenValueId = emitIntConstant(cap.type->arraySize, checker_.context().getI64());
+                    }
+                    setBinding(cap.name, std::move(b));
+                }
+            }
+            if (captureThis) {
+                Instruction gfp;
+                gfp.opcode = Opcode::GetFieldPtr;
+                gfp.result = nextValueId();
+                gfp.op1    = envParamVal;
+                gfp.intImm = static_cast<int64_t>(thisFieldIdx);
+                gfp.type   = envElemTypes[thisFieldIdx];
+                emit(gfp);
+
+                Instruction loadThis;
+                loadThis.opcode = Opcode::Load;
+                loadThis.result = nextValueId();
+                loadThis.op1    = gfp.result;
+                loadThis.type   = envElemTypes[thisFieldIdx];
+                emit(loadThis);
+
+                currentThisValue_ = loadThis.result;
+                currentRecord_ = outerRecTy;
+                isCurrentMethodConst_ = outerMethodConst;
+            }
         }
-        lambdaFn->params.push_back(IRParam{param.name, pTy, pVal});
-    }
 
-    currentFunction_ = lambdaFn;
-    auto entryBlock = lambdaFn->createBlock("entry");
-    setInsertBlock(entryBlock);
-    pushScope();
+        for (size_t i = 0; i < expr.params.size(); ++i) {
+            const auto& param = expr.params[i];
+            auto pTy = lambdaFn->params[i + 1].type;
+            auto pVal = lambdaFn->params[i + 1].valueId;
 
-    // Bind captures
-    if (hasCaptures) {
-        for (size_t i = 0; i < caps->size(); ++i) {
-            const auto& cap = (*caps)[i];
+            Instruction allocaInst;
+            allocaInst.opcode = Opcode::Alloca;
+            allocaInst.result = nextValueId();
+            allocaInst.type   = pTy;
+            emit(allocaInst);
 
-            Instruction gfp;
-            gfp.opcode = Opcode::GetFieldPtr;
-            gfp.result = nextValueId();
-            gfp.op1    = envParamVal;
-            gfp.intImm = static_cast<int64_t>(i);
-            gfp.type   = envElemTypes[i];
-            emit(gfp);
-
-            Instruction loadPtr;
-            loadPtr.opcode = Opcode::Load;
-            loadPtr.result = nextValueId();
-            loadPtr.op1    = gfp.result;
-            loadPtr.type   = envElemTypes[i];
-            emit(loadPtr);
+            Instruction storeInst;
+            storeInst.opcode = Opcode::Store;
+            storeInst.op1    = allocaInst.result;
+            storeInst.op2    = pVal;
+            emit(storeInst);
 
             Binding b;
-            b.ptr = loadPtr.result;
-            b.type = cap.type;
-            b.isConst = !cap.isMutable;
-            if (cap.type && cap.type->isArray() && cap.type->arraySize >= 0) {
-                b.arrayLenValueId = emitIntConstant(cap.type->arraySize, checker_.context().getI64());
-            }
-            setBinding(cap.name, std::move(b));
+            b.ptr = allocaInst.result;
+            b.type = pTy;
+            b.isConst = param.isConst;
+            b.isParameter = true;
+            registerParamCleanup(param.name, b);
+            setBinding(param.name, std::move(b));
         }
-    }
 
-    for (size_t i = 0; i < expr.params.size(); ++i) {
-        const auto& param = expr.params[i];
-        auto pTy = lambdaFn->params[i + 1].type;
-        auto pVal = lambdaFn->params[i + 1].valueId;
-
-        Instruction allocaInst;
-        allocaInst.opcode = Opcode::Alloca;
-        allocaInst.result = nextValueId();
-        allocaInst.type   = pTy;
-        emit(allocaInst);
-
-        Instruction storeInst;
-        storeInst.opcode = Opcode::Store;
-        storeInst.op1    = allocaInst.result;
-        storeInst.op2    = pVal;
-        emit(storeInst);
-
-        Binding b;
-        b.ptr = allocaInst.result;
-        b.type = pTy;
-        b.isConst = param.isConst;
-        b.isParameter = true;
-        setBinding(param.name, std::move(b));
-    }
-
-    if (expr.exprBody) {
-        ValueId bodyVal = lowerExpr(*expr.exprBody);
-        bodyVal = emitCastIfNeeded(bodyVal, checker_.getExprType(expr.exprBody.get()), retTy);
-        Instruction retInst;
-        retInst.opcode = Opcode::Return;
-        retInst.op1 = (retTy && !retTy->isVoid()) ? bodyVal : InvalidValue;
-        emit(retInst);
-    } else if (expr.blockBody) {
-        lowerStmt(*expr.blockBody);
-        if (currentBlock_ && !isCurrentBlockTerminated()) {
+        if (expr.exprBody) {
+            ValueId bodyVal = lowerExpr(*expr.exprBody);
+            bodyVal = emitCastIfNeeded(bodyVal, checker_.getExprType(expr.exprBody.get()), retTy);
+            emitCleanupsUpTo(0);
+            Instruction retInst;
+            retInst.opcode = Opcode::Return;
+            retInst.op1 = (retTy && !retTy->isVoid()) ? bodyVal : InvalidValue;
+            emit(retInst);
+        } else if (expr.blockBody) {
+            lowerStmt(*expr.blockBody);
+            if (currentBlock_ && !isCurrentBlockTerminated()) {
+                emitCleanupsUpTo(0);
+                Instruction retInst;
+                retInst.opcode = Opcode::Return;
+                retInst.op1 = (retTy && !retTy->isVoid()) ? emitIntConstant(0, retTy) : InvalidValue;
+                emit(retInst);
+            }
+        } else {
             Instruction retInst;
             retInst.opcode = Opcode::Return;
             retInst.op1 = (retTy && !retTy->isVoid()) ? emitIntConstant(0, retTy) : InvalidValue;
             emit(retInst);
         }
-    } else {
-        Instruction retInst;
-        retInst.opcode = Opcode::Return;
-        retInst.op1 = (retTy && !retTy->isVoid()) ? emitIntConstant(0, retTy) : InvalidValue;
-        emit(retInst);
+
+        popScope();
     }
-
-    popScope();
-
-    currentFunction_ = parentFn;
-    setInsertBlock(parentBlock);
-    scopeStack_ = std::move(savedScopeStack);
-    cleanupScopes_ = std::move(savedCleanupScopes);
 
     Instruction fptr;
     fptr.opcode = Opcode::FunctionPtr;

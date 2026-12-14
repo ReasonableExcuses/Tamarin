@@ -7,10 +7,13 @@
 #include "tamarin/sema/types.h"
 
 #include <cstdint>
+#include <limits>
 #include <unordered_map>
+#include <unordered_set>
 #include <string>
 #include <algorithm>
 #include <optional>
+#include <vector>
 
 namespace tamarin::ir::opt {
 
@@ -25,6 +28,7 @@ struct Interval {
     Interval(int64_t lo, int64_t hi) : min(lo), max(hi), hasLower(true), hasUpper(true) {}
 
     static Interval unbounded() { return Interval(); }
+    static Interval empty() { return Interval(1, 0); }
     static Interval constant(int64_t v) { return Interval(v, v); }
     static Interval nonNegative() {
         Interval i;
@@ -46,6 +50,36 @@ struct Interval {
     [[nodiscard]] Interval unionWith(const Interval& other) const noexcept;
 };
 
+/// Path-sensitive step describing memory derivation from a base storage location.
+struct LocationStep {
+    enum class Kind { Deref, Field, ArrayElemConst, ArrayElemDyn };
+    Kind kind = Kind::Deref;
+    int64_t imm = 0;
+    ValueId dynIdx = InvalidValue;
+
+    bool operator==(const LocationStep& other) const noexcept {
+        return kind == other.kind && imm == other.imm && dynIdx == other.dynIdx;
+    }
+};
+
+/// Symbolic storage location path distinguishing fields and array elements.
+struct LocationPath {
+    enum class BaseKind { Unknown, Param, Alloca, Global };
+    BaseKind baseKind = BaseKind::Unknown;
+    ValueId baseVal = InvalidValue;
+    std::string globalName;
+    std::vector<LocationStep> steps;
+    bool valid = false;
+
+    [[nodiscard]] bool sameAs(const LocationPath& other) const noexcept {
+        return valid && other.valid &&
+               baseKind == other.baseKind &&
+               baseVal == other.baseVal &&
+               globalName == other.globalName &&
+               steps == other.steps;
+    }
+};
+
 /// Symbolic loop induction variable descriptor
 struct LoopInductionVar {
     ValueId allocaVar = InvalidValue;   // The alloca pointer holding the induction variable
@@ -57,6 +91,8 @@ struct LoopInductionVar {
     std::string condBlock;
     std::string bodyBlock;
     std::string incBlock;
+    size_t incStoreIdx = std::numeric_limits<size_t>::max();
+    std::unordered_set<std::string> loopBlocks;
 };
 
 class RangeAnalysis {
@@ -80,10 +116,30 @@ public:
     [[nodiscard]] ValueId getRootArray(ValueId val) const;
 
 private:
+    struct CastInfo {
+        ValueId src = InvalidValue;
+        const sema::Type* srcType = nullptr;
+        const sema::Type* dstType = nullptr;
+    };
+
+    struct MakeViewInfo {
+        ValueId ptr = InvalidValue;
+        ValueId len = InvalidValue;
+    };
+
     std::unordered_map<ValueId, Interval> valueIntervals_;
     std::unordered_map<ValueId, int64_t> constantValues_;
-    std::unordered_map<ValueId, ValueId> underlyingPointers_;
+    std::unordered_map<ValueId, const sema::Type*> valueTypes_;
+    std::unordered_map<ValueId, const sema::Type*> allocaTypes_;
+    std::unordered_map<ValueId, LocationPath> locationPaths_;
+    std::unordered_map<ValueId, ValueId> loadPtrMap_;
     std::unordered_map<ValueId, ValueId> castOrigins_;
+    std::unordered_map<ValueId, CastInfo> castDetails_;
+    std::unordered_map<ValueId, MakeViewInfo> makeViewInfo_;
+    std::unordered_map<ValueId, int64_t> knownArraySizes_;
+    std::unordered_map<ValueId, ValueId> singleStoreAllocas_;
+    std::unordered_map<ValueId, std::string> defBlockMap_;
+    std::unordered_set<ValueId> escapedAllocas_;
     std::vector<LoopInductionVar> inductionVars_;
     // Map from body block label to active induction variables
     std::unordered_map<std::string, std::vector<LoopInductionVar>> blockInductionVars_;
@@ -91,7 +147,12 @@ private:
     void collectConstantsAndAllocas(IRFunction& fn);
     void identifyCanonicalLoops(IRFunction& fn);
     void propagateBlockIntervals(IRFunction& fn);
+
+    [[nodiscard]] ValueId unwrapWideningCast(ValueId v, bool allowSignedToUnsigned) const;
+    [[nodiscard]] int64_t getKnownArraySize(ValueId arrVal, const sema::Type* arrTy) const;
+    [[nodiscard]] bool sameArrayIdentity(ValueId arrA,
+                                         ValueId arrB,
+                                         const std::unordered_set<std::string>& loopBlocks) const;
 };
 
 } // namespace tamarin::ir::opt
-

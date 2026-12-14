@@ -709,3 +709,454 @@ TAMARIN_TEST(IRLLVMSoundness, AliasAnalysis_DisjointAllocaAndParamRef) {
         "define void @update"));
     return true;
 }
+
+namespace {
+
+size_t countBoundsChecks(const tamarin::ir::IRModule& mod) {
+    size_t count = 0;
+    for (const auto& fn : mod.functions) {
+        for (const auto& blk : fn->blocks) {
+            for (const auto& inst : blk->instructions) {
+                if (inst.opcode == tamarin::ir::Opcode::BoundsCheck) {
+                    ++count;
+                }
+            }
+        }
+    }
+    return count;
+}
+
+bool buildModuleWithOpt(const std::string& src,
+                        int optLevel,
+                        std::unique_ptr<tamarin::ir::IRModule>& outMod,
+                        std::unique_ptr<tamarin::SourceManager>& outSm,
+                        std::unique_ptr<tamarin::DiagnosticEngine>& outDiag,
+                        std::ostringstream& outErrs,
+                        std::unique_ptr<tamarin::sema::Sema>& outSema) {
+    outSm = std::make_unique<tamarin::SourceManager>();
+    auto fileId = outSm->addSource("soundness_reg.tmn", src);
+    outDiag = std::make_unique<tamarin::DiagnosticEngine>(*outSm, outErrs);
+    tamarin::lexer::Lexer lex(*outSm, fileId, *outDiag);
+    tamarin::parser::Parser p(lex, *outDiag);
+    auto prog = p.parseProgram();
+    if (outDiag->hasErrors()) return false;
+
+    outSema = std::make_unique<tamarin::sema::Sema>(*outDiag);
+    if (!outSema->analyze(prog) || outDiag->hasErrors()) return false;
+
+    tamarin::ir::IRBuilder irBuilder(outSema->checker());
+    outMod = irBuilder.buildModule(prog, "soundness_reg");
+    if (!outMod) return false;
+
+    if (optLevel > 0) {
+        auto pm = tamarin::ir::opt::PassManager::createDefaultPipeline(optLevel);
+        pm.run(*outMod, &outSema->checker().context());
+    }
+    return true;
+}
+
+bool compileAndRunSoundness(const std::string& src, int optLevel, int& exitCode) {
+    std::unique_ptr<tamarin::ir::IRModule> mod;
+    std::unique_ptr<tamarin::SourceManager> sm;
+    std::unique_ptr<tamarin::DiagnosticEngine> diag;
+    std::unique_ptr<tamarin::sema::Sema> sema;
+    std::ostringstream errs;
+    if (!buildModuleWithOpt(src, optLevel, mod, sm, diag, errs, sema)) {
+        std::cerr << "Build failed: " << errs.str() << "\n";
+        return false;
+    }
+
+    tamarin::backend::LLVMCodeGen codegen(*mod, *diag);
+    auto tempDir = std::filesystem::temp_directory_path();
+    static int runSeq = 0;
+    const int id = ++runSeq;
+    auto llPath = tempDir / ("tamarin_ir_snd_" + std::to_string(id) + ".ll");
+    auto optPath = tempDir / ("tamarin_ir_snd_" + std::to_string(id) + "_opt.ll");
+    auto exePath = tempDir / ("tamarin_ir_snd_" + std::to_string(id) + ".exe");
+    auto outPath = tempDir / ("tamarin_ir_snd_" + std::to_string(id) + ".out");
+
+    bool compiled = false;
+    if (codegen.emitLLVMIRToFile(llPath)) {
+        if (optLevel > 0) {
+            if (codegen.optimizeLLVMIR(llPath, optPath, optLevel)) {
+                compiled = codegen.compileToExecutable(optPath, exePath, optLevel);
+            }
+        } else {
+            compiled = codegen.compileToExecutable(llPath, exePath, 0);
+        }
+    }
+
+    if (compiled) {
+        std::string cmd = "\"" + exePath.string() + "\" > \"" + outPath.string() + "\" 2>&1";
+        exitCode = runCommand(cmd);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(llPath, ec);
+    std::filesystem::remove(optPath, ec);
+    std::filesystem::remove(exePath, ec);
+    std::filesystem::remove(outPath, ec);
+    return compiled;
+}
+
+} // namespace
+
+// ── IR-OPT-01..06 Regression Tests ──────────────────────────────────────────
+
+TAMARIN_TEST(IRLLVMSoundness, IR_OPT_01_StructFieldBoundsPreservedAndTraps) {
+    const std::string src =
+        "struct Pair { int[] big; int[] small; };\n"
+        "int main() {\n"
+        "    int b[5] = {1, 2, 3, 4, 5};\n"
+        "    int s[2] = {10, 20};\n"
+        "    Pair p; p.big = b; p.small = s;\n"
+        "    int sum = 0;\n"
+        "    for (int i = 0; i < len(p.big); i++) { sum += p.small[i]; }\n"
+        "    return sum;\n"
+        "}\n";
+    std::unique_ptr<tamarin::ir::IRModule> mod;
+    std::unique_ptr<tamarin::SourceManager> sm;
+    std::unique_ptr<tamarin::DiagnosticEngine> diag;
+    std::unique_ptr<tamarin::sema::Sema> sema;
+    std::ostringstream errs;
+    EXPECT_TRUE(buildModuleWithOpt(src, 1, mod, sm, diag, errs, sema));
+    EXPECT_TRUE(countBoundsChecks(*mod) > 0);
+
+    int exitCode = 0;
+    EXPECT_TRUE(compileAndRunSoundness(src, 1, exitCode));
+    EXPECT_TRUE(exitCode != 0);
+    return true;
+}
+
+TAMARIN_TEST(IRLLVMSoundness, IR_OPT_02_ConflictingInitAndI8WrapPreserveBounds) {
+    const std::string conflictSrc =
+        "int flag() { return 0; }\n"
+        "int main() {\n"
+        "    int a[4] = {1, 2, 3, 4};\n"
+        "    int i = 100;\n"
+        "    if (flag() == 1) { i = 0; }\n"
+        "    for (; i < 101; i++) { return a[i]; }\n"
+        "    return 0;\n"
+        "}\n";
+    const std::string wrapSrc =
+        "int main() {\n"
+        "    int a[4] = {1, 2, 3, 4};\n"
+        "    i8 i = 0;\n"
+        "    for (; i < 200; i++) {\n"
+        "        if (i < 0) return a[(int)i];\n"
+        "    }\n"
+        "    return 0;\n"
+        "}\n";
+    for (const auto& src : { conflictSrc, wrapSrc }) {
+        std::unique_ptr<tamarin::ir::IRModule> mod;
+        std::unique_ptr<tamarin::SourceManager> sm;
+        std::unique_ptr<tamarin::DiagnosticEngine> diag;
+        std::unique_ptr<tamarin::sema::Sema> sema;
+        std::ostringstream errs;
+        EXPECT_TRUE(buildModuleWithOpt(src, 1, mod, sm, diag, errs, sema));
+        EXPECT_TRUE(countBoundsChecks(*mod) > 0);
+
+        int exitCode = 0;
+        EXPECT_TRUE(compileAndRunSoundness(src, 1, exitCode));
+        EXPECT_TRUE(exitCode != 0);
+    }
+    return true;
+}
+
+TAMARIN_TEST(IRLLVMSoundness, IR_OPT_03_EscapingInductionAllocaPreservesBounds) {
+    const std::string src =
+        "void smash(int& x) { x = 100; }\n"
+        "int main() {\n"
+        "    int a[4] = {10, 20, 30, 40};\n"
+        "    for (int i = 0; i < len(a); i++) {\n"
+        "        smash(i);\n"
+        "        return a[i];\n"
+        "    }\n"
+        "    return 0;\n"
+        "}\n";
+    for (int opt : { 0, 1, 2 }) {
+        if (opt > 0) {
+            std::unique_ptr<tamarin::ir::IRModule> mod;
+            std::unique_ptr<tamarin::SourceManager> sm;
+            std::unique_ptr<tamarin::DiagnosticEngine> diag;
+            std::unique_ptr<tamarin::sema::Sema> sema;
+            std::ostringstream errs;
+            EXPECT_TRUE(buildModuleWithOpt(src, opt, mod, sm, diag, errs, sema));
+            EXPECT_TRUE(countBoundsChecks(*mod) > 0);
+        }
+        int exitCode = 0;
+        EXPECT_TRUE(compileAndRunSoundness(src, opt, exitCode));
+        EXPECT_TRUE(exitCode != 0);
+    }
+    return true;
+}
+
+TAMARIN_TEST(IRLLVMSoundness, IR_OPT_04_ConstantBoundMakeViewEliminatesChecks) {
+    const std::string src =
+        "int main() {\n"
+        "    int a[8];\n"
+        "    for (int i = 0; i < 8; i++) { a[i] = i + 1; }\n"
+        "    return a[0] + a[7];\n"
+        "}\n";
+    std::unique_ptr<tamarin::ir::IRModule> mod;
+    std::unique_ptr<tamarin::SourceManager> sm;
+    std::unique_ptr<tamarin::DiagnosticEngine> diag;
+    std::unique_ptr<tamarin::sema::Sema> sema;
+    std::ostringstream errs;
+    EXPECT_TRUE(buildModuleWithOpt(src, 1, mod, sm, diag, errs, sema));
+    EXPECT_EQ(countBoundsChecks(*mod), 0u);
+
+    int exitCode = -1;
+    EXPECT_TRUE(compileAndRunSoundness(src, 1, exitCode));
+    EXPECT_EQ(exitCode, 9);
+    return true;
+}
+
+TAMARIN_TEST(IRLLVMSoundness, IR_OPT_05_AliasAnalysisExclusiveMutRefOnly) {
+    const std::string src =
+        "int testFn(int& mutRef, const int& constRef, int slice[]) {\n"
+        "    mutRef = constRef + slice[0];\n"
+        "    return mutRef;\n"
+        "}\n"
+        "int main() {\n"
+        "    int x = 10;\n"
+        "    int arr[2] = {5, 6};\n"
+        "    return testFn(x, arr[0], arr);\n"
+        "}\n";
+    std::unique_ptr<tamarin::ir::IRModule> mod;
+    std::unique_ptr<tamarin::SourceManager> sm;
+    std::unique_ptr<tamarin::DiagnosticEngine> diag;
+    std::unique_ptr<tamarin::sema::Sema> sema;
+    std::ostringstream errs;
+    EXPECT_TRUE(buildModuleWithOpt(src, 0, mod, sm, diag, errs, sema));
+
+    const tamarin::ir::IRFunction* target = nullptr;
+    for (const auto& fn : mod->functions) {
+        if (fn->name == "testFn") { target = fn.get(); break; }
+    }
+    EXPECT_TRUE(target != nullptr);
+    EXPECT_EQ(target->params.size(), 3u);
+
+    tamarin::ir::opt::AliasAnalysis aa;
+    aa.runOnFunction(*const_cast<tamarin::ir::IRFunction*>(target), &sema->checker().context());
+    const auto& noAlias = aa.getNoAliasValues();
+    EXPECT_TRUE(noAlias.count(target->params[0].valueId) == 1);
+    EXPECT_TRUE(noAlias.count(target->params[1].valueId) == 0);
+    EXPECT_TRUE(noAlias.count(target->params[2].valueId) == 0);
+    return true;
+}
+
+TAMARIN_TEST(IRLLVMSoundness, IR_OPT_06_StringInterningAndConstantProp) {
+    const std::string src =
+        "int main() {\n"
+        "    const u8[] a = \"shared_lit\";\n"
+        "    const u8[] b = \"shared_lit\";\n"
+        "    int x = (6 * 7) + 0;\n"
+        "    return (a == b) ? x : 1;\n"
+        "}\n";
+    std::unique_ptr<tamarin::ir::IRModule> mod;
+    std::unique_ptr<tamarin::SourceManager> sm;
+    std::unique_ptr<tamarin::DiagnosticEngine> diag;
+    std::unique_ptr<tamarin::sema::Sema> sema;
+    std::ostringstream errs;
+    EXPECT_TRUE(buildModuleWithOpt(src, 1, mod, sm, diag, errs, sema));
+
+    size_t litMatches = 0;
+    for (const auto& s : mod->stringLiterals) {
+        if (s == "shared_lit") ++litMatches;
+    }
+    EXPECT_EQ(litMatches, 1u);
+
+    int exitCode = -1;
+    EXPECT_TRUE(compileAndRunSoundness(src, 1, exitCode));
+    EXPECT_EQ(exitCode, 42);
+    return true;
+}
+
+// ── IR-BUILD-01..23 Regression Tests ────────────────────────────────────────
+
+TAMARIN_TEST(IRLLVMSoundness, IR_BUILD_01_02_17_22_DropFlagRegionAndEnumRAII) {
+    const std::string src =
+        "int drops = 0;\n"
+        "struct Res { int v; Res(int k) { this.v = k; } ~Res() { drops += 1; } };\n"
+        "enum Boxed { Hold(Res), None };\n"
+        "struct Wrapper { Boxed b; };\n"
+        "void consume(Res r) {}\n"
+        "int get_false() { return 0; }\n"
+        "(Res, int) makePair() { Res r = Res(5); return (move(r), 7); }\n"
+        "int main() {\n"
+        "    { Res r = Res(1); if (get_false() == 1) { consume(move(r)); } }\n"
+        "    if (drops != 1) return 1;\n"
+        "    { Res r = Res(2); if (true) { consume(move(r)); } }\n"
+        "    if (drops != 2) return 2;\n"
+        "    { Wrapper w; Res r = Res(3); w.b = Boxed::Hold(move(r)); }\n"
+        "    if (drops != 3) return 3;\n"
+        "    { region rg(4096) { Res r2 = Res(4); Boxed eb = Boxed::Hold(move(r2)); } }\n"
+        "    if (drops != 4) return 4;\n"
+        "    { auto (a, b) = makePair(); if (a.v != 5 || b != 7) return 5; }\n"
+        "    if (drops != 5) return 6;\n"
+        "    return 0;\n"
+        "}\n";
+    int exitCode = -1;
+    EXPECT_TRUE(compileAndRunSoundness(src, 1, exitCode));
+    EXPECT_EQ(exitCode, 0);
+    return true;
+}
+
+TAMARIN_TEST(IRLLVMSoundness, IR_BUILD_03_04_05_06_07_ViewsPointersAndSliceTraps) {
+    const std::string okSrc =
+        "struct Pt { int x; int y; Pt(int a, int b) { this.x = a; this.y = b; } };\n"
+        "void shrink(int[]& s, int[] next) { s = next; }\n"
+        "int main() {\n"
+        "    int big[4] = {10, 20, 30, 40};\n"
+        "    int cp[4] = big;\n"
+        "    cp[0] = 99;\n"
+        "    if (big[0] != 10 || cp[3] != 40) return 1;\n"
+        "    int small[1] = {7};\n"
+        "    int[] s = big;\n"
+        "    shrink(s, small);\n"
+        "    if ((int)len(s) != 1 || s[0] != 7) return 2;\n"
+        "    Pt pts[3] = { Pt(1, 2), Pt(3, 4), Pt(5, 6) };\n"
+        "    Pt* p = &pts[0];\n"
+        "    p[1].x += 10;\n"
+        "    Pt* q = p + 2;\n"
+        "    if ((q - p) != 2 || q[0].y != 6 || pts[1].x != 13) return 3;\n"
+        "    u8 buf[6] = \"hello\";\n"
+        "    if (buf[0] != 104 || buf[5] != 0) return 4;\n"
+        "    return 0;\n"
+        "}\n";
+    int exitCode = -1;
+    EXPECT_TRUE(compileAndRunSoundness(okSrc, 1, exitCode));
+    EXPECT_EQ(exitCode, 0);
+
+    const std::string oobSliceSrc =
+        "int dyn(int v) { return v; }\n"
+        "int main() {\n"
+        "    int a[4] = {1, 2, 3, 4};\n"
+        "    int[] bad = a[dyn(3)..dyn(1)];\n"
+        "    return (int)len(bad);\n"
+        "}\n";
+    int trapCode = 0;
+    EXPECT_TRUE(compileAndRunSoundness(oobSliceSrc, 1, trapCode));
+    EXPECT_TRUE(trapCode != 0);
+    return true;
+}
+
+TAMARIN_TEST(IRLLVMSoundness, IR_BUILD_08_09_14_15_16_18_19_20_23_CoreSemantics) {
+    const std::string src =
+        "@layout(scan) struct Particle { float x; int count; Particle(float px, int pc) { this.x = px; this.count = pc; } };\n"
+        "struct IntBox { int data[4]; int get(int i) { return this.data[i]; } void set(int i, int v) { this.data[i] = v; } };\n"
+        "Result<int, int> mk(bool ok) { if (ok) return Result::Ok(21); return Result::Err(7); }\n"
+        "Result<long, int> conv(bool ok) { int x = mk(ok)?; return Result::Ok((long)(x * 2)); }\n"
+        "class Base { public: int a; };\n"
+        "class Derived : public Base { public: int b; };\n"
+        "int takeBase(Base b) { return b.a; }\n"
+        "int inc(int x) { return x + 1; }\n"
+        "fn(int) -> int getInc() { return inc; }\n"
+        "int evalOrderLog = 0;\n"
+        "int lhsEval() { evalOrderLog = evalOrderLog * 10 + 1; return 0; }\n"
+        "int rhsEval() { evalOrderLog = evalOrderLog * 10 + 2; return 99; }\n"
+        "int main() {\n"
+        "    Particle pa[2] = { Particle(1.0f, 10), Particle(2.0f, 20) };\n"
+        "    pa[0].x += 2.0f; pa[0].count += 5; pa[1].count++;\n"
+        "    if ((int)pa[0].x != 3 || pa[0].count != 15 || pa[1].count != 21) return 1;\n"
+        "    IntBox ib; ib.set(0, 10); ib[0] += 5; ib[0]++;\n"
+        "    if (ib[0] != 16) return 2;\n"
+        "    region rg(4096) { float8 fv = float8(1.0f,2.0f,3.0f,4.0f,5.0f,6.0f,7.0f,8.0f); if ((int)reduce_add(fv) != 36) return 3; }\n"
+        "    int m = match \"beta\" { \"alpha\" => 1, \"beta\" => 2, _ => 9 };\n"
+        "    int g = 0; match 15 { n if (n > 10) => { g = n * 2; } _ => { g = 1; } }\n"
+        "    if (m != 2 || g != 30) return 4;\n"
+        "    auto rb = conv(false); int rv = match (rb) { Result::Ok(v) => (int)v, Result::Err(e) => e };\n"
+        "    if (rv != 7) return 5;\n"
+        "    Derived d; d.a = 11; d.b = 22;\n"
+        "    if (getInc()(41) != 42 || takeBase(d) != 11) return 6;\n"
+        "    int4 iv = int4(1, 2, 3, 4); iv.x++; iv[1]++;\n"
+        "    if (iv.x != 2 || iv[1] != 3) return 7;\n"
+        "    int sum = 0; int factor = 2;\n"
+        "    parallel (reduction(+:sum)) for (int i = 0; i < 10; i += 2) { sum = sum + i * factor; }\n"
+        "    if (sum != 40) return 8;\n"
+        "    int arr[2] = {0, 0}; arr[lhsEval()] = rhsEval();\n"
+        "    if (evalOrderLog != 12 || arr[0] != 99) return 9;\n"
+        "    return 0;\n"
+        "}\n";
+    int exitCode = -1;
+    EXPECT_TRUE(compileAndRunSoundness(src, 1, exitCode));
+    EXPECT_EQ(exitCode, 0);
+    return true;
+}
+
+TAMARIN_TEST(IRLLVMSoundness, IR_BUILD_10_11_12_13_AsyncMethodLambdaThisAndTaskScope) {
+    const std::string src =
+        "struct Calc {\n"
+        "    int factor;\n"
+        "    Calc(int f) { this.factor = f; }\n"
+        "    async int mul(int x) {\n"
+        "        fn(int) -> int f = (int y) => { return y * this.factor; };\n"
+        "        return f(x);\n"
+        "    }\n"
+        "};\n"
+        "int scopeEarlyRet() {\n"
+        "    int v = 0;\n"
+        "    task_scope { spawn { v = 77; } return 10; }\n"
+        "    return 0;\n"
+        "}\n"
+        "int main() {\n"
+        "    Calc c = Calc(7);\n"
+        "    Task<int> t = c.mul(6);\n"
+        "    int a = await t;\n"
+        "    int b = await t;\n"
+        "    if (a != 42 || b != 42 || scopeEarlyRet() != 10) return 1;\n"
+        "    return 0;\n"
+        "}\n";
+    int exitCode = -1;
+    EXPECT_TRUE(compileAndRunSoundness(src, 1, exitCode));
+    EXPECT_EQ(exitCode, 0);
+    return true;
+}
+
+TAMARIN_TEST(IRLLVMSoundness, IR_BUILD_21_23_GlobalsAndIRDumpStringConst) {
+    const std::string src =
+        "double g_d = 3.5;\n"
+        "const double g_cd = 2.25;\n"
+        "float g_arr[2] = { 1.5f, 2.5f };\n"
+        "const u8[] g_str = \"hello\";\n"
+        "u8 g_buf[6] = \"world\";\n"
+        "int main() {\n"
+        "    const u8[] localS = \"hello\";\n"
+        "    return (localS[0] == 104) ? 0 : 1;\n"
+        "}\n";
+    std::unique_ptr<tamarin::ir::IRModule> mod;
+    std::unique_ptr<tamarin::SourceManager> sm;
+    std::unique_ptr<tamarin::DiagnosticEngine> diag;
+    std::unique_ptr<tamarin::sema::Sema> sema;
+    std::ostringstream errs;
+    EXPECT_TRUE(buildModuleWithOpt(src, 0, mod, sm, diag, errs, sema));
+
+    const tamarin::ir::IRGlobal* gD = nullptr;
+    const tamarin::ir::IRGlobal* gCD = nullptr;
+    const tamarin::ir::IRGlobal* gArr = nullptr;
+    const tamarin::ir::IRGlobal* gStr = nullptr;
+    const tamarin::ir::IRGlobal* gBuf = nullptr;
+    for (const auto& g : mod->globals) {
+        if (g.name == "g_d") gD = &g;
+        else if (g.name == "g_cd") gCD = &g;
+        else if (g.name == "g_arr") gArr = &g;
+        else if (g.name == "g_str") gStr = &g;
+        else if (g.name == "g_buf") gBuf = &g;
+    }
+    EXPECT_TRUE(gD != nullptr && gD->isFloatInit && gD->floatInitialValue == 3.5 && !gD->isExtern);
+    EXPECT_TRUE(gCD != nullptr && gCD->isFloatInit && gCD->floatInitialValue == 2.25 && gCD->isConst);
+    EXPECT_TRUE(gArr != nullptr && gArr->isFloatInit && gArr->floatArrayInitializers.size() == 2 &&
+                gArr->floatArrayInitializers[0] == 1.5 && gArr->floatArrayInitializers[1] == 2.5);
+    EXPECT_TRUE(gStr != nullptr && gStr->hasStringInitializer && gStr->stringInitialValue == "hello");
+    EXPECT_TRUE(gBuf != nullptr && gBuf->isArray && gBuf->hasStringInitializer &&
+                gBuf->arrayInitializers.size() == 6 && gBuf->arrayInitializers[0] == 119 &&
+                gBuf->arrayInitializers[5] == 0);
+
+    std::ostringstream dumpOs;
+    mod->dump(dumpOs);
+    std::string dumpStr = dumpOs.str();
+    EXPECT_TRUE(dumpStr.find("string.const") != std::string::npos);
+    EXPECT_TRUE(dumpStr.find("(len=5)") != std::string::npos);
+    return true;
+}

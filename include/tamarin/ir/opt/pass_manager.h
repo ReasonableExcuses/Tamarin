@@ -10,6 +10,16 @@
 
 namespace tamarin::ir::opt {
 
+/// Lightweight intra-block integer constant folding and dead pure instruction cleanup.
+class ConstantPropDCEPass : public TIRFunctionPass {
+public:
+    ConstantPropDCEPass() = default;
+
+    std::string_view name() const override { return "constant-prop-dce"; }
+
+    bool runOnFunction(IRFunction& fn, const sema::TypeContext* typeCtx = nullptr) override;
+};
+
 class PassManager {
 public:
     PassManager() = default;
