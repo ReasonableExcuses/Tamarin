@@ -1068,8 +1068,12 @@ TAMARIN_TEST(RuntimeMemory, PlatformPageProviderInvariantsAndOverflow) {
     EXPECT_EQ(clamped.allocationGranularity() & (clamped.allocationGranularity() - 1), 0ULL);
 
     PosixPageProvider pow2(5000, 10000);
-    EXPECT_EQ(pow2.pageSize(), 8192ULL);
-    EXPECT_EQ(pow2.allocationGranularity(), 16384ULL);
+    EXPECT_EQ(pow2.pageSize(), std::max<size_t>(clamped.pageSize(), 8192ULL));
+    EXPECT_EQ(pow2.allocationGranularity(), std::max<size_t>(pow2.pageSize(), 16384ULL));
+
+    PosixPageProvider aboveOs(clamped.pageSize() + 1, clamped.pageSize() * 2 + 1);
+    EXPECT_EQ(aboveOs.pageSize(), clamped.pageSize() * 2);
+    EXPECT_EQ(aboveOs.allocationGranularity(), clamped.pageSize() * 4);
 
     void* dummy = reinterpret_cast<void*>(static_cast<uintptr_t>(0x1000));
     EXPECT_FALSE(pow2.commit(dummy, SIZE_MAX - 10, 100));
