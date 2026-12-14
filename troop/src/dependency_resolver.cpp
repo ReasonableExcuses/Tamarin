@@ -2,18 +2,59 @@
 // dependency_resolver.cpp - Dependency Resolution & DAG Ordering
 // ============================================================================
 #include "troop/dependency_resolver.h"
+#include "tamarin/target/process_util.h"
 
 #include <algorithm>
+#include <iomanip>
 #include <sstream>
 
 namespace troop {
 
-ResolutionResult DependencyResolver::resolve(const Manifest& rootManifest) {
+static std::string hashGitSpec(const std::string& url, const std::string& tag, const std::string& branch) {
+    uint64_t hash = 14695981039346656037ULL;
+    const uint64_t prime = 1099511628211ULL;
+    auto feed = [&](std::string_view sv) {
+        for (unsigned char c : sv) {
+            hash ^= c;
+            hash *= prime;
+        }
+        hash ^= 0xFF;
+        hash *= prime;
+    };
+    feed(url);
+    feed(tag);
+    feed(branch);
+    std::ostringstream ss;
+    ss << std::hex << std::setfill('0') << std::setw(16) << hash;
+    return ss.str();
+}
+
+static bool pathsEquivalent(const std::filesystem::path& a, const std::filesystem::path& b) {
+    std::error_code ec;
+    if (a == b) return true;
+    auto canA = std::filesystem::weakly_canonical(a, ec);
+    if (ec) canA = a.lexically_normal();
+    auto canB = std::filesystem::weakly_canonical(b, ec);
+    if (ec) canB = b.lexically_normal();
+    if (canA == canB) return true;
+    if (std::filesystem::exists(canA, ec) && std::filesystem::exists(canB, ec)) {
+        return std::filesystem::equivalent(canA, canB, ec);
+    }
+    return false;
+}
+
+ResolutionResult DependencyResolver::resolve(const Manifest& rootManifest, bool includeDev) {
     ResolutionResult result;
     std::vector<std::string> activeChain;
     std::set<std::string> visited;
 
+    std::error_code ec;
     auto rootDir = rootManifest.getPackageRootDir();
+    auto canRoot = std::filesystem::weakly_canonical(rootDir, ec);
+    if (!ec && !canRoot.empty()) {
+        rootDir = canRoot;
+    }
+
     ResolvedDependency rootDep;
     rootDep.name = rootManifest.package.name;
     rootDep.version = rootManifest.package.version;
@@ -21,22 +62,29 @@ ResolutionResult DependencyResolver::resolve(const Manifest& rootManifest) {
     rootDep.srcDir = rootDir / "src";
     rootDep.manifestPath = rootManifest.manifestPath;
     rootDep.source = "root";
-    rootDep.checksum = Lockfile::computeChecksum(rootDir / "src");
+    rootDep.checksum = Lockfile::computeChecksum(rootDir);
     for (const auto& [name, _] : rootManifest.dependencies) {
         rootDep.directDeps.push_back(name);
+    }
+    if (includeDev) {
+        for (const auto& [name, _] : rootManifest.devDependencies) {
+            if (!rootManifest.dependencies.count(name)) {
+                rootDep.directDeps.push_back(name);
+            }
+        }
     }
     rootDep.manifest = rootManifest;
 
     result.packages[rootDep.name] = rootDep;
     activeChain.push_back(rootDep.name);
 
-    if (!resolveRecursive(rootManifest, rootDir, activeChain, visited, result)) {
+    if (!resolveRecursive(rootManifest, rootDir, rootDir, includeDev, activeChain, visited, result)) {
         result.success = false;
         return result;
     }
 
     // Include the root's own src directory
-    if (std::filesystem::exists(rootDep.srcDir)) {
+    if (std::filesystem::exists(rootDep.srcDir, ec)) {
         result.includePaths.push_back(rootDep.srcDir);
     }
     result.includePaths.push_back(rootDir);
@@ -68,10 +116,24 @@ ResolutionResult DependencyResolver::resolve(const Manifest& rootManifest) {
 
 bool DependencyResolver::resolveRecursive(const Manifest& current,
                                           const std::filesystem::path& baseDir,
+                                          const std::filesystem::path& cacheRootDir,
+                                          bool includeDev,
                                           std::vector<std::string>& activeChain,
                                           std::set<std::string>& visited,
                                           ResolutionResult& result) {
+    std::vector<std::pair<std::string, DependencySpec>> depsToResolve;
     for (const auto& [depName, spec] : current.dependencies) {
+        depsToResolve.emplace_back(depName, spec);
+    }
+    if (includeDev) {
+        for (const auto& [depName, spec] : current.devDependencies) {
+            if (!current.dependencies.count(depName)) {
+                depsToResolve.emplace_back(depName, spec);
+            }
+        }
+    }
+
+    for (const auto& [depName, spec] : depsToResolve) {
         // Cycle check
         auto itChain = std::find(activeChain.begin(), activeChain.end(), depName);
         if (itChain != activeChain.end()) {
@@ -86,18 +148,39 @@ bool DependencyResolver::resolveRecursive(const Manifest& current,
         }
 
         if (visited.count(depName)) {
-            // Already visited and resolved, verify version compatibility
+            // Already visited and resolved: verify version compatibility AND source identity
             const auto& existing = result.packages[depName];
             if (!spec.versionReq.matches(existing.version)) {
                 result.error = "version mismatch for dependency '" + depName + "': requires " +
                                spec.versionReq.toString() + " but found " + existing.version.toString();
                 return false;
             }
+            if (spec.sourceKind == DependencySourceKind::Path) {
+                std::error_code ec;
+                auto candDir = std::filesystem::weakly_canonical(baseDir / spec.path, ec);
+                if (ec) candDir = (baseDir / spec.path).lexically_normal();
+                if (!pathsEquivalent(existing.rootDir, candDir)) {
+                    result.error = "diamond dependency path conflict for '" + depName + "': '" +
+                                   existing.rootDir.string() + "' vs '" + candDir.string() + "'";
+                    return false;
+                }
+            } else if (spec.sourceKind == DependencySourceKind::Git) {
+                std::string expectedSource = "git+" + spec.gitUrl;
+                if (existing.source != expectedSource) {
+                    result.error = "diamond dependency source conflict for '" + depName + "': '" +
+                                   existing.source + "' vs '" + expectedSource + "'";
+                    return false;
+                }
+            }
             continue;
         }
 
         if (spec.sourceKind == DependencySourceKind::Path) {
-            std::filesystem::path childDir = std::filesystem::weakly_canonical(baseDir / spec.path);
+            std::error_code ec;
+            std::filesystem::path childDir = std::filesystem::weakly_canonical(baseDir / spec.path, ec);
+            if (ec) {
+                childDir = (baseDir / spec.path).lexically_normal();
+            }
             std::filesystem::path childManifestPath = childDir / "troop.toml";
 
             std::string loadErr;
@@ -126,7 +209,7 @@ bool DependencyResolver::resolveRecursive(const Manifest& current,
             resolved.srcDir = childDir / "src";
             resolved.manifestPath = childManifestPath;
             resolved.source = "path+" + spec.path;
-            resolved.checksum = Lockfile::computeChecksum(resolved.srcDir);
+            resolved.checksum = Lockfile::computeChecksum(childDir);
             for (const auto& [subName, _] : childManifest->dependencies) {
                 resolved.directDeps.push_back(subName);
             }
@@ -135,7 +218,7 @@ bool DependencyResolver::resolveRecursive(const Manifest& current,
             result.packages[depName] = resolved;
 
             activeChain.push_back(depName);
-            if (!resolveRecursive(*childManifest, childDir, activeChain, visited, result)) {
+            if (!resolveRecursive(*childManifest, childDir, cacheRootDir, false, activeChain, visited, result)) {
                 return false;
             }
             activeChain.pop_back();
@@ -143,21 +226,100 @@ bool DependencyResolver::resolveRecursive(const Manifest& current,
             visited.insert(depName);
             result.buildOrder.push_back(resolved);
 
-            if (std::filesystem::exists(resolved.srcDir)) {
+            if (std::filesystem::exists(resolved.srcDir, ec)) {
+                result.includePaths.push_back(resolved.srcDir);
+            }
+            result.includePaths.push_back(resolved.rootDir);
+        } else if (spec.sourceKind == DependencySourceKind::Git) {
+            if (spec.gitUrl.empty()) {
+                result.error = "git dependency '" + depName + "' is missing a repository URL";
+                return false;
+            }
+
+            std::error_code ec;
+            std::string cacheKey = depName + "-" + hashGitSpec(spec.gitUrl, spec.gitTag, spec.gitBranch);
+            std::filesystem::path checkoutDir = cacheRootDir / ".troop" / "git" / cacheKey;
+            std::filesystem::path childManifestPath = checkoutDir / "troop.toml";
+
+            if (!std::filesystem::exists(childManifestPath, ec)) {
+                std::filesystem::create_directories(checkoutDir.parent_path(), ec);
+                std::filesystem::remove_all(checkoutDir, ec);
+
+                std::vector<std::string> gitArgs = {"git", "clone", "--depth", "1"};
+                if (!spec.gitBranch.empty()) {
+                    gitArgs.push_back("--branch");
+                    gitArgs.push_back(spec.gitBranch);
+                } else if (!spec.gitTag.empty()) {
+                    gitArgs.push_back("--branch");
+                    gitArgs.push_back(spec.gitTag);
+                }
+                gitArgs.push_back(spec.gitUrl);
+                gitArgs.push_back(checkoutDir.string());
+
+                int gitExit = 0;
+                std::string gitOut = tamarin::target::runProcessWithCapture(gitArgs, gitExit);
+                if (gitExit != 0 || !std::filesystem::exists(childManifestPath, ec)) {
+                    std::filesystem::remove_all(checkoutDir, ec);
+                    result.error = "failed to fetch git dependency '" + depName + "' from '" + spec.gitUrl + "'";
+                    if (!gitOut.empty()) {
+                        result.error += ": " + gitOut;
+                    }
+                    return false;
+                }
+            }
+
+            std::string loadErr;
+            auto childManifest = Manifest::loadFromFile(childManifestPath, loadErr);
+            if (!childManifest) {
+                result.error = "failed to load git dependency '" + depName + "' manifest: " + loadErr;
+                return false;
+            }
+
+            if (childManifest->package.name != depName) {
+                result.error = "git dependency '" + depName + "' declares package name '" +
+                               childManifest->package.name + "', expected '" + depName + "'";
+                return false;
+            }
+
+            if (!spec.versionReq.matches(childManifest->package.version)) {
+                result.error = "git dependency '" + depName + "' version " + childManifest->package.version.toString() +
+                               " does not satisfy requirement " + spec.versionReq.toString();
+                return false;
+            }
+
+            ResolvedDependency resolved;
+            resolved.name = depName;
+            resolved.version = childManifest->package.version;
+            resolved.rootDir = checkoutDir;
+            resolved.srcDir = checkoutDir / "src";
+            resolved.manifestPath = childManifestPath;
+            resolved.source = "git+" + spec.gitUrl;
+            resolved.checksum = Lockfile::computeChecksum(checkoutDir);
+            for (const auto& [subName, _] : childManifest->dependencies) {
+                resolved.directDeps.push_back(subName);
+            }
+            resolved.manifest = *childManifest;
+
+            result.packages[depName] = resolved;
+
+            activeChain.push_back(depName);
+            if (!resolveRecursive(*childManifest, checkoutDir, cacheRootDir, false, activeChain, visited, result)) {
+                return false;
+            }
+            activeChain.pop_back();
+
+            visited.insert(depName);
+            result.buildOrder.push_back(resolved);
+
+            if (std::filesystem::exists(resolved.srcDir, ec)) {
                 result.includePaths.push_back(resolved.srcDir);
             }
             result.includePaths.push_back(resolved.rootDir);
         } else {
-            // Registry or Git: For initial version, path dependencies are fully wired;
-            // mock or register placeholder for offline resolution
-            ResolvedDependency resolved;
-            resolved.name = depName;
-            resolved.version = SemVer{1, 0, 0, "", ""};
-            resolved.source = spec.sourceKind == DependencySourceKind::Git ? ("git+" + spec.gitUrl) : "registry";
-            resolved.checksum = "0000000000000000";
-            result.packages[depName] = resolved;
-            visited.insert(depName);
-            result.buildOrder.push_back(resolved);
+            // Registry dependencies are not backed by a configured remote registry yet; fail explicitly
+            result.error = "registry dependency '" + depName + "' (" + spec.versionReq.toString() +
+                           ") cannot be resolved: no package registry is configured; use a { path = \"...\" } or { git = \"...\" } dependency";
+            return false;
         }
     }
 

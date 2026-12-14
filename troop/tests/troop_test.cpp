@@ -464,7 +464,7 @@ TAMARIN_TEST(Runtime, Concurrency_AsyncTaskLifecycle) {
 
     // Unawaited task recycling test
     for (int i = 0; i < 70; ++i) {
-        tamarin_async_task_create([](void* ctx, void* res) {
+        tamarin_async_task_create([](void* /*ctx*/, void* res) {
             *static_cast<int64_t*>(res) = 123;
         }, &inputVal, sizeof(int64_t), sizeof(int64_t));
     }
@@ -512,6 +512,169 @@ TAMARIN_TEST(Troop, TestPackageWithProfileFlagsAndDllDeploy) {
 
     int testRes = pm.testPackage(pkgDir / "troop.toml", false);
     EXPECT_EQ(testRes, 0);
+
+    std::filesystem::remove_all(tempBase, ec);
+    return true;
+}
+
+TAMARIN_TEST(Troop, AuditRegression_ManifestLockfileAndSemVer) {
+    // TRP-01: Invalid integers in manifest and lockfile must return nullopt cleanly (no abort)
+    std::string err;
+    auto badOpt = Manifest::parseString(
+        "[package]\nname = \"p\"\nversion = \"0.1.0\"\n[profile.dev]\nopt_level = abc\n",
+        "troop.toml", err);
+    EXPECT_FALSE(badOpt.has_value());
+    EXPECT_FALSE(err.empty());
+
+    auto badOverflow = Manifest::parseString(
+        "[package]\nname = \"p\"\nversion = \"0.1.0\"\n[profile.release]\nopt_level = 99999999999999\n",
+        "troop.toml", err);
+    EXPECT_FALSE(badOverflow.has_value());
+
+    // TRP-12: Valid out-of-bounds opt_level is clamped to [0, 3]
+    auto clampedOpt = Manifest::parseString(
+        "[package]\nname = \"p\"\nversion = \"0.1.0\"\n[profile.release]\nopt_level = 99\n",
+        "troop.toml", err);
+    EXPECT_TRUE(clampedOpt.has_value());
+    EXPECT_EQ(clampedOpt->profileRelease.optLevel, 3);
+
+    auto badLock = Lockfile::parseString("version = abc\n", err);
+    EXPECT_FALSE(badLock.has_value());
+    EXPECT_FALSE(err.empty());
+
+    // TRP-04 & TRP-05: Escaped TOML strings, \\" quote scanning, multi-line arrays, Path/Git version/optional/features
+    std::string complexToml = R"(
+[package]
+name = "esc_pkg"
+version = "0.2.0"
+authors = [
+    "Alice \"A\"",
+    "Bob\\C"
+]
+description = "Line1\nLine2 \"quoted\" \\end"
+
+[dependencies]
+local_dep = { path = "..\\libfoo\\sub", version = "^1.2.3", optional = true, features = ["fast", "simd"] }
+sub_dep = { path = "../sub\"dir" }
+
+[dependencies.extra_dep]
+path = "../extra"
+version = "~2.1"
+optional = true
+features = ["net"]
+)";
+    auto parsedComplex = Manifest::parseString(complexToml, "troop.toml", err);
+    EXPECT_TRUE(parsedComplex.has_value());
+    EXPECT_EQ(parsedComplex->package.authors.size(), 2u);
+    EXPECT_EQ(parsedComplex->package.authors[1], "Bob\\C");
+    EXPECT_EQ(parsedComplex->dependencies["local_dep"].path, "..\\libfoo\\sub");
+    EXPECT_TRUE(parsedComplex->dependencies["local_dep"].optional);
+    EXPECT_EQ(parsedComplex->dependencies["local_dep"].features.size(), 2u);
+    EXPECT_TRUE(parsedComplex->dependencies.count("extra_dep") > 0);
+    EXPECT_TRUE(parsedComplex->dependencies["extra_dep"].optional);
+
+    std::string rtToml = parsedComplex->toToml();
+    auto reparsedComplex = Manifest::parseString(rtToml, "troop.toml", err);
+    EXPECT_TRUE(reparsedComplex.has_value());
+    EXPECT_EQ(reparsedComplex->package.description, parsedComplex->package.description);
+    EXPECT_EQ(reparsedComplex->dependencies["local_dep"].path, "..\\libfoo\\sub");
+    EXPECT_TRUE(reparsedComplex->dependencies["local_dep"].optional);
+    EXPECT_EQ(reparsedComplex->dependencies["local_dep"].features.size(), 2u);
+    EXPECT_TRUE(reparsedComplex->dependencies["local_dep"].versionReq.matches(*SemVer::parse("1.5.0")));
+
+    // TRP-08: SemVer strictness, ~1, wildcards, high-bit safety, pre-release matching
+    EXPECT_FALSE(SemVer::parse("01.2.3").has_value());
+    EXPECT_FALSE(SemVer::parse("1.2.3-").has_value());
+    EXPECT_FALSE(VersionReq::parse("*foo").has_value());
+    EXPECT_FALSE(VersionReq::parse("1*").has_value());
+
+    auto tildeMajor = VersionReq::parse("~1");
+    EXPECT_TRUE(tildeMajor.has_value());
+    EXPECT_TRUE(tildeMajor->matches(*SemVer::parse("1.9.0")));
+    EXPECT_FALSE(tildeMajor->matches(*SemVer::parse("2.0.0")));
+
+    auto caretReq = VersionReq::parse("^1.2.3");
+    EXPECT_TRUE(caretReq.has_value());
+    EXPECT_FALSE(caretReq->matches(*SemVer::parse("1.3.0-alpha.1")));
+
+    // High-bit UTF-8 byte in pre-release must not trigger UB in std::isdigit during comparison
+    SemVer utfPreA{1, 0, 0, "\xC3\xA9", ""};
+    SemVer utfPreB{1, 0, 0, "1", ""};
+    EXPECT_TRUE(utfPreB < utfPreA);
+
+    return true;
+}
+
+TAMARIN_TEST(Troop, AuditRegression_ResolverDiamondDevDepsAndTemplates) {
+    auto tempBase = std::filesystem::temp_directory_path() / "troop_test_audit_res";
+    std::error_code ec;
+    std::filesystem::remove_all(tempBase, ec);
+    std::filesystem::create_directories(tempBase, ec);
+
+    PackageManager pm;
+    std::string err;
+
+    // TRP-03: Registry dependency must fail explicitly instead of stubbing v1.0.0
+    auto regDir = tempBase / "reg_app";
+    EXPECT_TRUE(pm.newPackage(regDir, "reg_app", false, err));
+    DependencySpec regSpec;
+    regSpec.name = "fake_crate";
+    regSpec.sourceKind = DependencySourceKind::Registry;
+    regSpec.versionReq = *VersionReq::parse("^1.0.0");
+    EXPECT_TRUE(pm.addDependency(regDir / "troop.toml", "fake_crate", regSpec, err));
+    auto regManifest = Manifest::loadFromFile(regDir / "troop.toml", err);
+    EXPECT_TRUE(regManifest.has_value());
+    DependencyResolver resolver;
+    auto regRes = resolver.resolve(*regManifest);
+    EXPECT_FALSE(regRes.success);
+    EXPECT_TRUE(regRes.error.find("registry") != std::string::npos);
+
+    // TRP-07: Diamond path conflict detection
+    auto appDir = tempBase / "diamond_app";
+    auto midDir = tempBase / "mid";
+    auto lib1Dir = tempBase / "lib1" / "shared";
+    auto lib2Dir = tempBase / "lib2" / "shared";
+    EXPECT_TRUE(pm.newPackage(appDir, "diamond_app", false, err));
+    EXPECT_TRUE(pm.newPackage(midDir, "mid", true, err));
+    EXPECT_TRUE(pm.newPackage(lib1Dir, "shared", true, err));
+    EXPECT_TRUE(pm.newPackage(lib2Dir, "shared", true, err));
+
+    DependencySpec midSpec{"mid", DependencySourceKind::Path, *VersionReq::parse("*"), "../mid", "", "", "", {}, false};
+    DependencySpec s1Spec{"shared", DependencySourceKind::Path, *VersionReq::parse("*"), "../lib1/shared", "", "", "", {}, false};
+    DependencySpec s2Spec{"shared", DependencySourceKind::Path, *VersionReq::parse("*"), "../lib2/shared", "", "", "", {}, false};
+    EXPECT_TRUE(pm.addDependency(appDir / "troop.toml", "mid", midSpec, err));
+    EXPECT_TRUE(pm.addDependency(appDir / "troop.toml", "shared", s1Spec, err));
+    EXPECT_TRUE(pm.addDependency(midDir / "troop.toml", "shared", s2Spec, err));
+
+    auto diamondManifest = Manifest::loadFromFile(appDir / "troop.toml", err);
+    EXPECT_TRUE(diamondManifest.has_value());
+    auto diamondRes = resolver.resolve(*diamondManifest);
+    EXPECT_FALSE(diamondRes.success);
+    EXPECT_TRUE(diamondRes.error.find("conflict") != std::string::npos);
+
+    // TRP-03 & TRP-09: testPackage resolves [dev-dependencies] and ignores helper modules without main
+    auto testAppDir = tempBase / "test_dev_app";
+    auto devLibDir = tempBase / "dev_helper_lib";
+    EXPECT_TRUE(pm.newPackage(testAppDir, "test_dev_app", false, err));
+    EXPECT_TRUE(pm.newPackage(devLibDir, "dev_helper_lib", true, err));
+    DependencySpec devSpec{"dev_helper_lib", DependencySourceKind::Path, *VersionReq::parse("*"), "../dev_helper_lib", "", "", "", {}, false};
+    EXPECT_TRUE(pm.addDependency(testAppDir / "troop.toml", "dev_helper_lib", devSpec, err, true));
+    std::filesystem::create_directories(testAppDir / "tests" / "unit", ec);
+    {
+        std::ofstream helper(testAppDir / "tests" / "helpers.tam");
+        helper << "public int forty_two() { return 42; }\n";
+        std::ofstream unitTest(testAppDir / "tests" / "unit" / "math_test.tam");
+        unitTest << "import dev_helper_lib;\nimport helpers;\nint main() { return (dev_helper_lib::add(40, 2) == helpers::forty_two()) ? 0 : 1; }\n";
+    }
+    EXPECT_EQ(pm.testPackage(testAppDir / "troop.toml", false), 0);
+
+    // TRP-02: raylib-game template resolves dependency when bundled SDK is present
+    auto rlGameDir = tempBase / "rl_game_tpl";
+    EXPECT_TRUE(pm.newPackage(rlGameDir, "rl_game_tpl", false, err, "raylib-game"));
+    auto rlManifest = Manifest::loadFromFile(rlGameDir / "troop.toml", err);
+    EXPECT_TRUE(rlManifest.has_value());
+    auto rlRes = resolver.resolve(*rlManifest);
+    EXPECT_TRUE(rlRes.success);
 
     std::filesystem::remove_all(tempBase, ec);
     return true;

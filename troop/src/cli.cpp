@@ -34,12 +34,17 @@ static void printHelp() {
               << "    help             Display this help message\n\n"
               << "OPTIONS:\n"
               << "    --release        Build with release optimizations (-O3)\n"
+              << "    --locked         Require troop.lock to be up to date without modifying it\n"
               << "    --lib            Create or configure as a library package\n"
               << "    --bin            Create or configure as a binary package (default)\n"
               << "    -t, --template <name> Scaffold from a project template (raylib-game, sdl3-app)\n"
               << "    --target <trip>  Target architecture triple\n"
               << "    --path <dir>     Path to local dependency (for 'troop add')\n"
+              << "    --git <url>      Git repository URL (for 'troop add')\n"
+              << "    --tag <tag>      Git tag (for 'troop add --git')\n"
+              << "    --branch <br>    Git branch (for 'troop add --git')\n"
               << "    --dev            Add as development dependency (for 'troop add')\n"
+              << "    --optional       Mark dependency as optional (for 'troop add')\n"
               << "    -v, --version    Print version info\n"
               << "    -h, --help       Print help message\n";
 }
@@ -80,11 +85,38 @@ int cliMain(int argc, char* argv[]) {
                 templateName = opt.substr(11);
             } else if ((opt == "-t" || opt == "--template") && i + 1 < argc) {
                 templateName = argv[++i];
+            } else {
+                std::cerr << "troop: error: unknown option `" << opt << "` for 'troop new'\n";
+                return 1;
             }
         }
 
-        std::filesystem::path p(targetPath);
+        // Normalize path and strip trailing separators so "app_slash/" and "." resolve properly
+        std::string cleanStr = targetPath;
+        while (cleanStr.size() > 1 && (cleanStr.back() == '/' || cleanStr.back() == '\\')) {
+            // Preserve Windows drive root "C:\"
+            if (cleanStr.size() == 3 && cleanStr[1] == ':') break;
+            cleanStr.pop_back();
+        }
+        std::filesystem::path p = std::filesystem::path(cleanStr).lexically_normal();
+        std::string pStr = p.string();
+        while (pStr.size() > 1 && (pStr.back() == '/' || pStr.back() == '\\')) {
+            if (pStr.size() == 3 && pStr[1] == ':') break;
+            pStr.pop_back();
+        }
+        p = std::filesystem::path(pStr);
+
         std::string name = p.filename().string();
+        if (name.empty() || name == "." || name == "..") {
+            std::error_code ec;
+            auto can = std::filesystem::weakly_canonical(p, ec);
+            if (!ec) name = can.filename().string();
+        }
+        if (name.empty() || name == "." || name == "..") {
+            std::cerr << "troop: error: invalid package name derived from path '" << targetPath << "'\n";
+            return 1;
+        }
+
         std::string err;
         if (!pm.newPackage(p, name, isLib, err, templateName)) {
             std::cerr << "troop: error: " << err << "\n";
@@ -128,6 +160,7 @@ int cliMain(int argc, char* argv[]) {
 
     if (command == "build") {
         bool isRelease = false;
+        bool locked = false;
         std::string targetTriple;
         std::vector<std::string> extraArgs;
 
@@ -135,6 +168,8 @@ int cliMain(int argc, char* argv[]) {
             std::string_view opt = argv[i];
             if (opt == "--release") {
                 isRelease = true;
+            } else if (opt == "--locked" || opt == "--frozen") {
+                locked = true;
             } else if (opt == "--target" && i + 1 < argc) {
                 targetTriple = argv[++i];
             } else {
@@ -142,11 +177,21 @@ int cliMain(int argc, char* argv[]) {
             }
         }
 
-        return pm.buildPackage(*manifestPath, isRelease, targetTriple, extraArgs);
+        return pm.buildPackage(*manifestPath, isRelease, targetTriple, extraArgs, locked);
     }
 
     if (command == "check") {
-        return pm.checkPackage(*manifestPath);
+        std::string targetTriple;
+        std::vector<std::string> extraArgs;
+        for (int i = 2; i < argc; ++i) {
+            std::string_view opt = argv[i];
+            if (opt == "--target" && i + 1 < argc) {
+                targetTriple = argv[++i];
+            } else {
+                extraArgs.push_back(std::string(opt));
+            }
+        }
+        return pm.checkPackage(*manifestPath, targetTriple, extraArgs);
     }
 
     if (command == "tree") {
@@ -155,6 +200,7 @@ int cliMain(int argc, char* argv[]) {
 
     if (command == "run") {
         bool isRelease = false;
+        std::string targetTriple;
         std::vector<std::string> runArgs;
         bool inRunArgs = false;
 
@@ -166,22 +212,32 @@ int cliMain(int argc, char* argv[]) {
                 inRunArgs = true;
             } else if (opt == "--release") {
                 isRelease = true;
+            } else if (opt == "--target" && i + 1 < argc) {
+                targetTriple = argv[++i];
+            } else if (opt.starts_with("-")) {
+                std::cerr << "troop: error: unknown option `" << opt
+                          << "` for 'troop run' (pass program flags after `--`)\n";
+                return 1;
             } else {
                 runArgs.push_back(std::string(opt));
             }
         }
 
-        return pm.runPackage(*manifestPath, isRelease, runArgs);
+        return pm.runPackage(*manifestPath, isRelease, runArgs, targetTriple);
     }
 
     if (command == "test") {
         bool isRelease = false;
+        bool locked = false;
         for (int i = 2; i < argc; ++i) {
-            if (std::string_view(argv[i]) == "--release") {
+            std::string_view opt = argv[i];
+            if (opt == "--release") {
                 isRelease = true;
+            } else if (opt == "--locked" || opt == "--frozen") {
+                locked = true;
             }
         }
-        return pm.testPackage(*manifestPath, isRelease);
+        return pm.testPackage(*manifestPath, isRelease, locked);
     }
 
     if (command == "add") {
@@ -196,6 +252,10 @@ int cliMain(int argc, char* argv[]) {
         if (atPos != std::string::npos) {
             depName = rawName.substr(0, atPos);
             reqStr = rawName.substr(atPos + 1);
+        }
+        if (depName.empty()) {
+            std::cerr << "troop: error: empty dependency name\n";
+            return 1;
         }
 
         DependencySpec spec;
@@ -215,15 +275,26 @@ int cliMain(int argc, char* argv[]) {
             std::string_view opt = argv[i];
             if (opt == "--dev") {
                 isDev = true;
+            } else if (opt == "--optional") {
+                spec.optional = true;
             } else if (opt == "--path" && i + 1 < argc) {
                 spec.sourceKind = DependencySourceKind::Path;
                 spec.path = argv[++i];
             } else if (opt == "--version" && i + 1 < argc) {
-                auto req = VersionReq::parse(argv[++i]);
-                if (req) spec.versionReq = *req;
+                std::string verArg = argv[++i];
+                auto req = VersionReq::parse(verArg);
+                if (!req) {
+                    std::cerr << "troop: error: invalid version requirement '" << verArg << "'\n";
+                    return 1;
+                }
+                spec.versionReq = *req;
             } else if (opt == "--git" && i + 1 < argc) {
                 spec.sourceKind = DependencySourceKind::Git;
                 spec.gitUrl = argv[++i];
+            } else if (opt == "--tag" && i + 1 < argc) {
+                spec.gitTag = argv[++i];
+            } else if (opt == "--branch" && i + 1 < argc) {
+                spec.gitBranch = argv[++i];
             }
         }
 

@@ -27,16 +27,16 @@ public:
     bool initPackage(const std::filesystem::path& targetDir, bool isLib, std::string& errorMsg, const std::string& templateName = "");
 
     /// Builds the package (resolves dependencies, invokes compiler, writes bin/ and troop.lock)
-    int buildPackage(const std::filesystem::path& manifestPath, bool isRelease, const std::string& targetTriple = "", const std::vector<std::string>& extraArgs = {});
+    int buildPackage(const std::filesystem::path& manifestPath, bool isRelease, const std::string& targetTriple = "", const std::vector<std::string>& extraArgs = {}, bool locked = false);
 
     /// Validates syntax and types of the package without code generation or linking
-    int checkPackage(const std::filesystem::path& manifestPath);
+    int checkPackage(const std::filesystem::path& manifestPath, const std::string& targetTriple = "", const std::vector<std::string>& extraArgs = {});
 
     /// Builds and executes the package binary
-    int runPackage(const std::filesystem::path& manifestPath, bool isRelease, const std::vector<std::string>& runArgs = {});
+    int runPackage(const std::filesystem::path& manifestPath, bool isRelease, const std::vector<std::string>& runArgs = {}, const std::string& targetTriple = "");
 
     /// Runs all tests in the package tests/ folder
-    int testPackage(const std::filesystem::path& manifestPath, bool isRelease);
+    int testPackage(const std::filesystem::path& manifestPath, bool isRelease, bool locked = false);
 
     /// Adds a dependency to troop.toml
     bool addDependency(const std::filesystem::path& manifestPath, const std::string& depName, const DependencySpec& spec, std::string& errorMsg, bool isDev = false);

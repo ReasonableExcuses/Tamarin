@@ -68,8 +68,10 @@ private:
     int exitCode_ = 0;
 
     // Dispatch router
+    std::optional<JsonRpcResponse> processSingleJson(const JsonValue& msg);
     std::optional<JsonRpcResponse> handleRequest(const JsonRpcRequest& req);
     void handleNotification(const JsonRpcRequest& notif);
+    std::shared_ptr<AnalysisResult> getOrAnalyze(const VfsDocument& doc);
 
     // Request handlers
     JsonRpcResponse handleInitialize(const JsonRpcRequest& req);

@@ -3,10 +3,12 @@
 // ============================================================================
 #include "troop/manifest.h"
 
+#include <algorithm>
+#include <cctype>
+#include <charconv>
+#include <cstdio>
 #include <fstream>
 #include <sstream>
-#include <cctype>
-#include <algorithm>
 
 namespace troop {
 
@@ -20,9 +22,49 @@ static std::string_view trim(std::string_view s) {
     return s;
 }
 
+static bool isEscapedQuote(std::string_view s, size_t idx) {
+    size_t bs = 0;
+    while (idx > bs && s[idx - 1 - bs] == '\\') {
+        ++bs;
+    }
+    return (bs % 2) == 1;
+}
+
+static std::string escapeTomlString(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '\\': out.append("\\\\"); break;
+            case '"':  out.append("\\\""); break;
+            case '\n': out.append("\\n"); break;
+            case '\r': out.append("\\r"); break;
+            case '\t': out.append("\\t"); break;
+            case '\b': out.append("\\b"); break;
+            case '\f': out.append("\\f"); break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned int>(c));
+                    out.append(buf);
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
 static std::string stripQuotes(std::string_view s) {
     s = trim(s);
-    if (s.size() >= 2 && ((s.front() == '"' && s.back() == '"') || (s.front() == '\'' && s.back() == '\''))) {
+    if (s.size() >= 2 && s.front() == '\'' && s.back() == '\'') {
+        // TOML literal string: no escape processing
+        s.remove_prefix(1);
+        s.remove_suffix(1);
+        return std::string(s);
+    }
+    if (s.size() >= 2 && s.front() == '"' && s.back() == '"') {
         s.remove_prefix(1);
         s.remove_suffix(1);
     }
@@ -34,6 +76,8 @@ static std::string stripQuotes(std::string_view s) {
             if (next == 'n') out.push_back('\n');
             else if (next == 't') out.push_back('\t');
             else if (next == 'r') out.push_back('\r');
+            else if (next == 'b') out.push_back('\b');
+            else if (next == 'f') out.push_back('\f');
             else if (next == '\\') out.push_back('\\');
             else if (next == '"') out.push_back('"');
             else out.push_back(next);
@@ -47,17 +91,25 @@ static std::string stripQuotes(std::string_view s) {
 static size_t findNextCommaOutsideQuotes(std::string_view s, size_t start) {
     bool inQuotes = false;
     char quoteChar = 0;
+    int bracketDepth = 0;
+    int braceDepth = 0;
     for (size_t i = start; i < s.size(); ++i) {
         char c = s[i];
-        if ((c == '"' || c == '\'') && (i == 0 || s[i - 1] != '\\')) {
+        if ((c == '"' || c == '\'') && (!inQuotes || quoteChar == '\'' || !isEscapedQuote(s, i))) {
             if (!inQuotes) {
                 inQuotes = true;
                 quoteChar = c;
             } else if (c == quoteChar) {
                 inQuotes = false;
             }
-        } else if (c == ',' && !inQuotes) {
-            return i;
+        } else if (!inQuotes) {
+            if (c == '[') bracketDepth++;
+            else if (c == ']' && bracketDepth > 0) bracketDepth--;
+            else if (c == '{') braceDepth++;
+            else if (c == '}' && braceDepth > 0) braceDepth--;
+            else if (c == ',' && bracketDepth == 0 && braceDepth == 0) {
+                return i;
+            }
         }
     }
     return std::string_view::npos;
@@ -68,7 +120,7 @@ static size_t findNextEqualsOutsideQuotes(std::string_view s, size_t start) {
     char quoteChar = 0;
     for (size_t i = start; i < s.size(); ++i) {
         char c = s[i];
-        if ((c == '"' || c == '\'') && (i == 0 || s[i - 1] != '\\')) {
+        if ((c == '"' || c == '\'') && (!inQuotes || quoteChar == '\'' || !isEscapedQuote(s, i))) {
             if (!inQuotes) {
                 inQuotes = true;
                 quoteChar = c;
@@ -103,7 +155,7 @@ static std::vector<std::string> parseStringArray(std::string_view s) {
     return out;
 }
 
-static std::map<std::string, std::string> parseInlineTable(std::string_view s) {
+static std::map<std::string, std::string> parseInlineTableRaw(std::string_view s) {
     std::map<std::string, std::string> out;
     s = trim(s);
     if (s.starts_with('{') && s.ends_with('}')) {
@@ -119,7 +171,7 @@ static std::map<std::string, std::string> parseInlineTable(std::string_view s) {
             auto eq = findNextEqualsOutsideQuotes(piece, 0);
             if (eq != std::string_view::npos) {
                 std::string k = std::string(trim(piece.substr(0, eq)));
-                std::string v = stripQuotes(piece.substr(eq + 1));
+                std::string v = std::string(trim(piece.substr(eq + 1)));
                 out[k] = v;
             }
         }
@@ -129,20 +181,69 @@ static std::map<std::string, std::string> parseInlineTable(std::string_view s) {
     return out;
 }
 
+static bool parseStrictInt(std::string_view s, int& outVal) {
+    s = trim(s);
+    if (s.empty()) return false;
+    auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), outVal);
+    return ec == std::errc() && ptr == s.data() + s.size();
+}
+
+static void appendFeaturesArray(std::ostringstream& ss, const std::vector<std::string>& features) {
+    ss << "[";
+    for (size_t i = 0; i < features.size(); ++i) {
+        if (i > 0) ss << ", ";
+        ss << "\"" << escapeTomlString(features[i]) << "\"";
+    }
+    ss << "]";
+}
+
 std::string DependencySpec::toTomlString() const {
+    std::ostringstream ss;
     if (sourceKind == DependencySourceKind::Path) {
-        return "{ path = \"" + path + "\" }";
+        ss << "{ path = \"" << escapeTomlString(path) << "\"";
+        if (!versionReq.predicates().empty()) {
+            ss << ", version = \"" << escapeTomlString(versionReq.toString()) << "\"";
+        }
+        if (optional) {
+            ss << ", optional = true";
+        }
+        if (!features.empty()) {
+            ss << ", features = ";
+            appendFeaturesArray(ss, features);
+        }
+        ss << " }";
+        return ss.str();
     }
     if (sourceKind == DependencySourceKind::Git) {
-        std::string s = "{ git = \"" + gitUrl + "\"";
-        if (!gitTag.empty()) s += ", tag = \"" + gitTag + "\"";
-        if (!gitBranch.empty()) s += ", branch = \"" + gitBranch + "\"";
-        s += " }";
-        return s;
+        ss << "{ git = \"" << escapeTomlString(gitUrl) << "\"";
+        if (!gitTag.empty()) ss << ", tag = \"" << escapeTomlString(gitTag) << "\"";
+        if (!gitBranch.empty()) ss << ", branch = \"" << escapeTomlString(gitBranch) << "\"";
+        if (!versionReq.predicates().empty()) {
+            ss << ", version = \"" << escapeTomlString(versionReq.toString()) << "\"";
+        }
+        if (optional) {
+            ss << ", optional = true";
+        }
+        if (!features.empty()) {
+            ss << ", features = ";
+            appendFeaturesArray(ss, features);
+        }
+        ss << " }";
+        return ss.str();
     }
     std::string vStr = versionReq.toString();
     if (vStr.empty()) vStr = "*";
-    return "\"" + vStr + "\"";
+    if (!optional && features.empty()) {
+        return "\"" + escapeTomlString(vStr) + "\"";
+    }
+    ss << "{ version = \"" << escapeTomlString(vStr) << "\"";
+    if (optional) ss << ", optional = true";
+    if (!features.empty()) {
+        ss << ", features = ";
+        appendFeaturesArray(ss, features);
+    }
+    ss << " }";
+    return ss.str();
 }
 
 std::optional<Manifest> Manifest::loadFromFile(const std::filesystem::path& path, std::string& errorMsg) {
@@ -156,57 +257,80 @@ std::optional<Manifest> Manifest::loadFromFile(const std::filesystem::path& path
     return parseString(buffer.str(), path, errorMsg);
 }
 
+static std::string stripCommentOutsideQuotes(std::string_view sv) {
+    bool inQuotes = false;
+    char quoteChar = 0;
+    for (size_t i = 0; i < sv.size(); ++i) {
+        char c = sv[i];
+        if ((c == '"' || c == '\'') && (!inQuotes || quoteChar == '\'' || !isEscapedQuote(sv, i))) {
+            if (!inQuotes) {
+                inQuotes = true;
+                quoteChar = c;
+            } else if (c == quoteChar) {
+                inQuotes = false;
+            }
+        } else if (c == '#' && !inQuotes) {
+            sv = sv.substr(0, i);
+            break;
+        }
+    }
+    return std::string(trim(sv));
+}
+
+static void updateDelimiterDepth(std::string_view sv, int& bracketDepth, int& braceDepth) {
+    bool inQuotes = false;
+    char quoteChar = 0;
+    for (size_t i = 0; i < sv.size(); ++i) {
+        char c = sv[i];
+        if ((c == '"' || c == '\'') && (!inQuotes || quoteChar == '\'' || !isEscapedQuote(sv, i))) {
+            if (!inQuotes) {
+                inQuotes = true;
+                quoteChar = c;
+            } else if (c == quoteChar) {
+                inQuotes = false;
+            }
+        } else if (!inQuotes) {
+            if (c == '[') bracketDepth++;
+            else if (c == ']') bracketDepth--;
+            else if (c == '{') braceDepth++;
+            else if (c == '}') braceDepth--;
+        }
+    }
+}
+
 std::optional<Manifest> Manifest::parseString(std::string_view content, const std::filesystem::path& manifestPath, std::string& errorMsg) {
     Manifest m;
     m.manifestPath = manifestPath;
 
     std::string section;
     std::istringstream stream{std::string(content)};
-    std::string line;
+    std::string physLine;
     int lineNum = 0;
+    int logicalStartLine = 0;
+    std::string logicalLine;
+    int bracketDepth = 0;
+    int braceDepth = 0;
 
-    while (std::getline(stream, line)) {
-        lineNum++;
-        std::string_view sv = trim(line);
+    auto processLogicalLine = [&](std::string_view sv, int errLine) -> bool {
+        if (sv.empty()) return true;
 
-        // Strip comments outside quotes
-        bool inQuotes = false;
-        char quoteChar = 0;
-        size_t commentPos = std::string_view::npos;
-        for (size_t i = 0; i < sv.size(); ++i) {
-            char c = sv[i];
-            if ((c == '"' || c == '\'') && (i == 0 || sv[i - 1] != '\\')) {
-                if (!inQuotes) {
-                    inQuotes = true;
-                    quoteChar = c;
-                } else if (c == quoteChar) {
-                    inQuotes = false;
-                }
-            } else if (c == '#' && !inQuotes) {
-                commentPos = i;
-                break;
-            }
-        }
-        if (commentPos != std::string_view::npos) {
-            sv = trim(sv.substr(0, commentPos));
-        }
-
-        if (sv.empty()) continue;
-
-        // Check for section header [section]
+        // Check for section header [section] or [[section]]
         if (sv.front() == '[' && sv.back() == ']') {
-            section = std::string(trim(sv.substr(1, sv.size() - 2)));
-            continue;
+            if (sv.size() >= 4 && sv.starts_with("[[") && sv.ends_with("]]")) {
+                section = std::string(trim(sv.substr(2, sv.size() - 4)));
+            } else {
+                section = std::string(trim(sv.substr(1, sv.size() - 2)));
+            }
+            return true;
         }
 
-        // Key = Value
-        auto eqPos = sv.find('=');
+        auto eqPos = findNextEqualsOutsideQuotes(sv, 0);
         if (eqPos == std::string_view::npos) {
-            errorMsg = "line " + std::to_string(lineNum) + ": syntax error, expected 'key = value'";
-            return std::nullopt;
+            errorMsg = "line " + std::to_string(errLine) + ": syntax error, expected 'key = value'";
+            return false;
         }
 
-        std::string key = std::string(trim(sv.substr(0, eqPos)));
+        std::string key = stripQuotes(trim(sv.substr(0, eqPos)));
         std::string_view rawVal = trim(sv.substr(eqPos + 1));
 
         if (section == "package") {
@@ -215,8 +339,8 @@ std::optional<Manifest> Manifest::parseString(std::string_view content, const st
             } else if (key == "version") {
                 auto v = SemVer::parse(stripQuotes(rawVal));
                 if (!v) {
-                    errorMsg = "line " + std::to_string(lineNum) + ": invalid semver: " + std::string(rawVal);
-                    return std::nullopt;
+                    errorMsg = "line " + std::to_string(errLine) + ": invalid semver: " + std::string(rawVal);
+                    return false;
                 }
                 m.package.version = *v;
             } else if (key == "edition") {
@@ -240,24 +364,31 @@ std::optional<Manifest> Manifest::parseString(std::string_view content, const st
             DependencySpec spec;
             spec.name = key;
             if (rawVal.starts_with('{')) {
-                auto tbl = parseInlineTable(rawVal);
+                auto tbl = parseInlineTableRaw(rawVal);
                 if (tbl.count("path")) {
                     spec.sourceKind = DependencySourceKind::Path;
-                    spec.path = tbl["path"];
+                    spec.path = stripQuotes(tbl["path"]);
                 } else if (tbl.count("git")) {
                     spec.sourceKind = DependencySourceKind::Git;
-                    spec.gitUrl = tbl["git"];
-                    if (tbl.count("tag")) spec.gitTag = tbl["tag"];
-                    if (tbl.count("branch")) spec.gitBranch = tbl["branch"];
+                    spec.gitUrl = stripQuotes(tbl["git"]);
+                    if (tbl.count("tag")) spec.gitTag = stripQuotes(tbl["tag"]);
+                    if (tbl.count("branch")) spec.gitBranch = stripQuotes(tbl["branch"]);
                 }
                 if (tbl.count("version")) {
-                    auto req = VersionReq::parse(tbl["version"]);
+                    std::string vStr = stripQuotes(tbl["version"]);
+                    auto req = VersionReq::parse(vStr);
                     if (req) {
                         spec.versionReq = *req;
                     } else {
-                        errorMsg = "line " + std::to_string(lineNum) + ": invalid version requirement '" + tbl["version"] + "'";
-                        return std::nullopt;
+                        errorMsg = "line " + std::to_string(errLine) + ": invalid version requirement '" + vStr + "'";
+                        return false;
                     }
+                }
+                if (tbl.count("optional")) {
+                    spec.optional = (trim(tbl["optional"]) == "true");
+                }
+                if (tbl.count("features")) {
+                    spec.features = parseStringArray(tbl["features"]);
                 }
             } else {
                 spec.sourceKind = DependencySourceKind::Registry;
@@ -266,8 +397,8 @@ std::optional<Manifest> Manifest::parseString(std::string_view content, const st
                 if (req) {
                     spec.versionReq = *req;
                 } else {
-                    errorMsg = "line " + std::to_string(lineNum) + ": invalid version requirement '" + reqStr + "'";
-                    return std::nullopt;
+                    errorMsg = "line " + std::to_string(errLine) + ": invalid version requirement '" + reqStr + "'";
+                    return false;
                 }
             }
             if (section == "dependencies") {
@@ -275,9 +406,43 @@ std::optional<Manifest> Manifest::parseString(std::string_view content, const st
             } else {
                 m.devDependencies[key] = spec;
             }
+        } else if (section.starts_with("dependencies.") || section.starts_with("dev-dependencies.")) {
+            bool isDev = section.starts_with("dev-dependencies.");
+            std::string depName = isDev ? section.substr(17) : section.substr(13);
+            auto& depMap = isDev ? m.devDependencies : m.dependencies;
+            auto& spec = depMap[depName];
+            spec.name = depName;
+            if (key == "path") {
+                spec.sourceKind = DependencySourceKind::Path;
+                spec.path = stripQuotes(rawVal);
+            } else if (key == "git") {
+                spec.sourceKind = DependencySourceKind::Git;
+                spec.gitUrl = stripQuotes(rawVal);
+            } else if (key == "tag") {
+                spec.gitTag = stripQuotes(rawVal);
+            } else if (key == "branch") {
+                spec.gitBranch = stripQuotes(rawVal);
+            } else if (key == "version") {
+                std::string vStr = stripQuotes(rawVal);
+                auto req = VersionReq::parse(vStr);
+                if (!req) {
+                    errorMsg = "line " + std::to_string(errLine) + ": invalid version requirement '" + vStr + "'";
+                    return false;
+                }
+                spec.versionReq = *req;
+            } else if (key == "optional") {
+                spec.optional = (trim(rawVal) == "true");
+            } else if (key == "features") {
+                spec.features = parseStringArray(rawVal);
+            }
         } else if (section == "profile.dev") {
             if (key == "opt_level") {
-                m.profileDev.optLevel = std::stoi(std::string(rawVal));
+                int lvl = 0;
+                if (!parseStrictInt(rawVal, lvl)) {
+                    errorMsg = "line " + std::to_string(errLine) + ": invalid integer for opt_level: '" + std::string(rawVal) + "'";
+                    return false;
+                }
+                m.profileDev.optLevel = std::clamp(lvl, 0, 3);
             } else if (key == "fast_math") {
                 m.profileDev.fastMath = (rawVal == "true");
             } else if (key == "crt") {
@@ -287,7 +452,12 @@ std::optional<Manifest> Manifest::parseString(std::string_view content, const st
             }
         } else if (section == "profile.release") {
             if (key == "opt_level") {
-                m.profileRelease.optLevel = std::stoi(std::string(rawVal));
+                int lvl = 0;
+                if (!parseStrictInt(rawVal, lvl)) {
+                    errorMsg = "line " + std::to_string(errLine) + ": invalid integer for opt_level: '" + std::string(rawVal) + "'";
+                    return false;
+                }
+                m.profileRelease.optLevel = std::clamp(lvl, 0, 3);
             } else if (key == "fast_math") {
                 m.profileRelease.fastMath = (rawVal == "true");
             } else if (key == "crt") {
@@ -307,6 +477,42 @@ std::optional<Manifest> Manifest::parseString(std::string_view content, const st
                 m.targetConfigs[tgt].libDirs = parseStringArray(rawVal);
             }
         }
+        return true;
+    };
+
+    while (std::getline(stream, physLine)) {
+        lineNum++;
+        std::string cleaned = stripCommentOutsideQuotes(physLine);
+        if (cleaned.empty()) continue;
+
+        if (logicalLine.empty()) {
+            logicalStartLine = lineNum;
+            logicalLine = cleaned;
+            // Section headers [foo] have balanced '[' and ']' on a single line; handle immediately
+            if (cleaned.front() == '[' && cleaned.back() == ']') {
+                if (!processLogicalLine(logicalLine, logicalStartLine)) return std::nullopt;
+                logicalLine.clear();
+                continue;
+            }
+        } else {
+            logicalLine.push_back(' ');
+            logicalLine.append(cleaned);
+        }
+
+        updateDelimiterDepth(cleaned, bracketDepth, braceDepth);
+        if (bracketDepth < 0 || braceDepth < 0) {
+            errorMsg = "line " + std::to_string(lineNum) + ": unmatched closing ']' or '}'";
+            return std::nullopt;
+        }
+        if (bracketDepth == 0 && braceDepth == 0) {
+            if (!processLogicalLine(logicalLine, logicalStartLine)) return std::nullopt;
+            logicalLine.clear();
+        }
+    }
+
+    if (bracketDepth != 0 || braceDepth != 0 || !logicalLine.empty()) {
+        errorMsg = "line " + std::to_string(logicalStartLine > 0 ? logicalStartLine : lineNum) + ": unclosed '[' or '{' in manifest";
+        return std::nullopt;
     }
 
     if (m.package.name.empty() && !m.workspace.isWorkspace()) {
@@ -333,39 +539,39 @@ std::string Manifest::toToml() const {
         ss << "[workspace]\nmembers = [";
         for (size_t i = 0; i < workspace.members.size(); ++i) {
             if (i > 0) ss << ", ";
-            ss << "\"" << workspace.members[i] << "\"";
+            ss << "\"" << escapeTomlString(workspace.members[i]) << "\"";
         }
         ss << "]\n\n";
     }
 
-    if (!package.name.empty()) {
+    if (!package.name.empty() || !workspace.isWorkspace()) {
         ss << "[package]\n";
-        ss << "name = \"" << package.name << "\"\n";
-        ss << "version = \"" << package.version.toString() << "\"\n";
-        ss << "edition = \"" << package.edition << "\"\n";
+        ss << "name = \"" << escapeTomlString(package.name) << "\"\n";
+        ss << "version = \"" << escapeTomlString(package.version.toString()) << "\"\n";
+        ss << "edition = \"" << escapeTomlString(package.edition) << "\"\n";
         if (!package.authors.empty()) {
             ss << "authors = [";
             for (size_t i = 0; i < package.authors.size(); ++i) {
                 if (i > 0) ss << ", ";
-                ss << "\"" << package.authors[i] << "\"";
+                ss << "\"" << escapeTomlString(package.authors[i]) << "\"";
             }
             ss << "]\n";
         }
         if (!package.description.empty()) {
-            ss << "description = \"" << package.description << "\"\n";
+            ss << "description = \"" << escapeTomlString(package.description) << "\"\n";
         }
         if (!package.license.empty()) {
-            ss << "license = \"" << package.license << "\"\n";
+            ss << "license = \"" << escapeTomlString(package.license) << "\"\n";
         }
-        ss << "kind = \"" << package.kind << "\"\n";
+        ss << "kind = \"" << escapeTomlString(package.kind) << "\"\n";
         if (!package.entryPoint.empty()) {
-            ss << "entry = \"" << package.entryPoint << "\"\n";
+            ss << "entry = \"" << escapeTomlString(package.entryPoint) << "\"\n";
         }
         if (!package.links.empty()) {
             ss << "links = [";
             for (size_t i = 0; i < package.links.size(); ++i) {
                 if (i > 0) ss << ", ";
-                ss << "\"" << package.links[i] << "\"";
+                ss << "\"" << escapeTomlString(package.links[i]) << "\"";
             }
             ss << "]\n";
         }
@@ -373,7 +579,7 @@ std::string Manifest::toToml() const {
             ss << "lib-dirs = [";
             for (size_t i = 0; i < package.libDirs.size(); ++i) {
                 if (i > 0) ss << ", ";
-                ss << "\"" << package.libDirs[i] << "\"";
+                ss << "\"" << escapeTomlString(package.libDirs[i]) << "\"";
             }
             ss << "]\n";
         }
@@ -395,15 +601,15 @@ std::string Manifest::toToml() const {
     }
 
     ss << "[profile.dev]\n";
-    ss << "opt_level = " << profileDev.optLevel << "\n";
+    ss << "opt_level = " << std::clamp(profileDev.optLevel, 0, 3) << "\n";
     ss << "fast_math = " << (profileDev.fastMath ? "true" : "false") << "\n";
-    ss << "crt = \"" << profileDev.crt << "\"\n";
+    ss << "crt = \"" << escapeTomlString(profileDev.crt) << "\"\n";
     ss << "lto = " << (profileDev.lto ? "true" : "false") << "\n\n";
 
     ss << "[profile.release]\n";
-    ss << "opt_level = " << profileRelease.optLevel << "\n";
+    ss << "opt_level = " << std::clamp(profileRelease.optLevel, 0, 3) << "\n";
     ss << "fast_math = " << (profileRelease.fastMath ? "true" : "false") << "\n";
-    ss << "crt = \"" << profileRelease.crt << "\"\n";
+    ss << "crt = \"" << escapeTomlString(profileRelease.crt) << "\"\n";
     ss << "lto = " << (profileRelease.lto ? "true" : "false") << "\n";
 
     for (const auto& [tgt, cfg] : targetConfigs) {
@@ -413,7 +619,7 @@ std::string Manifest::toToml() const {
                 ss << "links = [";
                 for (size_t i = 0; i < cfg.links.size(); ++i) {
                     if (i > 0) ss << ", ";
-                    ss << "\"" << cfg.links[i] << "\"";
+                    ss << "\"" << escapeTomlString(cfg.links[i]) << "\"";
                 }
                 ss << "]\n";
             }
@@ -421,7 +627,7 @@ std::string Manifest::toToml() const {
                 ss << "lib-dirs = [";
                 for (size_t i = 0; i < cfg.libDirs.size(); ++i) {
                     if (i > 0) ss << ", ";
-                    ss << "\"" << cfg.libDirs[i] << "\"";
+                    ss << "\"" << escapeTomlString(cfg.libDirs[i]) << "\"";
                 }
                 ss << "]\n";
             }
@@ -459,10 +665,12 @@ std::filesystem::path Manifest::getEntryPointPath() const {
         return root / package.entryPoint;
     }
     if (package.kind == "lib") {
-        if (std::filesystem::exists(root / "src" / "lib.tmn")) return root / "src" / "lib.tmn";
+        std::error_code ec;
+        if (std::filesystem::exists(root / "src" / "lib.tmn", ec)) return root / "src" / "lib.tmn";
         return root / "src" / "lib.tam";
     }
-    if (std::filesystem::exists(root / "src" / "main.tmn")) return root / "src" / "main.tmn";
+    std::error_code ec;
+    if (std::filesystem::exists(root / "src" / "main.tmn", ec)) return root / "src" / "main.tmn";
     return root / "src" / "main.tam";
 }
 

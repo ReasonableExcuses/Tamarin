@@ -190,6 +190,8 @@ namespace {
 
 class JsonParser {
 public:
+    static constexpr size_t kMaxDepth = 256;
+
     explicit JsonParser(std::string_view src) : src_(src) {}
 
     std::optional<JsonValue> parse(std::string* error) {
@@ -198,7 +200,7 @@ public:
             if (error) *error = "Empty input";
             return std::nullopt;
         }
-        auto res = parseValue(error);
+        auto res = parseValue(error, 0);
         if (!res) return std::nullopt;
         skipWhitespace();
         if (pos_ < src_.size()) {
@@ -231,7 +233,49 @@ private:
         return pos_ < src_.size() ? src_[pos_++] : '\0';
     }
 
-    std::optional<JsonValue> parseValue(std::string* error) {
+    static void appendUtf8(std::string& s, uint32_t codepoint) {
+        if (codepoint <= 0x7F) {
+            s.push_back(static_cast<char>(codepoint));
+        } else if (codepoint <= 0x7FF) {
+            s.push_back(static_cast<char>(0xC0 | (codepoint >> 6)));
+            s.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
+        } else if (codepoint <= 0xFFFF) {
+            s.push_back(static_cast<char>(0xE0 | (codepoint >> 12)));
+            s.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F)));
+            s.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
+        } else {
+            s.push_back(static_cast<char>(0xF0 | (codepoint >> 18)));
+            s.push_back(static_cast<char>(0x80 | ((codepoint >> 12) & 0x3F)));
+            s.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F)));
+            s.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
+        }
+    }
+
+    std::optional<uint32_t> parseHex4(std::string* error) {
+        if (pos_ + 4 > src_.size()) {
+            if (error) *error = "Incomplete \\u hex escape";
+            return std::nullopt;
+        }
+        uint32_t codepoint = 0;
+        for (int i = 0; i < 4; ++i) {
+            char h = get();
+            codepoint <<= 4;
+            if (h >= '0' && h <= '9') codepoint |= static_cast<uint32_t>(h - '0');
+            else if (h >= 'a' && h <= 'f') codepoint |= static_cast<uint32_t>(h - 'a' + 10);
+            else if (h >= 'A' && h <= 'F') codepoint |= static_cast<uint32_t>(h - 'A' + 10);
+            else {
+                if (error) *error = "Invalid hex in \\u escape";
+                return std::nullopt;
+            }
+        }
+        return codepoint;
+    }
+
+    std::optional<JsonValue> parseValue(std::string* error, size_t depth) {
+        if (depth > kMaxDepth) {
+            if (error) *error = "Maximum JSON nesting depth exceeded";
+            return std::nullopt;
+        }
         skipWhitespace();
         if (pos_ >= src_.size()) {
             if (error) *error = "Unexpected end of input";
@@ -242,8 +286,8 @@ private:
         if (c == 'n') return parseNull(error);
         if (c == 't' || c == 'f') return parseBool(error);
         if (c == '"') return parseString(error);
-        if (c == '[') return parseArray(error);
-        if (c == '{') return parseObject(error);
+        if (c == '[') return parseArray(error, depth + 1);
+        if (c == '{') return parseObject(error, depth + 1);
         if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) return parseNumber(error);
 
         if (error) *error = std::string("Unexpected character '") + c + "' at offset " + std::to_string(pos_);
@@ -284,6 +328,10 @@ private:
             if (c == '"') {
                 return JsonValue(std::move(s));
             }
+            if (static_cast<unsigned char>(c) < 0x20) {
+                if (error) *error = "Unescaped control character in string";
+                return std::nullopt;
+            }
             if (c == '\\') {
                 if (pos_ >= src_.size()) {
                     if (error) *error = "Unexpected end of string escape";
@@ -300,38 +348,39 @@ private:
                     case 'r':  s.push_back('\r'); break;
                     case 't':  s.push_back('\t'); break;
                     case 'u': {
-                        if (pos_ + 4 > src_.size()) {
-                            if (error) *error = "Incomplete \\u hex escape";
-                            return std::nullopt;
-                        }
-                        unsigned int codepoint = 0;
-                        for (int i = 0; i < 4; ++i) {
-                            char h = get();
-                            codepoint <<= 4;
-                            if (h >= '0' && h <= '9') codepoint |= (h - '0');
-                            else if (h >= 'a' && h <= 'f') codepoint |= (h - 'a' + 10);
-                            else if (h >= 'A' && h <= 'F') codepoint |= (h - 'A' + 10);
-                            else {
-                                if (error) *error = "Invalid hex in \\u escape";
-                                return std::nullopt;
+                        auto cpOpt = parseHex4(error);
+                        if (!cpOpt) return std::nullopt;
+                        uint32_t cp = *cpOpt;
+                        if (cp >= 0xD800 && cp <= 0xDBFF) {
+                            // High surrogate: check for immediately following \uXXXX low surrogate
+                            if (pos_ + 6 <= src_.size() && src_[pos_] == '\\' && src_[pos_ + 1] == 'u') {
+                                size_t savedPos = pos_;
+                                pos_ += 2;
+                                auto lowOpt = parseHex4(error);
+                                if (!lowOpt) return std::nullopt;
+                                uint32_t low = *lowOpt;
+                                if (low >= 0xDC00 && low <= 0xDFFF) {
+                                    uint32_t combined = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
+                                    appendUtf8(s, combined);
+                                } else {
+                                    // Lone high surrogate followed by non-low-surrogate \uXXXX
+                                    pos_ = savedPos;
+                                    appendUtf8(s, 0xFFFD);
+                                }
+                            } else {
+                                appendUtf8(s, 0xFFFD);
                             }
-                        }
-                        // Encode UTF-8
-                        if (codepoint <= 0x7F) {
-                            s.push_back(static_cast<char>(codepoint));
-                        } else if (codepoint <= 0x7FF) {
-                            s.push_back(static_cast<char>(0xC0 | (codepoint >> 6)));
-                            s.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
+                        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                            // Lone low surrogate
+                            appendUtf8(s, 0xFFFD);
                         } else {
-                            s.push_back(static_cast<char>(0xE0 | (codepoint >> 12)));
-                            s.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F)));
-                            s.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
+                            appendUtf8(s, cp);
                         }
                         break;
                     }
                     default:
-                        s.push_back(esc);
-                        break;
+                        if (error) *error = std::string("Invalid escape sequence '\\") + esc + "'";
+                        return std::nullopt;
                 }
             } else {
                 s.push_back(c);
@@ -350,8 +399,16 @@ private:
             return std::nullopt;
         }
 
-        while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) {
+        if (src_[pos_] == '0') {
             pos_++;
+            if (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) {
+                if (error) *error = "Leading zeroes are not permitted in JSON numbers";
+                return std::nullopt;
+            }
+        } else {
+            while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) {
+                pos_++;
+            }
         }
 
         bool isFloating = false;
@@ -384,23 +441,35 @@ private:
 
         std::string_view numStr = src_.substr(start, pos_ - start);
         if (isFloating) {
-            std::string temp(numStr);
-            char* end = nullptr;
-            double d = std::strtod(temp.c_str(), &end);
+            double d = 0.0;
+            auto [ptr, ec] = std::from_chars(numStr.data(), numStr.data() + numStr.size(), d);
+            if (ec != std::errc() || ptr != numStr.data() + numStr.size() || !std::isfinite(d)) {
+                if (error) *error = "Invalid or out-of-range floating-point number";
+                return std::nullopt;
+            }
             return JsonValue(d);
         } else {
             int64_t v = 0;
             auto [ptr, ec] = std::from_chars(numStr.data(), numStr.data() + numStr.size(), v);
-            if (ec == std::errc()) {
+            if (ec == std::errc() && ptr == numStr.data() + numStr.size()) {
                 return JsonValue(v);
             }
-            // Fallback to double on overflow
-            std::string temp(numStr);
-            return JsonValue(std::strtod(temp.c_str(), nullptr));
+            // Fallback to double on integer overflow
+            double d = 0.0;
+            auto [fptr, fec] = std::from_chars(numStr.data(), numStr.data() + numStr.size(), d);
+            if (fec != std::errc() || fptr != numStr.data() + numStr.size() || !std::isfinite(d)) {
+                if (error) *error = "Number out of range";
+                return std::nullopt;
+            }
+            return JsonValue(d);
         }
     }
 
-    std::optional<JsonValue> parseArray(std::string* error) {
+    std::optional<JsonValue> parseArray(std::string* error, size_t depth) {
+        if (depth > kMaxDepth) {
+            if (error) *error = "Maximum JSON nesting depth exceeded";
+            return std::nullopt;
+        }
         if (get() != '[') {
             if (error) *error = "Expected '['";
             return std::nullopt;
@@ -413,7 +482,7 @@ private:
 
         JsonValue::Array arr;
         while (true) {
-            auto elem = parseValue(error);
+            auto elem = parseValue(error, depth);
             if (!elem) return std::nullopt;
             arr.push_back(std::move(*elem));
 
@@ -433,7 +502,11 @@ private:
         }
     }
 
-    std::optional<JsonValue> parseObject(std::string* error) {
+    std::optional<JsonValue> parseObject(std::string* error, size_t depth) {
+        if (depth > kMaxDepth) {
+            if (error) *error = "Maximum JSON nesting depth exceeded";
+            return std::nullopt;
+        }
         if (get() != '{') {
             if (error) *error = "Expected '{'";
             return std::nullopt;
@@ -461,9 +534,20 @@ private:
                 return std::nullopt;
             }
 
-            auto val = parseValue(error);
+            auto val = parseValue(error, depth);
             if (!val) return std::nullopt;
-            obj.emplace_back(std::move(key), std::move(*val));
+            // Deduplicate keys (last value wins per RFC 8259 practical convention)
+            bool updated = false;
+            for (auto& kv : obj) {
+                if (kv.first == key) {
+                    kv.second = std::move(*val);
+                    updated = true;
+                    break;
+                }
+            }
+            if (!updated) {
+                obj.emplace_back(std::move(key), std::move(*val));
+            }
 
             skipWhitespace();
             char c = peek();

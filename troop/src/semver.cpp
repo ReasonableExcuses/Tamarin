@@ -20,68 +20,109 @@ static std::string_view trim(std::string_view s) {
     return s;
 }
 
-std::optional<SemVer> SemVer::parse(std::string_view str) {
+static bool parseStrictUint32(std::string_view part, uint32_t& out) {
+    if (part.empty()) return false;
+    // SemVer 2.0.0: numeric identifiers MUST NOT include leading zeroes
+    if (part.size() > 1 && part.front() == '0') return false;
+    for (unsigned char c : part) {
+        if (!std::isdigit(c)) return false;
+    }
+    auto [ptr, ec] = std::from_chars(part.data(), part.data() + part.size(), out);
+    return ec == std::errc() && ptr == part.data() + part.size();
+}
+
+static bool isValidPreRelease(std::string_view pre) {
+    if (pre.empty()) return false;
+    size_t start = 0;
+    while (start <= pre.size()) {
+        auto dot = pre.find('.', start);
+        std::string_view seg = (dot == std::string_view::npos) ? pre.substr(start) : pre.substr(start, dot - start);
+        if (seg.empty()) return false;
+        bool allDigits = true;
+        for (unsigned char c : seg) {
+            if (!std::isalnum(c) && c != '-') return false;
+            if (!std::isdigit(c)) allDigits = false;
+        }
+        if (allDigits && seg.size() > 1 && seg.front() == '0') {
+            return false;
+        }
+        if (dot == std::string_view::npos) break;
+        start = dot + 1;
+    }
+    return true;
+}
+
+static bool isValidBuildMeta(std::string_view meta) {
+    if (meta.empty()) return false;
+    size_t start = 0;
+    while (start <= meta.size()) {
+        auto dot = meta.find('.', start);
+        std::string_view seg = (dot == std::string_view::npos) ? meta.substr(start) : meta.substr(start, dot - start);
+        if (seg.empty()) return false;
+        for (unsigned char c : seg) {
+            if (!std::isalnum(c) && c != '-') return false;
+        }
+        if (dot == std::string_view::npos) break;
+        start = dot + 1;
+    }
+    return true;
+}
+
+static std::optional<SemVer> parseSemVerWithComponents(std::string_view str, uint8_t& outComponentCount) {
     str = trim(str);
     if (str.empty()) return std::nullopt;
     if (str.front() == 'v' || str.front() == 'V') {
         str.remove_prefix(1);
     }
+    if (str.empty()) return std::nullopt;
 
     SemVer res;
 
     // Split build metadata if present (+)
     auto plusPos = str.find('+');
     if (plusPos != std::string_view::npos) {
-        res.buildMeta = std::string(str.substr(plusPos + 1));
+        std::string_view meta = str.substr(plusPos + 1);
+        if (!isValidBuildMeta(meta)) return std::nullopt;
+        res.buildMeta = std::string(meta);
         str = str.substr(0, plusPos);
     }
 
     // Split pre-release if present (-)
     auto dashPos = str.find('-');
     if (dashPos != std::string_view::npos) {
-        res.preRelease = std::string(str.substr(dashPos + 1));
+        std::string_view pre = str.substr(dashPos + 1);
+        if (!isValidPreRelease(pre)) return std::nullopt;
+        res.preRelease = std::string(pre);
         str = str.substr(0, dashPos);
     }
 
-    // Parse major.minor.patch
+    // Parse major[.minor[.patch]]
     auto firstDot = str.find('.');
     if (firstDot == std::string_view::npos) {
-        // Just major
-        uint32_t val = 0;
-        auto [ptr, ec] = std::from_chars(str.data(), str.data() + str.size(), val);
-        if (ec != std::errc() || ptr != str.data() + str.size()) return std::nullopt;
-        res.major = val;
+        if (!parseStrictUint32(str, res.major)) return std::nullopt;
+        outComponentCount = 1;
         return res;
     }
 
-    uint32_t majorVal = 0;
-    auto [ptr1, ec1] = std::from_chars(str.data(), str.data() + firstDot, majorVal);
-    if (ec1 != std::errc() || ptr1 != str.data() + firstDot) return std::nullopt;
-    res.major = majorVal;
+    if (!parseStrictUint32(str.substr(0, firstDot), res.major)) return std::nullopt;
 
     auto rest = str.substr(firstDot + 1);
     auto secondDot = rest.find('.');
     if (secondDot == std::string_view::npos) {
-        // major.minor
-        uint32_t minorVal = 0;
-        auto [ptr2, ec2] = std::from_chars(rest.data(), rest.data() + rest.size(), minorVal);
-        if (ec2 != std::errc() || ptr2 != rest.data() + rest.size()) return std::nullopt;
-        res.minor = minorVal;
+        if (!parseStrictUint32(rest, res.minor)) return std::nullopt;
+        outComponentCount = 2;
         return res;
     }
 
-    uint32_t minorVal = 0;
-    auto [ptr2, ec2] = std::from_chars(rest.data(), rest.data() + secondDot, minorVal);
-    if (ec2 != std::errc() || ptr2 != rest.data() + secondDot) return std::nullopt;
-    res.minor = minorVal;
-
-    auto patchStr = rest.substr(secondDot + 1);
-    uint32_t patchVal = 0;
-    auto [ptr3, ec3] = std::from_chars(patchStr.data(), patchStr.data() + patchStr.size(), patchVal);
-    if (ec3 != std::errc() || ptr3 != patchStr.data() + patchStr.size()) return std::nullopt;
-    res.patch = patchVal;
-
+    if (!parseStrictUint32(rest.substr(0, secondDot), res.minor)) return std::nullopt;
+    if (!parseStrictUint32(rest.substr(secondDot + 1), res.patch)) return std::nullopt;
+    outComponentCount = 3;
     return res;
+}
+
+std::optional<SemVer> SemVer::parse(std::string_view str) {
+    uint8_t comps = 0;
+    return parseSemVerWithComponents(str, comps);
 }
 
 std::string SemVer::toString() const {
@@ -97,27 +138,47 @@ std::string SemVer::toString() const {
 }
 
 bool VersionPredicate::matches(const SemVer& ver) const {
+    // SemVer / Cargo pre-release rule:
+    // A pre-release version only satisfies a comparator if the comparator explicitly
+    // specifies a pre-release on the exact same major.minor.patch tuple.
+    if (!ver.preRelease.empty()) {
+        if (target.preRelease.empty() ||
+            ver.major != target.major ||
+            ver.minor != target.minor ||
+            ver.patch != target.patch) {
+            return false;
+        }
+    }
+
     switch (op) {
         case VersionOp::Exact:
             return ver == target;
 
         case VersionOp::Caret: {
-            // ^1.2.3 := >=1.2.3, <2.0.0
-            // ^0.2.3 := >=0.2.3, <0.3.0
-            // ^0.0.3 := ==0.0.3
             if (ver < target) return false;
             if (target.major > 0) {
                 return ver.major == target.major;
             }
+            if (componentCount == 1) {
+                return ver.major == 0;
+            }
             if (target.minor > 0) {
                 return ver.major == 0 && ver.minor == target.minor;
+            }
+            if (componentCount == 2) {
+                return ver.major == 0 && ver.minor == 0;
             }
             return ver.major == 0 && ver.minor == 0 && ver.patch == target.patch;
         }
 
         case VersionOp::Tilde: {
+            // ~1 := >=1.0.0, <2.0.0
+            // ~1.2 := >=1.2.0, <1.3.0
             // ~1.2.3 := >=1.2.3, <1.3.0
             if (ver < target) return false;
+            if (componentCount == 1) {
+                return ver.major == target.major;
+            }
             return ver.major == target.major && ver.minor == target.minor;
         }
 
@@ -137,7 +198,7 @@ bool VersionPredicate::matches(const SemVer& ver) const {
             if (wildcardDepth == 0) return true; // "*"
             if (wildcardDepth == 1) return ver.major == target.major; // "1.*"
             if (wildcardDepth == 2) return ver.major == target.major && ver.minor == target.minor; // "1.2.*"
-            return true;
+            return false;
         }
     }
     return false;
@@ -161,71 +222,84 @@ std::optional<VersionReq> VersionReq::parse(std::string_view str) {
 
         if (!piece.empty()) {
             VersionPredicate pred;
+            uint8_t comps = 3;
             if (piece == "*") {
                 pred.op = VersionOp::Wildcard;
                 pred.wildcardDepth = 0;
             } else if (piece.starts_with(">=")) {
                 pred.op = VersionOp::GreaterThanOrEqual;
-                auto v = SemVer::parse(piece.substr(2));
+                auto v = parseSemVerWithComponents(piece.substr(2), comps);
                 if (!v) return std::nullopt;
                 pred.target = *v;
+                pred.componentCount = comps;
             } else if (piece.starts_with("<=")) {
                 pred.op = VersionOp::LessThanOrEqual;
-                auto v = SemVer::parse(piece.substr(2));
+                auto v = parseSemVerWithComponents(piece.substr(2), comps);
                 if (!v) return std::nullopt;
                 pred.target = *v;
+                pred.componentCount = comps;
             } else if (piece.starts_with('>')) {
                 pred.op = VersionOp::GreaterThan;
-                auto v = SemVer::parse(piece.substr(1));
+                auto v = parseSemVerWithComponents(piece.substr(1), comps);
                 if (!v) return std::nullopt;
                 pred.target = *v;
+                pred.componentCount = comps;
             } else if (piece.starts_with('<')) {
                 pred.op = VersionOp::LessThan;
-                auto v = SemVer::parse(piece.substr(1));
+                auto v = parseSemVerWithComponents(piece.substr(1), comps);
                 if (!v) return std::nullopt;
                 pred.target = *v;
+                pred.componentCount = comps;
             } else if (piece.starts_with('=')) {
                 pred.op = VersionOp::Exact;
-                auto v = SemVer::parse(piece.substr(1));
+                auto v = parseSemVerWithComponents(piece.substr(1), comps);
                 if (!v) return std::nullopt;
                 pred.target = *v;
+                pred.componentCount = comps;
             } else if (piece.starts_with('^')) {
                 pred.op = VersionOp::Caret;
-                auto v = SemVer::parse(piece.substr(1));
+                auto v = parseSemVerWithComponents(piece.substr(1), comps);
                 if (!v) return std::nullopt;
                 pred.target = *v;
+                pred.componentCount = comps;
             } else if (piece.starts_with('~')) {
                 pred.op = VersionOp::Tilde;
-                auto v = SemVer::parse(piece.substr(1));
+                auto v = parseSemVerWithComponents(piece.substr(1), comps);
                 if (!v) return std::nullopt;
                 pred.target = *v;
+                pred.componentCount = comps;
             } else if (piece.find('*') != std::string_view::npos) {
                 pred.op = VersionOp::Wildcard;
-                if (piece.starts_with("*")) {
-                    pred.wildcardDepth = 0;
-                } else {
-                    auto dot = piece.find('.');
-                    if (dot != std::string_view::npos) {
-                        auto nextDot = piece.find('.', dot + 1);
-                        if (nextDot == std::string_view::npos) {
-                            pred.wildcardDepth = 1; // "1.*"
-                            auto v = SemVer::parse(piece.substr(0, dot));
-                            if (!v) return std::nullopt;
-                            pred.target = *v;
-                        } else {
-                            pred.wildcardDepth = 2; // "1.2.*"
-                            auto v = SemVer::parse(piece.substr(0, nextDot));
-                            if (!v) return std::nullopt;
-                            pred.target = *v;
-                        }
+                // Strictly accept only "*", "N.*", or "N.M.*"
+                if (piece.ends_with(".*")) {
+                    std::string_view prefix = piece.substr(0, piece.size() - 2);
+                    if (prefix.find('*') != std::string_view::npos) return std::nullopt;
+                    auto dot = prefix.find('.');
+                    if (dot == std::string_view::npos) {
+                        uint32_t maj = 0;
+                        if (!parseStrictUint32(prefix, maj)) return std::nullopt;
+                        pred.wildcardDepth = 1;
+                        pred.target.major = maj;
+                    } else {
+                        auto secondDot = prefix.find('.', dot + 1);
+                        if (secondDot != std::string_view::npos) return std::nullopt;
+                        uint32_t maj = 0, min = 0;
+                        if (!parseStrictUint32(prefix.substr(0, dot), maj)) return std::nullopt;
+                        if (!parseStrictUint32(prefix.substr(dot + 1), min)) return std::nullopt;
+                        pred.wildcardDepth = 2;
+                        pred.target.major = maj;
+                        pred.target.minor = min;
                     }
+                } else {
+                    return std::nullopt;
                 }
             } else {
                 // Default: caret requirement (like Cargo/Rust: "1.2.3" means "^1.2.3")
                 pred.op = VersionOp::Caret;
-                auto v = SemVer::parse(piece);
+                auto v = parseSemVerWithComponents(piece, comps);
                 if (!v) return std::nullopt;
                 pred.target = *v;
+                pred.componentCount = comps;
             }
             req.predicates_.push_back(pred);
         }
@@ -239,6 +313,9 @@ std::optional<VersionReq> VersionReq::parse(std::string_view str) {
 }
 
 bool VersionReq::matches(const SemVer& ver) const {
+    if (predicates_.empty()) {
+        return ver.preRelease.empty();
+    }
     for (const auto& pred : predicates_) {
         if (!pred.matches(ver)) return false;
     }

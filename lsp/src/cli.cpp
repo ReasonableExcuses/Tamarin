@@ -17,7 +17,7 @@
 namespace tamarin::lsp {
 
 static void printVersion() {
-    std::cout << "tamarin-lsp 0.18.0 (Tamarin Language Server Protocol Engine)\n";
+    std::cout << "tamarin-lsp 0.18.5 (Tamarin Language Server Protocol Engine)\n";
 }
 
 static void printHelp() {

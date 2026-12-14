@@ -9,6 +9,29 @@
 
 namespace tamarin::lsp {
 
+static constexpr size_t kMaxFrameBytes = 64ULL * 1024ULL * 1024ULL; // 64 MiB
+
+static bool iequalsAscii(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static std::string_view trimAsciiWs(std::string_view sv) {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) {
+        sv.remove_suffix(1);
+    }
+    return sv;
+}
+
 LspTransport::LspTransport(std::istream& in, std::ostream& out)
     : in_(in), out_(out) {}
 
@@ -36,17 +59,32 @@ std::optional<std::string> LspTransport::readMessage(std::string* error) {
             break;
         }
 
-        // Parse header
-        constexpr std::string_view kContentLengthHeader = "Content-Length:";
-        if (line.size() >= kContentLengthHeader.size() &&
-            line.compare(0, kContentLengthHeader.size(), kContentLengthHeader) == 0) {
-            size_t valStart = kContentLengthHeader.size();
-            while (valStart < line.size() && std::isspace(static_cast<unsigned char>(line[valStart]))) {
-                valStart++;
-            }
-            size_t parsedLen = 0;
-            auto [ptr, ec] = std::from_chars(line.data() + valStart, line.data() + line.size(), parsedLen);
-            if (ec == std::errc()) {
+        // Parse header case-insensitively
+        size_t colonPos = line.find(':');
+        if (colonPos != std::string::npos) {
+            std::string_view headerName = trimAsciiWs(std::string_view(line).substr(0, colonPos));
+            if (iequalsAscii(headerName, "content-length")) {
+                std::string_view headerVal = trimAsciiWs(std::string_view(line).substr(colonPos + 1));
+                if (headerVal.empty()) {
+                    if (error) *error = "Empty Content-Length header";
+                    return std::nullopt;
+                }
+                for (char ch : headerVal) {
+                    if (ch < '0' || ch > '9') {
+                        if (error) *error = "Invalid Content-Length header";
+                        return std::nullopt;
+                    }
+                }
+                size_t parsedLen = 0;
+                auto [ptr, ec] = std::from_chars(headerVal.data(), headerVal.data() + headerVal.size(), parsedLen);
+                if (ec != std::errc() || ptr != headerVal.data() + headerVal.size()) {
+                    if (error) *error = "Invalid or overflowing Content-Length header";
+                    return std::nullopt;
+                }
+                if (parsedLen > kMaxFrameBytes) {
+                    if (error) *error = "Content-Length exceeds maximum frame size (64 MiB)";
+                    return std::nullopt;
+                }
                 contentLength = parsedLen;
                 hasContentLength = true;
             }
@@ -61,11 +99,13 @@ std::optional<std::string> LspTransport::readMessage(std::string* error) {
     // 2. Read exactly contentLength bytes
     std::string payload;
     payload.resize(contentLength);
-    in_.read(payload.data(), static_cast<std::streamsize>(contentLength));
-    std::streamsize bytesRead = in_.gcount();
-    if (static_cast<size_t>(bytesRead) < contentLength) {
-        if (error) *error = "Premature EOF while reading message body";
-        return std::nullopt;
+    if (contentLength > 0) {
+        in_.read(payload.data(), static_cast<std::streamsize>(contentLength));
+        std::streamsize bytesRead = in_.gcount();
+        if (static_cast<size_t>(bytesRead) < contentLength) {
+            if (error) *error = "Premature EOF while reading message body";
+            return std::nullopt;
+        }
     }
 
     return payload;

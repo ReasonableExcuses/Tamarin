@@ -7,6 +7,7 @@
 #include <string_view>
 #include <vector>
 #include <optional>
+#include <cctype>
 #include <cstdint>
 #include <compare>
 #include <charconv>
@@ -58,8 +59,8 @@ struct SemVer {
             auto pA = aParts[i];
             auto pB = bParts[i];
             if (pA == pB) continue;
-            bool aIsNum = !pA.empty() && std::all_of(pA.begin(), pA.end(), ::isdigit);
-            bool bIsNum = !pB.empty() && std::all_of(pB.begin(), pB.end(), ::isdigit);
+            bool aIsNum = !pA.empty() && std::all_of(pA.begin(), pA.end(), [](unsigned char c) { return std::isdigit(c) != 0; });
+            bool bIsNum = !pB.empty() && std::all_of(pB.begin(), pB.end(), [](unsigned char c) { return std::isdigit(c) != 0; });
             if (aIsNum && bIsNum) {
                 uint64_t vA = 0, vB = 0;
                 std::from_chars(pA.data(), pA.data() + pA.size(), vA);
@@ -99,6 +100,7 @@ struct VersionPredicate {
     VersionOp op = VersionOp::Exact;
     SemVer target;
     uint32_t wildcardDepth = 0; // 0 = "*", 1 = "1.*", 2 = "1.2.*"
+    uint8_t componentCount = 3; // 1 = "1", 2 = "1.2", 3 = "1.2.3"
 
     bool matches(const SemVer& ver) const;
 };

@@ -15,7 +15,9 @@
 #include "tamarin/parser/parser.h"
 #include "tamarin/diagnostics/diagnostic_engine.h"
 
+#include <fstream>
 #include <sstream>
+#include <filesystem>
 
 using namespace tamarin::lsp;
 
@@ -892,5 +894,303 @@ TAMARIN_TEST(Lsp, ServerCompletionAndSignatureFlow) {
     EXPECT_TRUE(sigOut.find("\"activeParameter\":1") != std::string::npos);
     EXPECT_TRUE(sigOut.find("add(int x, int y)") != std::string::npos);
 
+    return true;
+}
+
+TAMARIN_TEST(Lsp, JsonRfc8259AndSurrogatePairs) {
+    // Surrogate pair \uD83D\uDE80 -> UTF-8 U+1F680 (\xF0\x9F\x9A\x80)
+    auto rocket = JsonValue::parse("\"\\uD83D\\uDE80\"");
+    EXPECT_TRUE(rocket.has_value() && rocket->isString());
+    EXPECT_EQ(rocket->asString(), "\xF0\x9F\x9A\x80");
+
+    // Lone high and low surrogates -> U+FFFD (\xEF\xBF\xBD)
+    auto loneHigh = JsonValue::parse("\"\\uD83D\"");
+    EXPECT_TRUE(loneHigh.has_value());
+    EXPECT_EQ(loneHigh->asString(), "\xEF\xBF\xBD");
+
+    auto loneLow = JsonValue::parse("\"\\uDE80\"");
+    EXPECT_TRUE(loneLow.has_value());
+    EXPECT_EQ(loneLow->asString(), "\xEF\xBF\xBD");
+
+    // Invalid escapes & unescaped control chars rejected
+    EXPECT_FALSE(JsonValue::parse("\"\\q\"").has_value());
+    EXPECT_FALSE(JsonValue::parse(std::string("\"\x01\"", 3)).has_value());
+
+    // Leading zeroes in numbers rejected
+    EXPECT_FALSE(JsonValue::parse("0123").has_value());
+    EXPECT_FALSE(JsonValue::parse("-01").has_value());
+    EXPECT_TRUE(JsonValue::parse("0.5").has_value());
+
+    // Duplicate keys deduplicated (last wins)
+    auto dupObj = JsonValue::parse("{\"a\":1,\"a\":2}");
+    EXPECT_TRUE(dupObj.has_value());
+    EXPECT_EQ((*dupObj)["a"].asInt(), 2);
+    EXPECT_EQ(dupObj->asObject().size(), 1u);
+
+    // Max nesting depth 256 enforced
+    std::string deep(300, '[');
+    deep.append(300, ']');
+    EXPECT_FALSE(JsonValue::parse(deep).has_value());
+
+    return true;
+}
+
+TAMARIN_TEST(Lsp, TransportCaseInsensitiveAndCapped) {
+    // Case-insensitive header and trailing whitespace
+    std::string body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"shutdown\"}";
+    std::string framed = "content-length: " + std::to_string(body.size()) + "  \r\nContent-Type: application/json\r\n\r\n" + body;
+    std::istringstream in1(framed);
+    std::ostringstream out1;
+    LspTransport t1(in1, out1);
+    std::string err1;
+    auto msg1 = t1.readMessage(&err1);
+    EXPECT_TRUE(msg1.has_value());
+    EXPECT_EQ(*msg1, body);
+
+    // Reject trailing non-digits in Content-Length
+    std::istringstream in2("Content-Length: 10abc\r\n\r\n0123456789");
+    std::ostringstream out2;
+    LspTransport t2(in2, out2);
+    std::string err2;
+    EXPECT_FALSE(t2.readMessage(&err2).has_value());
+
+    // Reject oversized frame (> 64 MiB)
+    std::istringstream in3("Content-Length: 67108865\r\n\r\n");
+    std::ostringstream out3;
+    LspTransport t3(in3, out3);
+    std::string err3;
+    EXPECT_FALSE(t3.readMessage(&err3).has_value());
+    EXPECT_TRUE(err3.find("64 MiB") != std::string::npos);
+
+    return true;
+}
+
+TAMARIN_TEST(Lsp, ProtocolNullIdBatchAndShutdown) {
+    std::istringstream in("");
+    std::ostringstream out;
+    LspTransport transport(in, out);
+    LspServer server(transport);
+
+    server.processMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}");
+    server.processMessage("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    out.str("");
+
+    // Request with explicit "id": null MUST receive a response with "id": null
+    server.processMessage("{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"unknown/op\"}");
+    std::string nullIdOut = out.str();
+    EXPECT_TRUE(nullIdOut.find("\"id\":null") != std::string::npos);
+    EXPECT_TRUE(nullIdOut.find("-32601") != std::string::npos);
+    out.str("");
+
+    // Invalid request preserves id
+    server.processMessage("{\"jsonrpc\":\"2.0\",\"id\":99}");
+    std::string invOut = out.str();
+    EXPECT_TRUE(invOut.find("\"id\":99") != std::string::npos);
+    EXPECT_TRUE(invOut.find("-32600") != std::string::npos);
+    out.str("");
+
+    // Batch request containing notification + request
+    server.processMessage(
+        "[{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{"
+        "\"textDocument\":{\"uri\":\"file:///batch.tam\",\"languageId\":\"tamarin\",\"version\":1,\"text\":\"int f(){return 1;}\"}"
+        "}},{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///batch.tam\"}}}]");
+    std::string batchOut = out.str();
+    EXPECT_TRUE(batchOut.find("\"id\":7") != std::string::npos);
+    EXPECT_TRUE(batchOut.find("\"name\":\"f\"") != std::string::npos);
+    out.str("");
+
+    // Shutdown rejects non-exit notifications (didOpen must not publish diagnostics)
+    server.processMessage("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"shutdown\"}");
+    out.str("");
+    server.processMessage(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{"
+        "\"textDocument\":{\"uri\":\"file:///after_shut.tam\",\"languageId\":\"tamarin\",\"version\":1,\"text\":\"int bad(){return true;}\"}"
+        "}}");
+    EXPECT_TRUE(out.str().empty());
+    EXPECT_FALSE(server.vfs().hasDocument("file:///after_shut.tam"));
+
+    return true;
+}
+
+TAMARIN_TEST(Lsp, ScopeAwareHoverDefCompAndRefs) {
+    std::string code =
+        "// x in comment should be ignored\n"
+        "int fn1(int x) {\n"
+        "    int secret1 = 10;\n"
+        "    return x + secret1;\n"
+        "}\n\n"
+        "int fn2() {\n"
+        "    float x = 2.5;\n"
+        "    println(\"x\");\n"
+        "    return 0;\n"
+        "}\n";
+    VfsDocument doc("file:///scope_iso.tam", "tamarin", 1, code);
+    DocumentAnalyzer analyzer;
+    auto analysis = analyzer.analyze(doc);
+
+    // Hover on 'x' in fn2 (line 7, char 10) -> must be float x, NOT fn1's int x
+    auto h2 = getHover(doc, analysis, Position{7, 10});
+    EXPECT_TRUE(h2.has_value());
+    EXPECT_TRUE(h2->contents.find("float x") != std::string::npos);
+    EXPECT_TRUE(h2->contents.find("parameter") == std::string::npos);
+
+    // Definition on 'x' in fn2 (line 7, char 10) -> line 7
+    auto d2 = getDefinition(doc, analysis, Position{7, 10});
+    EXPECT_TRUE(d2.has_value());
+    EXPECT_EQ(d2->range.start.line, 7);
+
+    // Completion inside fn2 (line 8, char 4) -> must NOT include fn1's 'secret1'
+    auto comps = getCompletions(doc, analysis, Position{8, 4});
+    bool hasSecret1 = false;
+    bool hasI32 = false;
+    bool hasDefer = false;
+    for (const auto& c : comps) {
+        if (c.label == "secret1") hasSecret1 = true;
+        if (c.label == "i32") hasI32 = true;
+        if (c.label == "defer") hasDefer = true;
+    }
+    EXPECT_FALSE(hasSecret1);
+    EXPECT_TRUE(hasI32);
+    EXPECT_TRUE(hasDefer);
+
+    // References on 'x' in fn1 (line 1, char 12) -> only the 2 occurrences in fn1 (not comment, not string, not fn2)
+    auto refs = getReferences(doc, analysis, Position{1, 12});
+    EXPECT_EQ(refs.size(), 2u);
+    for (const auto& r : refs) {
+        EXPECT_TRUE(r.range.start.line == 1 || r.range.start.line == 3);
+    }
+
+    // DocumentSymbols selectionRange spans identifier 'fn1', not return type 'int', and range spans full body
+    auto syms = getDocumentSymbols(doc, analysis);
+    EXPECT_EQ(syms.size(), 2u);
+    EXPECT_EQ(syms[0].name, "fn1");
+    EXPECT_EQ(syms[0].selectionRange.start.line, 1);
+    EXPECT_EQ(syms[0].selectionRange.start.character, 4); // "fn1" starts at col 4, not col 0 ("int")
+    EXPECT_EQ(syms[0].selectionRange.end.character, 7);
+    EXPECT_EQ(syms[0].range.start.line, 1);
+    EXPECT_EQ(syms[0].range.end.line, 4);
+
+    return true;
+}
+
+TAMARIN_TEST(Lsp, ChainedDotScopeColonAndSigHelpStrings) {
+    std::string code =
+        "enum Mode { Fast, Safe }\n"
+        "struct Inner { int val; int get() { return this.val; } }\n"
+        "struct Outer {\n"
+        "    Inner inner;\n"
+        "    Inner makeInner() { Inner i; return i; }\n"
+        "}\n"
+        "int logMsg(int a, int b, int c) { return a + b + c; }\n"
+        "int main() {\n"
+        "    Outer o;\n"
+        "    o.inner.;\n"
+        "    o.makeInner().;\n"
+        "    Mode::;\n"
+        "    logMsg(1, \"a, b\", 3);\n"
+        "    return 0;\n"
+        "}\n";
+    VfsDocument doc("file:///chain.tam", "tamarin", 1, code);
+    DocumentAnalyzer analyzer;
+    auto analysis = analyzer.analyze(doc);
+
+    // Chained field dot completion: o.inner.
+    auto c1 = getCompletions(doc, analysis, Position{9, 12});
+    bool hasVal1 = false;
+    for (const auto& c : c1) if (c.label == "val") hasVal1 = true;
+    EXPECT_TRUE(hasVal1);
+
+    // Chained method call dot completion: o.makeInner().
+    auto c2 = getCompletions(doc, analysis, Position{10, 18});
+    bool hasGet2 = false;
+    for (const auto& c : c2) if (c.label == "get") hasGet2 = true;
+    EXPECT_TRUE(hasGet2);
+
+    // Enum :: completion: Mode::
+    auto c3 = getCompletions(doc, analysis, Position{11, 10});
+    bool hasFast = false, hasSafe = false;
+    for (const auto& c : c3) {
+        if (c.label == "Fast") hasFast = true;
+        if (c.label == "Safe") hasSafe = true;
+    }
+    EXPECT_TRUE(hasFast && hasSafe);
+
+    // SignatureHelp must ignore comma inside "a, b" (cursor at '3', activeParameter == 2)
+    auto sig = getSignatureHelp(doc, analysis, Position{12, 22});
+    EXPECT_TRUE(sig.has_value());
+    EXPECT_EQ(sig->activeParameter, 2);
+
+    // Vfs edge cases: negative positions, CRLF, mid-UTF-8 byte offset, structural URI encoding
+    VfsDocument crlfDoc("file:///c:/my%20dir/a%23b.tmn", "tamarin", 1, "ab\r\nc\xF0\x9F\x9A\x80z\r\n");
+    EXPECT_EQ(crlfDoc.positionToOffset(Position{-1, -5}), 0u);
+    EXPECT_EQ(crlfDoc.positionToOffset(Position{0, -1}), 0u);
+    Position crlfEnd = crlfDoc.offsetToPosition(3); // on '\n' after '\r' on line 0
+    EXPECT_EQ(crlfEnd.line, 0);
+    EXPECT_EQ(crlfEnd.character, 2);
+    // Mid-char offset inside emoji (line 1 starts at offset 4: 'c' at 4, emoji at 5..8)
+    Position midEmoji = crlfDoc.offsetToPosition(7);
+    EXPECT_EQ(midEmoji.line, 1);
+    EXPECT_EQ(midEmoji.character, 1); // clamped before emoji
+    EXPECT_EQ(uriToPath("file:///c:/my%20dir/a%23b.tmn"), "c:/my dir/a#b.tmn");
+    EXPECT_EQ(pathToUri("C:\\my dir\\a#b.tmn"), "file:///c:/my%20dir/a%23b.tmn");
+
+    return true;
+}
+
+TAMARIN_TEST(Lsp, MultiFileImportAndVfsOverlay) {
+    auto tempDir = std::filesystem::temp_directory_path() / "tamarin_lsp_multifile_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+    std::filesystem::create_directories(tempDir / "src", ec);
+
+    {
+        std::ofstream toml(tempDir / "troop.toml");
+        toml << "[package]\nname = \"app\"\nversion = \"0.1.0\"\n";
+        std::ofstream helper(tempDir / "src" / "helper.tmn");
+        helper << "public int helper_fn(int v) { return v + 1; }\n";
+    }
+
+    Vfs vfs;
+    std::string mainUri = pathToUri((tempDir / "src" / "main.tmn").string());
+    std::string helperUri = pathToUri((tempDir / "src" / "helper.tmn").string());
+
+    // Open unsaved VFS edit in helper.tmn adding helper_unsaved
+    vfs.openDocument(TextDocumentItem{
+        helperUri, "tamarin", 1,
+        "public int helper_fn(int v) { return v + 1; }\n"
+        "public int helper_unsaved(int k) { return k * 2; }\n"
+    });
+    VfsDocument mainDoc(mainUri, "tamarin", 1,
+        "import helper as h;\n"
+        "int main() {\n"
+        "    return h::helper_unsaved(21);\n"
+        "}\n");
+
+    DocumentAnalyzer analyzer;
+    auto res = analyzer.analyze(mainDoc, &vfs);
+    EXPECT_EQ(res.diagnostics.size(), 0u);
+
+    // Test :: completion on imported module alias `h::`
+    VfsDocument compDoc(mainUri, "tamarin", 2,
+        "import helper as h;\n"
+        "int main() {\n"
+        "    return h::\n"
+        "}\n");
+    auto compRes = analyzer.analyze(compDoc, &vfs);
+    auto comps = getCompletions(compDoc, compRes, Position{2, 14});
+    bool hasHelperUnsaved = false;
+    for (const auto& c : comps) {
+        if (c.label == "helper_unsaved") hasHelperUnsaved = true;
+    }
+    EXPECT_TRUE(hasHelperUnsaved);
+
+    // LSP-10: errors in imported module must not leak mis-mapped line offsets into mainDoc
+    vfs.updateDocument(helperUri, 2, "\n\n\n\n\npublic int broken_fn() { return true; }\n");
+    auto resWithBadDep = analyzer.analyze(mainDoc, &vfs);
+    for (const auto& d : resWithBadDep.diagnostics) {
+        EXPECT_LT(d.range.start.line, 4);
+    }
+
+    std::filesystem::remove_all(tempDir, ec);
     return true;
 }

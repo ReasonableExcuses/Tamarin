@@ -150,7 +150,7 @@ def run_tests():
             check("Initialize response id == 1", resp1.get("id") == 1)
             res = resp1.get("result", {})
             caps = res.get("capabilities", {})
-            check("Capabilities: textDocumentSync == 1", caps.get("textDocumentSync") == 1)
+            check("Capabilities: textDocumentSync == 2", caps.get("textDocumentSync") == 2)
             check("Capabilities: hoverProvider == True", caps.get("hoverProvider") is True)
             check("Capabilities: definitionProvider == True", caps.get("definitionProvider") is True)
             server_info = res.get("serverInfo", {})
@@ -289,7 +289,20 @@ def run_tests():
         diag_msg3 = client.read_message()
         check("didClose clears diagnostics", diag_msg3 is not None and diag_msg3.get("method") == "textDocument/publishDiagnostics")
 
-        # Test 6: Shutdown request
+        # Test 6: Case-insensitive Content-Length, batch request, and explicit id:null
+        batch_payload = json.dumps([
+            {"jsonrpc": "2.0", "id": None, "method": "nonexistent/nullId"},
+            {"jsonrpc": "2.0", "id": 100, "method": "textDocument/hover", "params": {"textDocument": {"uri": doc_uri}, "position": {"line": 0, "character": 0}}}
+        ]).encode("utf-8")
+        client.proc.stdin.write(f"content-length: {len(batch_payload)}\r\n\r\n".encode("ascii") + batch_payload)
+        client.proc.stdin.flush()
+        batch_resp = client.read_message()
+        check("Batch response is a list of 2", isinstance(batch_resp, list) and len(batch_resp) == 2)
+        if isinstance(batch_resp, list) and len(batch_resp) == 2:
+            check("Explicit id:null preserved in error response", batch_resp[0].get("id") is None and batch_resp[0].get("error", {}).get("code") == -32601)
+            check("Batch second response has id == 100", batch_resp[1].get("id") == 100)
+
+        # Test 7: Shutdown request
         client.send_request("shutdown", 9)
         resp4 = client.read_message()
         check("Shutdown response received", resp4 is not None)
@@ -297,7 +310,17 @@ def run_tests():
             check("Shutdown response id == 9", resp4.get("id") == 9)
             check("Shutdown result is null", resp4.get("result") is None)
 
-        # Test 7: Exit notification terminates process with 0
+        # Notification after shutdown must be ignored (no publishDiagnostics)
+        client.send_notification("textDocument/didOpen", {
+            "textDocument": {
+                "uri": "file:///workspace/ignored_after_shutdown.tam",
+                "languageId": "tamarin",
+                "version": 1,
+                "text": "int bad() { return true; }"
+            }
+        })
+
+        # Test 8: Exit notification terminates process with 0
         client.send_notification("exit")
         ret = client.proc.wait(timeout=3.0)
         check("Process exits cleanly with code 0 on exit notification", ret == 0, f"ExitCode={ret}")

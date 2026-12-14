@@ -26,6 +26,30 @@ int LspServer::run() {
     return exitCode_;
 }
 
+std::optional<JsonRpcResponse> LspServer::processSingleJson(const JsonValue& msg) {
+    // Preserve valid scalar id for -32600 Invalid Request if present
+    JsonValue preservedId;
+    if (msg.isObject()) {
+        if (const auto* pid = msg.get("id")) {
+            if (pid->isNull() || pid->isString() || pid->isNumber()) {
+                preservedId = *pid;
+            }
+        }
+    }
+
+    auto reqOpt = JsonRpcRequest::fromJson(msg);
+    if (!reqOpt) {
+        return JsonRpcResponse::makeError(preservedId, kInvalidRequest, "Invalid JSON-RPC 2.0 Request");
+    }
+
+    const auto& req = *reqOpt;
+    if (req.isNotification()) {
+        handleNotification(req);
+        return std::nullopt;
+    }
+    return handleRequest(req);
+}
+
 bool LspServer::processMessage(std::string_view payload) {
     std::string err;
     auto jsonOpt = JsonValue::parse(payload, &err);
@@ -35,24 +59,30 @@ bool LspServer::processMessage(std::string_view payload) {
         return sendResponse(resp);
     }
 
-    auto reqOpt = JsonRpcRequest::fromJson(*jsonOpt);
-    if (!reqOpt) {
-        // Invalid request
-        JsonRpcResponse resp = JsonRpcResponse::makeError(JsonValue(), kInvalidRequest, "Invalid JSON-RPC 2.0 Request");
-        return sendResponse(resp);
-    }
-
-    const auto& req = *reqOpt;
-    if (req.isNotification()) {
-        handleNotification(req);
-        return true;
-    } else {
-        auto resp = handleRequest(req);
-        if (resp) {
-            return sendResponse(*resp);
+    if (jsonOpt->isArray()) {
+        const auto& batch = jsonOpt->asArray();
+        if (batch.empty()) {
+            JsonRpcResponse resp = JsonRpcResponse::makeError(JsonValue(), kInvalidRequest, "Invalid Request: empty batch");
+            return sendResponse(resp);
+        }
+        JsonValue respArray = JsonValue::array();
+        for (const auto& item : batch) {
+            auto resp = processSingleJson(item);
+            if (resp) {
+                respArray.push_back(resp->toJson());
+            }
+        }
+        if (!respArray.asArray().empty()) {
+            return transport_.sendMessage(respArray.serialize());
         }
         return true;
     }
+
+    auto resp = processSingleJson(*jsonOpt);
+    if (resp) {
+        return sendResponse(*resp);
+    }
+    return true;
 }
 
 std::optional<JsonRpcResponse> LspServer::handleRequest(const JsonRpcRequest& req) {
@@ -100,8 +130,10 @@ void LspServer::handleNotification(const JsonRpcRequest& notif) {
         handleExit(notif);
         return;
     }
-    if (state_ == ServerState::Uninitialized) {
-        // Ignore notifications prior to initialization
+    if (state_ == ServerState::Uninitialized ||
+        state_ == ServerState::ShuttingDown ||
+        state_ == ServerState::Exited) {
+        // Ignore non-exit notifications prior to initialization or after shutdown
         return;
     }
 
@@ -124,8 +156,8 @@ JsonRpcResponse LspServer::handleInitialize(const JsonRpcRequest& req) {
     state_ = ServerState::Initialized;
 
     JsonValue capabilities = JsonValue::object();
-    // TextDocumentSyncKind: 1 = Full
-    capabilities["textDocumentSync"] = 1;
+    // TextDocumentSyncKind: 2 = Incremental
+    capabilities["textDocumentSync"] = 2;
     capabilities["hoverProvider"] = true;
     capabilities["definitionProvider"] = true;
     capabilities["referencesProvider"] = true;
@@ -148,7 +180,7 @@ JsonRpcResponse LspServer::handleInitialize(const JsonRpcRequest& req) {
 
     JsonValue serverInfo = JsonValue::object();
     serverInfo["name"] = "tamarin-lsp";
-    serverInfo["version"] = "0.18.0";
+    serverInfo["version"] = "0.18.5";
 
     JsonValue result = JsonValue::object();
     result["capabilities"] = std::move(capabilities);
@@ -202,11 +234,21 @@ void LspServer::handleDidSave(const JsonRpcRequest& /*notif*/) {
     // Optional save handler
 }
 
+std::shared_ptr<AnalysisResult> LspServer::getOrAnalyze(const VfsDocument& doc) {
+    auto analysis = analyzer_.getCached(doc.uri(), doc.version());
+    if (!analysis) {
+        auto res = analyzer_.analyze(doc, &vfs_);
+        analyzer_.updateCache(doc.uri(), std::move(res));
+        analysis = analyzer_.getCached(doc.uri(), doc.version());
+    }
+    return analysis;
+}
+
 void LspServer::analyzeAndPublish(const std::string& uri) {
     auto docOpt = vfs_.getDocument(uri);
     if (!docOpt.has_value()) return;
 
-    auto result = analyzer_.analyze(*docOpt);
+    auto result = analyzer_.analyze(*docOpt, &vfs_);
     publishDiagnostics(uri, result.diagnostics);
     analyzer_.updateCache(uri, std::move(result));
 }
@@ -217,13 +259,7 @@ JsonRpcResponse LspServer::handleHover(const JsonRpcRequest& req) {
     auto docOpt = vfs_.getDocument(params.textDocument.uri);
     if (!docOpt.has_value()) return JsonRpcResponse::makeResult(req.id, nullptr);
 
-    auto analysis = analyzer_.getCached(params.textDocument.uri);
-    if (!analysis) {
-        auto res = analyzer_.analyze(*docOpt);
-        analyzer_.updateCache(params.textDocument.uri, std::move(res));
-        analysis = analyzer_.getCached(params.textDocument.uri);
-    }
-
+    auto analysis = getOrAnalyze(*docOpt);
     auto hover = getHover(*docOpt, *analysis, params.position);
     if (hover.has_value()) {
         return JsonRpcResponse::makeResult(req.id, hover->toJson());
@@ -237,13 +273,7 @@ JsonRpcResponse LspServer::handleDefinition(const JsonRpcRequest& req) {
     auto docOpt = vfs_.getDocument(params.textDocument.uri);
     if (!docOpt.has_value()) return JsonRpcResponse::makeResult(req.id, nullptr);
 
-    auto analysis = analyzer_.getCached(params.textDocument.uri);
-    if (!analysis) {
-        auto res = analyzer_.analyze(*docOpt);
-        analyzer_.updateCache(params.textDocument.uri, std::move(res));
-        analysis = analyzer_.getCached(params.textDocument.uri);
-    }
-
+    auto analysis = getOrAnalyze(*docOpt);
     auto loc = getDefinition(*docOpt, *analysis, params.position);
     if (loc.has_value()) {
         return JsonRpcResponse::makeResult(req.id, loc->toJson());
@@ -257,13 +287,7 @@ JsonRpcResponse LspServer::handleReferences(const JsonRpcRequest& req) {
     auto docOpt = vfs_.getDocument(params.textDocument.uri);
     if (!docOpt.has_value()) return JsonRpcResponse::makeResult(req.id, JsonValue::array());
 
-    auto analysis = analyzer_.getCached(params.textDocument.uri);
-    if (!analysis) {
-        auto res = analyzer_.analyze(*docOpt);
-        analyzer_.updateCache(params.textDocument.uri, std::move(res));
-        analysis = analyzer_.getCached(params.textDocument.uri);
-    }
-
+    auto analysis = getOrAnalyze(*docOpt);
     auto refs = getReferences(*docOpt, *analysis, params.position);
     JsonValue arr = JsonValue::array();
     for (const auto& r : refs) {
@@ -278,13 +302,7 @@ JsonRpcResponse LspServer::handleCompletion(const JsonRpcRequest& req) {
     auto docOpt = vfs_.getDocument(params.textDocument.uri);
     if (!docOpt.has_value()) return JsonRpcResponse::makeResult(req.id, JsonValue::array());
 
-    auto analysis = analyzer_.getCached(params.textDocument.uri);
-    if (!analysis) {
-        auto res = analyzer_.analyze(*docOpt);
-        analyzer_.updateCache(params.textDocument.uri, std::move(res));
-        analysis = analyzer_.getCached(params.textDocument.uri);
-    }
-
+    auto analysis = getOrAnalyze(*docOpt);
     auto items = getCompletions(*docOpt, *analysis, params.position);
     JsonValue arr = JsonValue::array();
     for (const auto& item : items) {
@@ -299,13 +317,7 @@ JsonRpcResponse LspServer::handleSignatureHelp(const JsonRpcRequest& req) {
     auto docOpt = vfs_.getDocument(params.textDocument.uri);
     if (!docOpt.has_value()) return JsonRpcResponse::makeResult(req.id, nullptr);
 
-    auto analysis = analyzer_.getCached(params.textDocument.uri);
-    if (!analysis) {
-        auto res = analyzer_.analyze(*docOpt);
-        analyzer_.updateCache(params.textDocument.uri, std::move(res));
-        analysis = analyzer_.getCached(params.textDocument.uri);
-    }
-
+    auto analysis = getOrAnalyze(*docOpt);
     auto sig = getSignatureHelp(*docOpt, *analysis, params.position);
     if (sig.has_value()) {
         return JsonRpcResponse::makeResult(req.id, sig->toJson());
@@ -319,13 +331,7 @@ JsonRpcResponse LspServer::handleDocumentSymbol(const JsonRpcRequest& req) {
     auto docOpt = vfs_.getDocument(params.textDocument.uri);
     if (!docOpt.has_value()) return JsonRpcResponse::makeResult(req.id, JsonValue::array());
 
-    auto analysis = analyzer_.getCached(params.textDocument.uri);
-    if (!analysis) {
-        auto res = analyzer_.analyze(*docOpt);
-        analyzer_.updateCache(params.textDocument.uri, std::move(res));
-        analysis = analyzer_.getCached(params.textDocument.uri);
-    }
-
+    auto analysis = getOrAnalyze(*docOpt);
     auto syms = getDocumentSymbols(*docOpt, *analysis);
     JsonValue arr = JsonValue::array();
     for (const auto& s : syms) {

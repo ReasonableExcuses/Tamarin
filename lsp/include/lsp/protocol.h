@@ -420,25 +420,36 @@ struct DocumentSymbol {
 
 struct JsonRpcRequest {
     std::string jsonrpc = "2.0";
-    JsonValue id; // Int or String
+    bool hasId = false;
+    JsonValue id; // Int, String, or Null (when explicitly present)
     std::string method;
     JsonValue params;
 
     bool isNotification() const noexcept {
-        return id.isNull();
+        return !hasId;
     }
 
     static std::optional<JsonRpcRequest> fromJson(const JsonValue& j) {
         if (!j.isObject()) return std::nullopt;
+        if (const auto* ver = j.get("jsonrpc")) {
+            if (!ver->isString() || ver->asString() != "2.0") return std::nullopt;
+        }
         const auto* m = j.get("method");
-        if (!m || !m->isString()) return std::nullopt;
+        if (!m || !m->isString() || m->asString().empty()) return std::nullopt;
 
         JsonRpcRequest req;
         req.method = m->asString();
         if (const auto* pid = j.get("id")) {
+            if (!pid->isNull() && !pid->isString() && !pid->isNumber()) {
+                return std::nullopt;
+            }
+            req.hasId = true;
             req.id = *pid;
         }
         if (const auto* p = j.get("params")) {
+            if (!p->isNull() && !p->isObject() && !p->isArray()) {
+                return std::nullopt;
+            }
             req.params = *p;
         }
         return req;

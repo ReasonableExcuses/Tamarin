@@ -52,10 +52,10 @@ Set-Location $TempDir
 
 # 1. Version output check
 $verTroop = (& $Troop --version)
-Assert-Test "Troop CLI --version reports 0.16.0" ($verTroop -match "troop 0.16.0")
+Assert-Test "Troop CLI --version reports 0.18.5" ($verTroop -match "troop 0.18.5")
 
 $verTamTroop = (& $Tamarin troop --version)
-Assert-Test "Tamarin CLI 'tamarin troop --version' alias works" ($verTamTroop -match "troop 0.16.0")
+Assert-Test "Tamarin CLI 'tamarin troop --version' alias works" ($verTamTroop -match "troop 0.18.5")
 
 # 2. Scaffolding a library
 & $Troop new core_math --lib | Out-Null
@@ -107,11 +107,22 @@ Assert-Test "troop run --release executes and produces expected output" ($runOut
 $testOut = (& $Troop test | Out-String)
 Assert-Test "troop test runs package tests successfully" ($testOut -match "Test Result: PASSED")
 
-# 9. Cleaning with troop clean
+# 9. Test trailing slash in troop new (TRP-06)
+Set-Location $TempDir
+& $Troop new "slash_app/" | Out-Null
+$slashToml = Get-Content "slash_app/troop.toml" -Raw
+Assert-Test "troop new with trailing slash derives package name" ($slashToml -match 'name = "slash_app"')
+
+# 10. Test --locked enforcement (TRP-07)
+Set-Location (Join-Path $TempDir "calc_app")
+& $Troop build --release --locked | Out-Null
+Assert-Test "troop build --release --locked succeeds with valid lockfile" ($LASTEXITCODE -eq 0)
+
+# 11. Cleaning with troop clean
 & $Troop clean | Out-Null
 Assert-Test "troop clean removes bin directory" (-not (Test-Path "bin"))
 
-Set-Location "E:\Projects\Tamarin"
+Set-Location $PSScriptRoot
 Remove-Item -Recurse -Force $TempDir
 
 Write-Host "======================================================================" -ForegroundColor Cyan

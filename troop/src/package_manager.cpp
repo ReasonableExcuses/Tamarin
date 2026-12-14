@@ -6,13 +6,15 @@
 #include "tamarin/target/target_triple.h"
 #include "tamarin/target/process_util.h"
 
-#include <iostream>
-#include <fstream>
+#include <algorithm>
 #include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <set>
 #include <sstream>
-#include <vector>
 #include <string>
 #include <unordered_set>
+#include <vector>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -54,28 +56,85 @@ static std::filesystem::path getSelfExeDir() {
     return std::filesystem::current_path();
 }
 
-static int runCommand(const std::string& cmdStr) {
-    return tamarin::target::executeCommand(cmdStr);
+static std::optional<std::filesystem::path> findBundledSdkLibDir(const std::filesystem::path& targetDir,
+                                                                 const std::string& sdkName) {
+    std::error_code ec;
+    auto hasSdk = [&](const std::filesystem::path& libDir) -> bool {
+        auto cand = libDir / sdkName / "troop.toml";
+        return std::filesystem::exists(cand, ec) && std::filesystem::is_regular_file(cand, ec);
+    };
+
+    std::vector<std::filesystem::path> candidates;
+    if (const char* envLib = std::getenv("TAMARIN_STDLIB_DIR")) {
+        candidates.emplace_back(envLib);
+    }
+
+    auto selfDir = getSelfExeDir();
+    candidates.push_back(selfDir / "lib");
+    candidates.push_back(selfDir.parent_path() / "lib");
+    candidates.push_back(selfDir.parent_path().parent_path() / "lib");
+
+    auto addAncestors = [&](std::filesystem::path base) {
+        auto absBase = std::filesystem::weakly_canonical(base, ec);
+        if (!ec && !absBase.empty()) base = absBase;
+        for (int i = 0; i < 8; ++i) {
+            candidates.push_back(base / "lib");
+            if (!base.has_parent_path() || base.parent_path() == base) break;
+            base = base.parent_path();
+        }
+    };
+    addAncestors(targetDir);
+    addAncestors(std::filesystem::current_path(ec));
+
+    // Source-tree fallback for out-of-tree dev/scratch builds
+    std::filesystem::path srcRoot = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path();
+    candidates.push_back(srcRoot / "lib");
+
+    for (const auto& c : candidates) {
+        if (hasSdk(c)) {
+            auto can = std::filesystem::canonical(c / sdkName, ec);
+            if (!ec) return can;
+            return (c / sdkName).lexically_normal();
+        }
+    }
+    return std::nullopt;
+}
+
+static std::string makeDependencyPathString(const std::filesystem::path& targetDir,
+                                            const std::filesystem::path& sdkPkgDir) {
+    std::error_code ec;
+    auto absTarget = std::filesystem::weakly_canonical(targetDir, ec);
+    if (ec || absTarget.empty()) absTarget = std::filesystem::absolute(targetDir, ec);
+    auto rel = std::filesystem::relative(sdkPkgDir, absTarget, ec);
+    if (!ec && !rel.empty()) {
+        std::string relStr = rel.generic_string();
+        // Use relative path if it is reasonably local (no drive mismatch)
+        if (relStr.find(':') == std::string::npos) {
+            return relStr;
+        }
+    }
+    return sdkPkgDir.generic_string();
 }
 
 std::filesystem::path PackageManager::getCompilerExecutable() {
+    std::error_code ec;
     const char* envTam = std::getenv("TAMARIN_EXE");
-    if (envTam && std::filesystem::exists(envTam)) {
+    if (envTam && std::filesystem::exists(envTam, ec)) {
         return std::filesystem::path(envTam);
     }
 
     auto selfDir = getSelfExeDir();
     auto cand1 = selfDir / "tamarin.exe";
-    if (std::filesystem::exists(cand1)) return cand1;
+    if (std::filesystem::exists(cand1, ec)) return cand1;
     auto cand2 = selfDir / "tamarin";
-    if (std::filesystem::exists(cand2)) return cand2;
+    if (std::filesystem::exists(cand2, ec)) return cand2;
 
     auto cand3 = selfDir.parent_path() / "Release" / "tamarin.exe";
-    if (std::filesystem::exists(cand3)) return cand3;
+    if (std::filesystem::exists(cand3, ec)) return cand3;
     auto cand4 = selfDir.parent_path() / "Release" / "tamarin";
-    if (std::filesystem::exists(cand4)) return cand4;
+    if (std::filesystem::exists(cand4, ec)) return cand4;
     auto cand5 = selfDir.parent_path() / "tamarin";
-    if (std::filesystem::exists(cand5)) return cand5;
+    if (std::filesystem::exists(cand5, ec)) return cand5;
 
 #if defined(_WIN32)
     return "tamarin.exe";
@@ -85,10 +144,12 @@ std::filesystem::path PackageManager::getCompilerExecutable() {
 }
 
 std::optional<std::filesystem::path> PackageManager::findManifest(const std::filesystem::path& startDir) {
-    auto curr = std::filesystem::weakly_canonical(startDir);
+    std::error_code ec;
+    auto curr = std::filesystem::weakly_canonical(startDir, ec);
+    if (ec || curr.empty()) curr = startDir;
     while (true) {
         auto manifestFile = curr / "troop.toml";
-        if (std::filesystem::exists(manifestFile)) {
+        if (std::filesystem::exists(manifestFile, ec)) {
             return manifestFile;
         }
         if (!curr.has_parent_path() || curr.parent_path() == curr) {
@@ -100,14 +161,29 @@ std::optional<std::filesystem::path> PackageManager::findManifest(const std::fil
 }
 
 static void applyTemplate(Manifest& m, const std::string& templateName, const std::filesystem::path& targetDir, const std::string& name) {
+    std::error_code ec;
     if (templateName == "raylib-game" || templateName == "raylib") {
         m.package.entryPoint = "src/main.tmn";
         m.package.links = {"raylib"};
         m.targetConfigs["windows"].links = {"winmm", "gdi32", "user32", "shell32", "opengl32"};
-        m.targetConfigs["windows"].libDirs = {"native"};
         m.targetConfigs["linux"].links = {"m", "pthread", "dl", "GL", "rt", "X11"};
         m.targetConfigs["macos"].links = {"-framework OpenGL", "-framework Cocoa", "-framework IOKit", "-framework CoreVideo"};
         m.targetConfigs["macos"].libDirs = {"/opt/homebrew/lib", "/usr/local/lib"};
+
+        if (auto sdkDir = findBundledSdkLibDir(targetDir, "raylib")) {
+            DependencySpec dep;
+            dep.name = "raylib";
+            dep.sourceKind = DependencySourceKind::Path;
+            dep.path = makeDependencyPathString(targetDir, *sdkDir);
+            m.dependencies["raylib"] = std::move(dep);
+        } else {
+            std::filesystem::create_directories(targetDir / "native", ec);
+            m.targetConfigs["windows"].libDirs = {"native"};
+            std::ofstream readme(targetDir / "native" / "README.txt");
+            if (readme.is_open()) {
+                readme << "Place raylib.lib and raylib.dll here, or add raylib as a path dependency in troop.toml.\n";
+            }
+        }
 
         std::ofstream binSrc(targetDir / "src" / "main.tmn");
         if (binSrc.is_open()) {
@@ -131,9 +207,23 @@ static void applyTemplate(Manifest& m, const std::string& templateName, const st
     } else if (templateName == "sdl3-app" || templateName == "sdl3") {
         m.package.entryPoint = "src/main.tmn";
         m.package.links = {"SDL3"};
-        m.targetConfigs["windows"].libDirs = {"native"};
         m.targetConfigs["linux"].libDirs = {"/usr/local/lib"};
         m.targetConfigs["macos"].libDirs = {"/opt/homebrew/lib", "/usr/local/lib"};
+
+        if (auto sdkDir = findBundledSdkLibDir(targetDir, "sdl3")) {
+            DependencySpec dep;
+            dep.name = "sdl3";
+            dep.sourceKind = DependencySourceKind::Path;
+            dep.path = makeDependencyPathString(targetDir, *sdkDir);
+            m.dependencies["sdl3"] = std::move(dep);
+        } else {
+            std::filesystem::create_directories(targetDir / "native", ec);
+            m.targetConfigs["windows"].libDirs = {"native"};
+            std::ofstream readme(targetDir / "native" / "README.txt");
+            if (readme.is_open()) {
+                readme << "Place SDL3.lib and SDL3.dll here, or add sdl3 as a path dependency in troop.toml.\n";
+            }
+        }
 
         std::ofstream binSrc(targetDir / "src" / "main.tmn");
         if (binSrc.is_open()) {
@@ -170,13 +260,27 @@ static void applyTemplate(Manifest& m, const std::string& templateName, const st
 }
 
 bool PackageManager::newPackage(const std::filesystem::path& targetDir, const std::string& name, bool isLib, std::string& errorMsg, const std::string& templateName) {
-    if (std::filesystem::exists(targetDir) && !std::filesystem::is_empty(targetDir)) {
+    if (name.empty() || name == "." || name == "..") {
+        errorMsg = "invalid package name '" + name + "'";
+        return false;
+    }
+
+    std::error_code ec;
+    if (std::filesystem::exists(targetDir, ec) && !std::filesystem::is_empty(targetDir, ec)) {
         errorMsg = "target directory already exists and is not empty: " + targetDir.string();
         return false;
     }
 
-    std::filesystem::create_directories(targetDir / "src");
-    std::filesystem::create_directories(targetDir / "tests");
+    std::filesystem::create_directories(targetDir / "src", ec);
+    if (ec) {
+        errorMsg = "failed to create src directory: " + ec.message();
+        return false;
+    }
+    std::filesystem::create_directories(targetDir / "tests", ec);
+    if (ec) {
+        errorMsg = "failed to create tests directory: " + ec.message();
+        return false;
+    }
 
     Manifest m = Manifest::createDefault(name, isLib);
     if (!templateName.empty()) {
@@ -233,20 +337,25 @@ bool PackageManager::newPackage(const std::filesystem::path& targetDir, const st
 }
 
 bool PackageManager::initPackage(const std::filesystem::path& targetDir, bool isLib, std::string& errorMsg, const std::string& templateName) {
+    std::error_code ec;
     auto manifestPath = targetDir / "troop.toml";
-    if (std::filesystem::exists(manifestPath)) {
+    if (std::filesystem::exists(manifestPath, ec)) {
         errorMsg = "troop.toml already exists in: " + targetDir.string();
         return false;
     }
 
     std::string name = targetDir.filename().string();
-    if (name.empty() || name == ".") {
+    if (name.empty() || name == "." || name == "..") {
+        auto can = std::filesystem::weakly_canonical(targetDir, ec);
+        if (!ec) name = can.filename().string();
+    }
+    if (name.empty() || name == "." || name == "..") {
         name = "app";
     }
 
     Manifest m = Manifest::createDefault(name, isLib);
-    std::filesystem::create_directories(targetDir / "src");
-    std::filesystem::create_directories(targetDir / "tests");
+    std::filesystem::create_directories(targetDir / "src", ec);
+    std::filesystem::create_directories(targetDir / "tests", ec);
 
     if (!templateName.empty()) {
         applyTemplate(m, templateName, targetDir, name);
@@ -257,7 +366,7 @@ bool PackageManager::initPackage(const std::filesystem::path& targetDir, bool is
 
     if (templateName.empty()) {
         auto entryFile = targetDir / (isLib ? "src/lib.tam" : "src/main.tam");
-        if (!std::filesystem::exists(entryFile)) {
+        if (!std::filesystem::exists(entryFile, ec)) {
             std::ofstream src(entryFile);
             if (isLib) {
                 src << "public int add(int a, int b) {\n    return a + b;\n}\n";
@@ -267,6 +376,53 @@ bool PackageManager::initPackage(const std::filesystem::path& targetDir, bool is
         }
     }
 
+    return true;
+}
+
+static bool verifyLockfileConsistency(const std::filesystem::path& rootDir,
+                                      const ResolutionResult& res,
+                                      bool strictLocked,
+                                      std::string& errorMsg) {
+    std::error_code ec;
+    auto lockPath = rootDir / "troop.lock";
+    if (!std::filesystem::exists(lockPath, ec)) {
+        if (strictLocked) {
+            errorMsg = "troop.lock is missing and --locked was specified";
+            return false;
+        }
+        return true;
+    }
+
+    std::string loadErr;
+    auto existingLock = Lockfile::loadFromFile(lockPath, loadErr);
+    if (!existingLock) {
+        if (strictLocked) {
+            errorMsg = "failed to read troop.lock under --locked: " + loadErr;
+            return false;
+        }
+        return true;
+    }
+
+    if (!strictLocked) {
+        return true;
+    }
+
+    for (const auto& dep : res.buildOrder) {
+        const auto* lockedPkg = existingLock->findPackage(dep.name);
+        if (!lockedPkg) {
+            errorMsg = "troop.lock is out of date: missing package '" + dep.name + "'";
+            return false;
+        }
+        if (!(lockedPkg->version == dep.version)) {
+            errorMsg = "troop.lock mismatch for '" + dep.name + "': lockfile has " +
+                       lockedPkg->version.toString() + ", resolved " + dep.version.toString();
+            return false;
+        }
+        if (!lockedPkg->checksum.empty() && !dep.checksum.empty() && lockedPkg->checksum != dep.checksum) {
+            errorMsg = "troop.lock checksum mismatch for '" + dep.name + "'";
+            return false;
+        }
+    }
     return true;
 }
 
@@ -337,7 +493,29 @@ static void gatherLibDirsAndLinks(const Manifest& manifest,
     }
 }
 
-int PackageManager::buildPackage(const std::filesystem::path& manifestPath, bool isRelease, const std::string& targetTriple, const std::vector<std::string>& extraArgs) {
+static void deployWindowsDlls(const std::vector<std::string>& libDirs,
+                              const std::filesystem::path& rootDir,
+                              const std::filesystem::path& destDir) {
+    std::error_code ec;
+    for (const auto& d : libDirs) {
+        std::filesystem::path p(d);
+        if (!p.is_absolute()) p = rootDir / p;
+        if (std::filesystem::exists(p, ec) && std::filesystem::is_directory(p, ec)) {
+            for (const auto& entry : std::filesystem::directory_iterator(p, ec)) {
+                if (entry.is_regular_file(ec) && entry.path().extension() == ".dll") {
+                    std::filesystem::copy_file(entry.path(), destDir / entry.path().filename(),
+                        std::filesystem::copy_options::overwrite_existing, ec);
+                }
+            }
+        }
+    }
+}
+
+int PackageManager::buildPackage(const std::filesystem::path& manifestPath,
+                                 bool isRelease,
+                                 const std::string& targetTriple,
+                                 const std::vector<std::string>& extraArgs,
+                                 bool locked) {
     std::string loadErr;
     auto manifest = Manifest::loadFromFile(manifestPath, loadErr);
     if (!manifest) {
@@ -352,21 +530,20 @@ int PackageManager::buildPackage(const std::filesystem::path& manifestPath, bool
         return 1;
     }
 
-    // Save/update troop.lock
     auto rootDir = manifest->getPackageRootDir();
-    auto lockPath = rootDir / "troop.lock";
-    std::string lockErr;
-    if (!res.lockfile.saveToFile(lockPath, lockErr)) {
-        std::cerr << "troop: warning: failed to write lockfile: " << lockErr << "\n";
+    std::string lockCheckErr;
+    if (!verifyLockfileConsistency(rootDir, res, locked, lockCheckErr)) {
+        std::cerr << "troop: error: " << lockCheckErr << "\n";
+        return 1;
     }
 
-    // Determine output binary directory and path
     auto profile = isRelease ? manifest->profileRelease : manifest->profileDev;
     auto binDir = rootDir / "bin" / (isRelease ? "release" : "debug");
-    std::filesystem::create_directories(binDir);
+    std::error_code ec;
+    std::filesystem::create_directories(binDir, ec);
 
     auto entryPath = manifest->getEntryPointPath();
-    if (!std::filesystem::exists(entryPath)) {
+    if (!std::filesystem::exists(entryPath, ec)) {
         std::cerr << "troop: error: entry point not found: " << entryPath.string() << "\n";
         return 1;
     }
@@ -378,40 +555,35 @@ int PackageManager::buildPackage(const std::filesystem::path& manifestPath, bool
     auto outBinary = binDir / (manifest->package.name + ext);
 
     auto compiler = getCompilerExecutable();
-    std::ostringstream cmd;
-    cmd << "\"" << compiler.string() << "\" build \"" << entryPath.string() << "\"";
-    cmd << " -o \"" << outBinary.string() << "\"";
+    std::vector<std::string> args;
+    args.push_back(compiler.string());
+    args.push_back("build");
+    args.push_back(entryPath.string());
+    args.push_back("-o");
+    args.push_back(outBinary.string());
 
-    if (profile.optLevel > 0) {
-        cmd << " -O" << profile.optLevel;
-    } else {
-        cmd << " -O0";
-    }
+    int optLevel = std::clamp(profile.optLevel, 0, 3);
+    args.push_back("-O" + std::to_string(optLevel));
 
     if (profile.fastMath) {
-        cmd << " --fast-math";
+        args.push_back("--fast-math");
     }
-
-    if (profile.crt == "static") {
-        cmd << " --static";
-    } else {
-        cmd << " --dynamic";
-    }
+    args.push_back(profile.crt == "static" ? "--static" : "--dynamic");
 
     if (manifest->package.kind == "lib") {
-        cmd << " --lib";
+        args.push_back("--lib");
     }
 
     if (!targetTriple.empty()) {
-        cmd << " --target " << targetTriple;
+        args.push_back("--target");
+        args.push_back(targetTriple);
     }
 
-    // Pass all resolved include paths (-I)
     for (const auto& inc : res.includePaths) {
-        cmd << " -I \"" << inc.string() << "\"";
+        args.push_back("-I");
+        args.push_back(inc.string());
     }
 
-    // Pass native library search directories (-L) and native libraries (-l)
     std::vector<std::string> allLibDirs;
     std::vector<std::string> allLinks;
     gatherLibDirsAndLinks(*manifest, res, triple, allLibDirs, allLinks);
@@ -419,43 +591,41 @@ int PackageManager::buildPackage(const std::filesystem::path& manifestPath, bool
     std::unordered_set<std::string> seenDirs;
     for (const auto& d : allLibDirs) {
         if (seenDirs.insert(d).second) {
-            cmd << " -L \"" << d << "\"";
+            args.push_back("-L");
+            args.push_back(d);
         }
     }
 
     std::unordered_set<std::string> seenLinks;
     for (const auto& l : allLinks) {
         if (seenLinks.insert(l).second) {
-            cmd << " -l \"" << l << "\"";
+            args.push_back("-l");
+            args.push_back(l);
         }
     }
 
     for (const auto& extra : extraArgs) {
-        cmd << " " << extra;
+        args.push_back(extra);
     }
 
     std::cout << "  Compiling " << manifest->package.name << " v" << manifest->package.version.toString()
               << " (" << (isRelease ? "release" : "debug") << ")...\n";
 
-    int exitCode = runCommand(cmd.str());
+    int exitCode = tamarin::target::runProcess(args);
     if (exitCode == 0) {
-#ifdef _WIN32
-        // Deploy .dll dependencies from native lib-dirs next to the executable
-        auto destDir = outBinary.parent_path();
-        for (const auto& d : allLibDirs) {
-            std::filesystem::path p(d);
-            if (!p.is_absolute()) p = rootDir / p;
-            if (std::filesystem::exists(p) && std::filesystem::is_directory(p)) {
-                for (const auto& entry : std::filesystem::directory_iterator(p)) {
-                    if (entry.is_regular_file() && entry.path().extension() == ".dll") {
-                        std::error_code ec;
-                        std::filesystem::copy_file(entry.path(), destDir / entry.path().filename(),
-                            std::filesystem::copy_options::overwrite_existing, ec);
-                    }
-                }
+        if (triple.isWindows()) {
+            deployWindowsDlls(allLibDirs, rootDir, outBinary.parent_path());
+        }
+
+        // Persist troop.lock only after a valid build (unless --locked)
+        if (!locked) {
+            auto lockPath = rootDir / "troop.lock";
+            std::string lockErr;
+            if (!res.lockfile.saveToFile(lockPath, lockErr)) {
+                std::cerr << "troop: warning: failed to write lockfile: " << lockErr << "\n";
             }
         }
-#endif
+
         std::cout << "   Finished " << (isRelease ? "release [optimized]" : "dev [unoptimized]")
                   << " target(s) in " << outBinary.string() << "\n";
     } else {
@@ -465,8 +635,11 @@ int PackageManager::buildPackage(const std::filesystem::path& manifestPath, bool
     return exitCode;
 }
 
-int PackageManager::runPackage(const std::filesystem::path& manifestPath, bool isRelease, const std::vector<std::string>& runArgs) {
-    int buildExit = buildPackage(manifestPath, isRelease);
+int PackageManager::runPackage(const std::filesystem::path& manifestPath,
+                               bool isRelease,
+                               const std::vector<std::string>& runArgs,
+                               const std::string& targetTriple) {
+    int buildExit = buildPackage(manifestPath, isRelease, targetTriple);
     if (buildExit != 0) return buildExit;
 
     std::string loadErr;
@@ -480,129 +653,179 @@ int PackageManager::runPackage(const std::filesystem::path& manifestPath, bool i
 
     auto rootDir = manifest->getPackageRootDir();
     auto binDir = rootDir / "bin" / (isRelease ? "release" : "debug");
-    auto hostTriple = tamarin::target::TargetTriple::getHost();
-    auto exePath = binDir / (manifest->package.name + hostTriple.executableExtension());
+    auto triple = targetTriple.empty()
+        ? tamarin::target::TargetTriple::getHost()
+        : tamarin::target::TargetTriple::parse(targetTriple);
+    auto exePath = binDir / (manifest->package.name + triple.executableExtension());
 
-    if (!std::filesystem::exists(exePath)) {
+    std::error_code ec;
+    if (!std::filesystem::exists(exePath, ec)) {
         std::cerr << "troop: executable not found at: " << exePath.string() << "\n";
         return 1;
     }
 
     std::cout << "    Running `" << exePath.filename().string() << "`...\n";
 
-    std::ostringstream runCmd;
-    runCmd << "\"" << exePath.string() << "\"";
+    std::vector<std::string> execArgs;
+    execArgs.push_back(exePath.string());
     for (const auto& arg : runArgs) {
-        runCmd << " \"" << arg << "\"";
+        execArgs.push_back(arg);
     }
 
-    return runCommand(runCmd.str());
+    return tamarin::target::runProcess(execArgs);
 }
 
-int PackageManager::testPackage(const std::filesystem::path& manifestPath, bool isRelease) {
+static bool isTestFileName(const std::filesystem::path& p) {
+    std::string ext = p.extension().string();
+    if (ext != ".tmn" && ext != ".tam") return false;
+    std::string stem = p.stem().string();
+    return stem.starts_with("test_") || stem.ends_with("_test");
+}
+
+static bool fileContainsMainEntry(const std::filesystem::path& p) {
+    std::ifstream in(p);
+    if (!in.is_open()) return false;
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    return content.find("main(") != std::string::npos || content.find("main (") != std::string::npos;
+}
+
+int PackageManager::testPackage(const std::filesystem::path& manifestPath, bool isRelease, bool locked) {
     std::string loadErr;
     auto manifest = Manifest::loadFromFile(manifestPath, loadErr);
-    if (!manifest) return 1;
+    if (!manifest) {
+        std::cerr << "troop: error: " << loadErr << "\n";
+        return 1;
+    }
 
+    std::error_code ec;
     auto rootDir = manifest->getPackageRootDir();
     auto testsDir = rootDir / "tests";
-    if (!std::filesystem::exists(testsDir) || std::filesystem::is_empty(testsDir)) {
+    if (!std::filesystem::exists(testsDir, ec) || std::filesystem::is_empty(testsDir, ec)) {
         std::cout << "troop: no tests found in: " << testsDir.string() << "\n";
         return 0;
     }
 
+    // Resolve both [dependencies] and [dev-dependencies]
     DependencyResolver resolver;
-    auto res = resolver.resolve(*manifest);
+    auto res = resolver.resolve(*manifest, /*includeDev=*/true);
     if (!res.success) {
         std::cerr << "troop: error: " << res.error << "\n";
         return 1;
     }
 
+    std::string lockCheckErr;
+    if (!verifyLockfileConsistency(rootDir, res, locked, lockCheckErr)) {
+        std::cerr << "troop: error: " << lockCheckErr << "\n";
+        return 1;
+    }
+
+    // Discover test executables recursively (*_test.tmn / test_*.tmn), passing tests/ as -I for helper modules
+    std::vector<std::filesystem::path> testFiles;
+    std::vector<std::filesystem::path> fallbackMainFiles;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(testsDir, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        std::string ext = entry.path().extension().string();
+        if (ext != ".tmn" && ext != ".tam") continue;
+        if (isTestFileName(entry.path())) {
+            testFiles.push_back(entry.path());
+        } else if (fileContainsMainEntry(entry.path())) {
+            fallbackMainFiles.push_back(entry.path());
+        }
+    }
+    if (testFiles.empty()) {
+        testFiles = std::move(fallbackMainFiles);
+    }
+    std::sort(testFiles.begin(), testFiles.end());
+
+    if (testFiles.empty()) {
+        std::cout << "troop: no test files (*_test.tmn / test_*.tmn) found in: " << testsDir.string() << "\n";
+        return 0;
+    }
+
     auto binTestsDir = rootDir / "bin" / "tests";
-    std::filesystem::create_directories(binTestsDir);
+    std::filesystem::create_directories(binTestsDir, ec);
 
     auto hostTriple = tamarin::target::TargetTriple::getHost();
     std::vector<std::string> allLibDirs;
     std::vector<std::string> allLinks;
     gatherLibDirsAndLinks(*manifest, res, hostTriple, allLibDirs, allLinks);
 
-#ifdef _WIN32
-    // Deploy .dll dependencies from native lib-dirs next to the test executables
-    for (const auto& d : allLibDirs) {
-        std::filesystem::path p(d);
-        if (!p.is_absolute()) p = rootDir / p;
-        if (std::filesystem::exists(p) && std::filesystem::is_directory(p)) {
-            for (const auto& entry : std::filesystem::directory_iterator(p)) {
-                if (entry.is_regular_file() && entry.path().extension() == ".dll") {
-                    std::error_code ec;
-                    std::filesystem::copy_file(entry.path(), binTestsDir / entry.path().filename(),
-                        std::filesystem::copy_options::overwrite_existing, ec);
-                }
-            }
+    if (hostTriple.isWindows()) {
+        deployWindowsDlls(allLibDirs, rootDir, binTestsDir);
+    }
+
+    std::vector<std::string> baseFlags;
+    std::unordered_set<std::string> seenIncs;
+    for (const auto& inc : res.includePaths) {
+        if (seenIncs.insert(inc.string()).second) {
+            baseFlags.push_back("-I");
+            baseFlags.push_back(inc.string());
         }
     }
-#endif
+    // Allow tests to import shared helper modules from tests/
+    if (seenIncs.insert(testsDir.string()).second) {
+        baseFlags.push_back("-I");
+        baseFlags.push_back(testsDir.string());
+    }
 
-    std::ostringstream linkFlags;
     std::unordered_set<std::string> seenDirs;
     for (const auto& d : allLibDirs) {
         if (seenDirs.insert(d).second) {
-            linkFlags << " -L \"" << d << "\"";
+            baseFlags.push_back("-L");
+            baseFlags.push_back(d);
         }
     }
     std::unordered_set<std::string> seenLinks;
     for (const auto& l : allLinks) {
         if (seenLinks.insert(l).second) {
-            linkFlags << " -l \"" << l << "\"";
+            baseFlags.push_back("-l");
+            baseFlags.push_back(l);
         }
     }
 
     auto compiler = getCompilerExecutable();
     auto profile = isRelease ? manifest->profileRelease : manifest->profileDev;
+    int optLevel = std::clamp(profile.optLevel, 0, 3);
     int passed = 0;
     int failed = 0;
 
-    for (const auto& entry : std::filesystem::directory_iterator(testsDir)) {
-        if (entry.is_regular_file() && (entry.path().extension() == ".tmn" || entry.path().extension() == ".tam")) {
-            auto testName = entry.path().stem().string();
-            auto outTestExe = binTestsDir / (testName + hostTriple.executableExtension());
+    for (const auto& testFile : testFiles) {
+        auto relTest = std::filesystem::relative(testFile, testsDir, ec);
+        std::string testDisplayName = (!ec && !relTest.empty()) ? relTest.generic_string() : testFile.stem().string();
+        std::string flatExeStem = testDisplayName;
+        std::replace(flatExeStem.begin(), flatExeStem.end(), '/', '_');
+        std::replace(flatExeStem.begin(), flatExeStem.end(), '.', '_');
+        auto outTestExe = binTestsDir / (flatExeStem + hostTriple.executableExtension());
 
-            std::ostringstream cmd;
-            cmd << "\"" << compiler.string() << "\" build \"" << entry.path().string() << "\"";
-            cmd << " -o \"" << outTestExe.string() << "\"";
-            if (profile.optLevel > 0) {
-                cmd << " -O" << profile.optLevel;
-            } else {
-                cmd << (isRelease ? " -O3" : " -O0");
-            }
-            if (profile.fastMath) {
-                cmd << " --fast-math";
-            }
-            if (profile.crt == "static") {
-                cmd << " --static";
-            } else {
-                cmd << " --dynamic";
-            }
-            for (const auto& inc : res.includePaths) {
-                cmd << " -I \"" << inc.string() << "\"";
-            }
-            cmd << linkFlags.str();
+        std::vector<std::string> buildArgs;
+        buildArgs.push_back(compiler.string());
+        buildArgs.push_back("build");
+        buildArgs.push_back(testFile.string());
+        buildArgs.push_back("-o");
+        buildArgs.push_back(outTestExe.string());
+        buildArgs.push_back("-O" + std::to_string(optLevel));
+        if (profile.fastMath) {
+            buildArgs.push_back("--fast-math");
+        }
+        buildArgs.push_back(profile.crt == "static" ? "--static" : "--dynamic");
+        for (const auto& f : baseFlags) {
+            buildArgs.push_back(f);
+        }
 
-            int compileRes = runCommand(cmd.str());
-            if (compileRes != 0) {
-                std::cout << " [FAIL] " << testName << " (compile failed)\n";
-                failed++;
-                continue;
-            }
+        int compileRes = tamarin::target::runProcess(buildArgs);
+        if (compileRes != 0) {
+            std::cout << " [FAIL] " << testDisplayName << " (compile failed)\n";
+            failed++;
+            continue;
+        }
 
-            int runRes = runCommand("\"" + outTestExe.string() + "\"");
-            if (runRes == 0) {
-                std::cout << " [PASS] " << testName << "\n";
-                passed++;
-            } else {
-                std::cout << " [FAIL] " << testName << " (exit code " << runRes << ")\n";
-                failed++;
-            }
+        int runRes = tamarin::target::runProcess({outTestExe.string()});
+        if (runRes == 0) {
+            std::cout << " [PASS] " << testDisplayName << "\n";
+            passed++;
+        } else {
+            std::cout << " [FAIL] " << testDisplayName << " (exit code " << runRes << ")\n";
+            failed++;
         }
     }
 
@@ -611,7 +834,9 @@ int PackageManager::testPackage(const std::filesystem::path& manifestPath, bool 
     return failed == 0 ? 0 : 1;
 }
 
-int PackageManager::checkPackage(const std::filesystem::path& manifestPath) {
+int PackageManager::checkPackage(const std::filesystem::path& manifestPath,
+                                 const std::string& targetTriple,
+                                 const std::vector<std::string>& extraArgs) {
     std::string loadErr;
     auto manifest = Manifest::loadFromFile(manifestPath, loadErr);
     if (!manifest) {
@@ -626,27 +851,37 @@ int PackageManager::checkPackage(const std::filesystem::path& manifestPath) {
         return 1;
     }
 
+    std::error_code ec;
     auto entryPath = manifest->getEntryPointPath();
-    if (!std::filesystem::exists(entryPath)) {
+    if (!std::filesystem::exists(entryPath, ec)) {
         std::cerr << "troop: error: entry point not found: " << entryPath.string() << "\n";
         return 1;
     }
 
     auto compiler = getCompilerExecutable();
-    std::ostringstream cmd;
-    cmd << "\"" << compiler.string() << "\" check";
+    std::vector<std::string> args;
+    args.push_back(compiler.string());
+    args.push_back("check");
     if (manifest->package.kind == "lib") {
-        cmd << " --lib";
+        args.push_back("--lib");
     }
-    cmd << " \"" << entryPath.string() << "\"";
+    if (!targetTriple.empty()) {
+        args.push_back("--target");
+        args.push_back(targetTriple);
+    }
+    args.push_back(entryPath.string());
 
     for (const auto& inc : res.includePaths) {
-        cmd << " -I \"" << inc.string() << "\"";
+        args.push_back("-I");
+        args.push_back(inc.string());
+    }
+    for (const auto& extra : extraArgs) {
+        args.push_back(extra);
     }
 
     std::cout << "    Checking " << manifest->package.name << " v" << manifest->package.version.toString() << "...\n";
 
-    int exitCode = runCommand(cmd.str());
+    int exitCode = tamarin::target::runProcess(args);
     if (exitCode == 0) {
         std::cout << "    Finished dev target(s) [checked]\n";
     }
@@ -664,7 +899,7 @@ bool PackageManager::addDependency(const std::filesystem::path& manifestPath, co
     }
     if (!manifest->saveToFile(manifestPath, errorMsg)) return false;
 
-    // Re-resolve and update lockfile
+    // Re-resolve and update lockfile if resolution succeeds
     DependencyResolver resolver;
     auto res = resolver.resolve(*manifest);
     if (res.success) {
@@ -713,28 +948,37 @@ static void printTreeRecursive(const std::string& pkgName,
                                const std::map<std::string, ResolvedDependency>& packages,
                                const std::string& prefix,
                                bool isLast,
-                               std::set<std::string>& branchVisited) {
+                               bool isDevRoot,
+                               std::set<std::string>& globallyExpanded) {
     auto it = packages.find(pkgName);
     if (it == packages.end()) return;
 
     const auto& dep = it->second;
+    bool alreadyExpanded = (globallyExpanded.count(pkgName) > 0);
     std::cout << prefix << (isLast ? "\\-- " : "|-- ")
               << dep.name << " v" << dep.version.toString();
     if (!dep.source.empty() && dep.source != "root") {
-        std::cout << " (" << dep.rootDir.string() << ")";
+        std::cout << " (" << (dep.rootDir.empty() ? dep.source : dep.rootDir.string()) << ")";
+    }
+    if (isDevRoot) {
+        std::cout << " [dev]";
+    }
+    if (alreadyExpanded && !dep.directDeps.empty()) {
+        std::cout << " (*)";
+    } else if (alreadyExpanded) {
+        std::cout << " (*)";
     }
     std::cout << "\n";
 
-    if (branchVisited.count(pkgName) > 0) {
+    if (alreadyExpanded) {
         return;
     }
-    branchVisited.insert(pkgName);
+    globallyExpanded.insert(pkgName);
 
     std::string childPrefix = prefix + (isLast ? "    " : "|   ");
     for (size_t i = 0; i < dep.directDeps.size(); ++i) {
         bool childLast = (i + 1 == dep.directDeps.size());
-        auto visitedCopy = branchVisited;
-        printTreeRecursive(dep.directDeps[i], packages, childPrefix, childLast, visitedCopy);
+        printTreeRecursive(dep.directDeps[i], packages, childPrefix, childLast, false, globallyExpanded);
     }
 }
 
@@ -747,7 +991,7 @@ int PackageManager::printTree(const std::filesystem::path& manifestPath) {
     }
 
     DependencyResolver resolver;
-    auto res = resolver.resolve(*manifest);
+    auto res = resolver.resolve(*manifest, /*includeDev=*/true);
     if (!res.success) {
         std::cerr << "troop: error: " << res.error << "\n";
         return 1;
@@ -757,15 +1001,24 @@ int PackageManager::printTree(const std::filesystem::path& manifestPath) {
     std::cout << manifest->package.name << " v" << manifest->package.version.toString()
               << " (" << rootDir.string() << ")\n";
 
-    std::vector<std::string> rootDirectDeps;
+    struct RootEdge {
+        std::string name;
+        bool isDev;
+    };
+    std::vector<RootEdge> rootDirectDeps;
     for (const auto& [name, _] : manifest->dependencies) {
-        rootDirectDeps.push_back(name);
+        rootDirectDeps.push_back({name, false});
+    }
+    for (const auto& [name, _] : manifest->devDependencies) {
+        if (!manifest->dependencies.count(name)) {
+            rootDirectDeps.push_back({name, true});
+        }
     }
 
+    std::set<std::string> globallyExpanded;
     for (size_t i = 0; i < rootDirectDeps.size(); ++i) {
         bool isLast = (i + 1 == rootDirectDeps.size());
-        std::set<std::string> branchVisited;
-        printTreeRecursive(rootDirectDeps[i], res.packages, "", isLast, branchVisited);
+        printTreeRecursive(rootDirectDeps[i].name, res.packages, "", isLast, rootDirectDeps[i].isDev, globallyExpanded);
     }
     return 0;
 }

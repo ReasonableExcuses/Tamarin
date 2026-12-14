@@ -39,12 +39,15 @@ class DependencyResolver {
 public:
     DependencyResolver() = default;
 
-    /// Resolves all dependencies starting from root manifest
-    ResolutionResult resolve(const Manifest& rootManifest);
+    /// Resolves all dependencies starting from root manifest.
+    /// If includeDev is true, also resolves [dev-dependencies] of the root manifest.
+    ResolutionResult resolve(const Manifest& rootManifest, bool includeDev = false);
 
 private:
     bool resolveRecursive(const Manifest& current,
                           const std::filesystem::path& baseDir,
+                          const std::filesystem::path& cacheRootDir,
+                          bool includeDev,
                           std::vector<std::string>& activeChain,
                           std::set<std::string>& visited,
                           ResolutionResult& result);
