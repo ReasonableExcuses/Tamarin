@@ -10,6 +10,7 @@
 #include <string>
 #include <unordered_map>
 #include <deque>
+#include <optional>
 
 namespace tamarin::sema {
 
@@ -28,6 +29,7 @@ struct Symbol {
     uint64_t       bindingId    = 0;
     uint64_t       regionId     = 0;
     ProvenanceSet  provenance;
+    std::optional<int64_t> constIntValue;
     SourceLocation loc;
 };
 
@@ -40,6 +42,9 @@ public:
 
     /// Declare a symbol in the current scope. Returns false if already declared in current scope.
     bool declare(const std::string& name, Symbol sym);
+
+    /// Declare or update a symbol in the global (outermost) scope.
+    bool declareGlobal(const std::string& name, Symbol sym);
 
     /// Look up a symbol from innermost to outermost scope.
     [[nodiscard]] const Symbol* lookup(const std::string& name) const;
@@ -59,6 +64,7 @@ public:
 
 private:
     std::deque<std::unordered_map<std::string, Symbol>> scopes_;
+    std::unordered_map<uint64_t, const Symbol*> bindingIndex_;
     uint64_t nextBindingId_ = 1;
 };
 

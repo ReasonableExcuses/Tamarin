@@ -61,6 +61,7 @@ struct StructFieldType {
     bool isConst = false;
     bool isCold = false;
     int access = 0; // 0 = Public, 1 = Private, 2 = Protected
+    std::string definingClass;
 };
 
 struct MethodType {
@@ -457,6 +458,11 @@ struct Type {
     }
 
     bool operator==(const Type& other) const noexcept {
+        auto ptrEq = [](const Type* a, const Type* b) noexcept {
+            if (a == b) return true;
+            if (!a || !b) return false;
+            return *a == *b;
+        };
         if (kind != other.kind) {
             if (isRecord() && other.isRecord()) {
                 return structName == other.structName;
@@ -464,7 +470,9 @@ struct Type {
             return false;
         }
         if (isReference()) {
-            return isConstRef == other.isConstRef && isRawPointer == other.isRawPointer && *elementType == *other.elementType;
+            return isConstRef == other.isConstRef &&
+                   isRawPointer == other.isRawPointer &&
+                   ptrEq(elementType, other.elementType);
         }
         if (isRecord()) {
             return structName == other.structName;
@@ -472,23 +480,25 @@ struct Type {
         if (isArray()) {
             return isConst == other.isConst &&
                    arraySize == other.arraySize &&
-                   *elementType == *other.elementType;
+                   ptrEq(elementType, other.elementType);
         }
         if (isArrayView()) {
             return isConst == other.isConst &&
-                   *elementType == *other.elementType;
+                   ptrEq(elementType, other.elementType);
         }
         if (isSIMDVector()) {
-            return vectorWidth == other.vectorWidth && elementType && other.elementType && *elementType == *other.elementType;
+            return vectorWidth == other.vectorWidth &&
+                   elementType && other.elementType &&
+                   *elementType == *other.elementType;
         }
         if (isHandle()) {
-            return (!elementType && !other.elementType) || (elementType && other.elementType && *elementType == *other.elementType);
+            return ptrEq(elementType, other.elementType);
         }
         if (isTask()) {
-            return (!elementType && !other.elementType) || (elementType && other.elementType && *elementType == *other.elementType);
+            return ptrEq(elementType, other.elementType);
         }
         if (isSlab()) {
-            return (!elementType && !other.elementType) || (elementType && other.elementType && *elementType == *other.elementType);
+            return ptrEq(elementType, other.elementType);
         }
         if (isEnum()) {
             return enumName == other.enumName;
@@ -496,15 +506,15 @@ struct Type {
         if (isTuple() && other.isTuple()) {
             if (tupleElements.size() != other.tupleElements.size()) return false;
             for (size_t i = 0; i < tupleElements.size(); ++i) {
-                if (*tupleElements[i] != *other.tupleElements[i]) return false;
+                if (!ptrEq(tupleElements[i], other.tupleElements[i])) return false;
             }
             return true;
         }
         if (kind == TypeKind::Function) {
-            if (*returnType != *other.returnType) return false;
+            if (!ptrEq(returnType, other.returnType)) return false;
             if (paramTypes.size() != other.paramTypes.size()) return false;
             for (size_t i = 0; i < paramTypes.size(); ++i) {
-                if (*paramTypes[i] != *other.paramTypes[i]) return false;
+                if (!ptrEq(paramTypes[i], other.paramTypes[i])) return false;
             }
             return true;
         }
@@ -547,6 +557,7 @@ struct Type {
                         return true;
                     }
                     if (elementType->isRecord() && targetElem->isRecord() && elementType->inheritsFrom(targetElem)) {
+                        if (isConstRef && !target.isConstRef) return false;
                         return true;
                     }
                 }
@@ -555,7 +566,7 @@ struct Type {
 
             // Target is a Tamarin language reference (&T)
             if (!targetElem || targetElem->isVoid()) {
-                if (isReference()) {
+                if (isRef()) {
                     if (isConstRef && !target.isConstRef) return false;
                     return true;
                 }
@@ -624,18 +635,10 @@ struct Type {
         if (isInteger() && target.isFloat()) {
             return true;
         }
-        // Enum conversion (e.g. Result<T, int> from Result::Ok to Result<T, E>)
+        // Enum conversion (exact match only; Option::None / Result::Ok / Result::Err
+        // literals are adapted at assignment/call/return sites)
         if (isEnum() && target.isEnum()) {
-            if (enumName == target.enumName) return true;
-            if (enumName.rfind("Result<", 0) == 0 && target.enumName.rfind("Result<", 0) == 0) {
-                if (enumVariants.size() == 2 && target.enumVariants.size() == 2) {
-                    bool ok0Matches = (!enumVariants[0].payloadTypes.empty() && !target.enumVariants[0].payloadTypes.empty() &&
-                                       *enumVariants[0].payloadTypes[0] == *target.enumVariants[0].payloadTypes[0]);
-                    bool err1Matches = (!enumVariants[1].payloadTypes.empty() && !target.enumVariants[1].payloadTypes.empty() &&
-                                        *enumVariants[1].payloadTypes[0] == *target.enumVariants[1].payloadTypes[0]);
-                    if (ok0Matches || err1Matches) return true;
-                }
-            }
+            return enumName == target.enumName;
         }
         return false;
     }
@@ -777,11 +780,104 @@ private:
     Type int8Ty_{TypeKind::SIMDVector};
     Type int16Ty_{TypeKind::SIMDVector};
 
+    struct SIMDKey {
+        const Type* elem = nullptr;
+        uint32_t width = 0;
+        bool operator==(const SIMDKey& o) const noexcept {
+            return elem == o.elem && width == o.width;
+        }
+    };
+    struct ArrayKey {
+        const Type* elem = nullptr;
+        int64_t size = 0;
+        bool isConst = false;
+        bool operator==(const ArrayKey& o) const noexcept {
+            return elem == o.elem && size == o.size && isConst == o.isConst;
+        }
+    };
+    struct ViewKey {
+        const Type* elem = nullptr;
+        bool isConst = false;
+        bool operator==(const ViewKey& o) const noexcept {
+            return elem == o.elem && isConst == o.isConst;
+        }
+    };
+    struct RefKey {
+        const Type* elem = nullptr;
+        bool isConst = false;
+        bool isPointer = false;
+        bool operator==(const RefKey& o) const noexcept {
+            return elem == o.elem && isConst == o.isConst && isPointer == o.isPointer;
+        }
+    };
+    struct SlabKey {
+        const Type* elem = nullptr;
+        int64_t capacity = 0;
+        bool operator==(const SlabKey& o) const noexcept {
+            return elem == o.elem && capacity == o.capacity;
+        }
+    };
+    struct FuncKey {
+        const Type* ret = nullptr;
+        std::vector<const Type*> params;
+        std::vector<const ast::Expr*> defaultArgs;
+        bool operator==(const FuncKey& o) const noexcept {
+            return ret == o.ret && params == o.params && defaultArgs == o.defaultArgs;
+        }
+    };
+    struct TupleKey {
+        std::vector<const Type*> elements;
+        bool operator==(const TupleKey& o) const noexcept {
+            return elements == o.elements;
+        }
+    };
+    struct KeyHash {
+        static size_t combine(size_t seed, size_t v) noexcept {
+            return seed ^ (v + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2));
+        }
+        size_t operator()(const SIMDKey& k) const noexcept {
+            return combine(std::hash<const void*>{}(k.elem), std::hash<uint32_t>{}(k.width));
+        }
+        size_t operator()(const ArrayKey& k) const noexcept {
+            size_t s = std::hash<const void*>{}(k.elem);
+            s = combine(s, std::hash<int64_t>{}(k.size));
+            return combine(s, k.isConst ? 1ULL : 0ULL);
+        }
+        size_t operator()(const ViewKey& k) const noexcept {
+            return combine(std::hash<const void*>{}(k.elem), k.isConst ? 1ULL : 0ULL);
+        }
+        size_t operator()(const RefKey& k) const noexcept {
+            size_t s = std::hash<const void*>{}(k.elem);
+            return combine(s, (k.isConst ? 1ULL : 0ULL) | (k.isPointer ? 2ULL : 0ULL));
+        }
+        size_t operator()(const SlabKey& k) const noexcept {
+            return combine(std::hash<const void*>{}(k.elem), std::hash<int64_t>{}(k.capacity));
+        }
+        size_t operator()(const FuncKey& k) const noexcept {
+            size_t s = std::hash<const void*>{}(k.ret);
+            s = combine(s, k.params.size());
+            for (const auto* p : k.params) s = combine(s, std::hash<const void*>{}(p));
+            s = combine(s, k.defaultArgs.size());
+            for (const auto* d : k.defaultArgs) s = combine(s, std::hash<const void*>{}(d));
+            return s;
+        }
+        size_t operator()(const TupleKey& k) const noexcept {
+            size_t s = k.elements.size();
+            for (const auto* e : k.elements) s = combine(s, std::hash<const void*>{}(e));
+            return s;
+        }
+    };
+
     std::vector<std::unique_ptr<Type>> arena_;
     mutable std::unordered_map<std::string, const Type*> recordMap_;
     mutable std::unordered_map<std::string, const Type*> enumMap_;
-    mutable std::unordered_map<uint64_t, const Type*> refCache_;
-    mutable std::unordered_map<uint64_t, const Type*> viewCache_;
+    mutable std::unordered_map<SIMDKey, const Type*, KeyHash> simdCache_;
+    mutable std::unordered_map<ArrayKey, const Type*, KeyHash> arrayCache_;
+    mutable std::unordered_map<ViewKey, const Type*, KeyHash> viewCache_;
+    mutable std::unordered_map<RefKey, const Type*, KeyHash> refCache_;
+    mutable std::unordered_map<SlabKey, const Type*, KeyHash> slabCache_;
+    mutable std::unordered_map<FuncKey, const Type*, KeyHash> funcCache_;
+    mutable std::unordered_map<TupleKey, const Type*, KeyHash> tupleCache_;
     mutable std::unordered_map<const Type*, const Type*> handleCache_;
     mutable std::unordered_map<const Type*, const Type*> taskCache_;
 };

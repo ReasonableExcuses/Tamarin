@@ -36,6 +36,10 @@ static bool returnsOnAllPaths(const ast::Stmt& stmt) {
             auto& r = static_cast<const ast::RegionStmt&>(stmt);
             return r.body ? returnsOnAllPaths(*r.body) : false;
         }
+        case ast::StmtKind::TaskScope: {
+            auto& ts = static_cast<const ast::TaskScopeStmt&>(stmt);
+            return ts.body ? returnsOnAllPaths(*ts.body) : false;
+        }
         case ast::StmtKind::Match: {
             auto& m = static_cast<const ast::MatchStmt&>(stmt);
             if (m.cases.empty()) return false;
@@ -95,6 +99,21 @@ static void collectReturnProvenances(const ast::Stmt& stmt, const TypeChecker& c
     } else if (stmt.kind == StmtKind::Region) {
         auto& reg = static_cast<const RegionStmt&>(stmt);
         if (reg.body) collectReturnProvenances(*reg.body, checker, outProv);
+    } else if (stmt.kind == StmtKind::TaskScope) {
+        auto& ts = static_cast<const TaskScopeStmt&>(stmt);
+        if (ts.body) collectReturnProvenances(*ts.body, checker, outProv);
+    } else if (stmt.kind == StmtKind::Match) {
+        auto& m = static_cast<const MatchStmt&>(stmt);
+        for (const auto& c : m.cases) {
+            if (c.body) collectReturnProvenances(*c.body, checker, outProv);
+        }
+    } else if (stmt.kind == StmtKind::Switch) {
+        auto& sw = static_cast<const SwitchStmt&>(stmt);
+        for (const auto& c : sw.cases) {
+            for (const auto& s : c.body) {
+                if (s) collectReturnProvenances(*s, checker, outProv);
+            }
+        }
     } else if (stmt.kind == StmtKind::ParallelFor) {
         auto& pf = static_cast<const ParallelForStmt&>(stmt);
         if (pf.body) collectReturnProvenances(*pf.body, checker, outProv);
@@ -177,112 +196,47 @@ bool Sema::analyzeModules(const std::vector<std::shared_ptr<driver::Module>>& mo
         }
     }
 
-    // Pass 0: Register all traits and process impl blocks across all modules
+    std::unordered_map<std::string, ModuleScope*> traitModules;
+    std::unordered_map<std::string, std::pair<StructDecl*, ModuleScope*>> concreteStructs;
+    std::unordered_map<std::string, std::pair<EnumDecl*, ModuleScope*>> concreteEnums;
+    std::vector<std::string> recordAndEnumOrder;
+    std::unordered_set<const Decl*> skippedDecls;
+
+    // Pass 1: Register traits & forward-declare all struct/class/interface/enum types across modules
     for (const auto& mod : modules) {
         if (!mod || !mod->ast) continue;
-        for (auto& decl : mod->ast->decls) {
-            if (decl->kind == DeclKind::Trait) {
-                auto& td = static_cast<TraitDecl&>(*decl);
-                checker_.registerTrait(td.name, &td);
-            }
-        }
-    }
-
-    for (const auto& mod : modules) {
-        if (!mod || !mod->ast) continue;
-        for (auto& decl : mod->ast->decls) {
-            if (decl->kind == DeclKind::Impl) {
-                auto& id = static_cast<ImplDecl&>(*decl);
-                auto tr = checker_.findTrait(id.traitName);
-                if (!tr) {
-                    diag_.report(id.loc, Severity::Error, "unknown trait '" + id.traitName + "' in impl block");
-                    continue;
-                }
-                std::string targetName;
-                if (id.targetType->kind == TypeNodeKind::Named) {
-                    targetName = static_cast<const NamedTypeNode&>(*id.targetType).name;
-                }
-                if (targetName.empty()) {
-                    diag_.report(id.loc, Severity::Error, "impl target must be a named record type");
-                    continue;
-                }
-                checker_.registerTraitImpl(targetName, id.traitName);
-
-                // Verify methods of trait
-                for (const auto& tm : tr->methods) {
-                    bool found = false;
-                    for (const auto& im : id.methods) {
-                        if (im.name == tm.name) {
-                            found = true;
-                            break;
-                        }
-                    }
-                    if (!found && !tm.defaultBody) {
-                        diag_.report(id.loc, Severity::Error,
-                            "type '" + targetName + "' does not implement required method '" +
-                            tm.name + "' of trait '" + id.traitName + "'");
-                    }
-                }
-
-                // Attach methods from impl to target struct declaration across all modules
-                for (const auto& targetMod : modules) {
-                    if (!targetMod || !targetMod->ast) continue;
-                    for (auto& d : targetMod->ast->decls) {
-                        if (d->kind == DeclKind::Struct) {
-                            auto& sd = static_cast<StructDecl&>(*d);
-                            if (sd.name == targetName) {
-                                for (const auto& im : id.methods) {
-                                    bool alreadyHas = false;
-                                    for (const auto& sm : sd.methods) {
-                                        if (sm.name == im.name) { alreadyHas = true; break; }
-                                    }
-                                    if (!alreadyHas) {
-                                        auto clonedRet = Monomorphizer::substituteType(im.returnType.get(), {});
-                                        std::vector<ParamDecl> clonedParams;
-                                        for (const auto& p : im.params) {
-                                            auto pTy = Monomorphizer::substituteType(p.type.get(), {});
-                                            auto pSz = Monomorphizer::substituteExpr(p.arraySize.get(), {});
-                                            auto pDef = p.defaultValue ? Monomorphizer::substituteExpr(p.defaultValue.get(), {}) : nullptr;
-                                            clonedParams.push_back(ParamDecl{
-                                                std::move(pTy), p.name, p.isConst, p.isArray, std::move(pSz), p.loc, std::move(pDef)
-                                            });
-                                        }
-                                        std::unique_ptr<BlockStmt> clonedBody;
-                                        if (im.body) {
-                                            clonedBody = std::unique_ptr<BlockStmt>(static_cast<BlockStmt*>(Monomorphizer::substituteStmt(im.body.get(), {}).release()));
-                                        }
-                                        sd.methods.push_back(MethodDecl{
-                                            std::move(clonedRet), im.name, std::move(clonedParams), std::move(clonedBody),
-                                            im.isConst, im.isVirtual, im.isOverride, im.isPureVirtual, im.isOperator, im.access, im.loc
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Pass 1: Forward-declare all struct, class, and interface types across all modules
-    for (const auto& mod : modules) {
         auto* modScope = moduleScopes_[mod->id.logicalName].get();
         checker_.setCurrentModuleScope(modScope);
         for (auto& decl : mod->ast->decls) {
-            if (decl->kind == DeclKind::Struct) {
+            if (decl->kind == DeclKind::Trait) {
+                auto& td = static_cast<TraitDecl&>(*decl);
+                if (checker_.findTrait(td.name)) {
+                    diag_.report(td.loc, Severity::Error, "redefinition of trait '" + td.name + "'");
+                    skippedDecls.insert(decl.get());
+                    continue;
+                }
+                checker_.registerTrait(td.name, &td);
+                traitModules[td.name] = modScope;
+            } else if (decl->kind == DeclKind::Struct) {
                 auto& sd = static_cast<StructDecl&>(*decl);
                 std::string origName = sd.name;
+                if (modScope->types.count(origName) ||
+                    modScope->genericStructs.count(origName) ||
+                    modScope->genericEnums.count(origName)) {
+                    diag_.report(sd.loc, Severity::Error, "redefinition of type '" + origName + "'");
+                    skippedDecls.insert(decl.get());
+                    continue;
+                }
                 if (!sd.typeParams.empty()) {
                     checker_.registerGenericStruct(origName, &sd);
                     modScope->genericStructs[origName] = &sd;
                     if (sd.isPublic) {
                         modScope->exportedGenericStructs[origName] = &sd;
                     }
-                    continue; // Skip forward-declaration of unmonomorphized generic struct
+                    continue;
                 }
                 std::string canonicalName = modScope->isMainModule ? origName : (modScope->mangledPrefix + origName);
-                sd.name = canonicalName; // Canonical name for AST and code generator
+                sd.name = canonicalName;
 
                 auto recTy = tc_.getClass(canonicalName, {}, static_cast<int>(sd.layout),
                                           sd.baseClasses.empty() ? "" : sd.baseClasses[0].name,
@@ -291,46 +245,214 @@ bool Sema::analyzeModules(const std::vector<std::shared_ptr<driver::Module>>& mo
                 if (sd.isPublic) {
                     modScope->exportedTypes[origName] = recTy;
                 }
+                concreteStructs[canonicalName] = { &sd, modScope };
+                recordAndEnumOrder.push_back(canonicalName);
             } else if (decl->kind == DeclKind::Enum) {
                 auto& ed = static_cast<EnumDecl&>(*decl);
                 std::string origName = ed.name;
+                if (modScope->types.count(origName) ||
+                    modScope->genericStructs.count(origName) ||
+                    modScope->genericEnums.count(origName)) {
+                    diag_.report(ed.loc, Severity::Error, "redefinition of type '" + origName + "'");
+                    skippedDecls.insert(decl.get());
+                    continue;
+                }
                 if (!ed.typeParams.empty()) {
                     checker_.registerGenericEnum(origName, &ed);
                     modScope->genericEnums[origName] = &ed;
                     if (ed.isPublic) {
                         modScope->exportedGenericEnums[origName] = &ed;
                     }
-                    continue; // Skip forward-declaration of unmonomorphized generic enum
+                    continue;
                 }
                 std::string canonicalName = modScope->isMainModule ? origName : (modScope->mangledPrefix + origName);
                 ed.name = canonicalName;
 
-                std::vector<EnumVariantType> variants;
-                for (int32_t i = 0; i < static_cast<int32_t>(ed.variants.size()); ++i) {
-                    const auto& v = ed.variants[i];
-                    std::vector<const Type*> payloadTys;
-                    for (const auto& pTyNode : v.payloadTypes) {
-                        payloadTys.push_back(checker_.resolveType(*pTyNode));
-                    }
-                    variants.push_back(EnumVariantType{v.name, i, std::move(payloadTys)});
-                }
-                auto enumTy = tc_.getEnum(canonicalName, std::move(variants));
+                // Forward-declare empty variants first; full payload layout computed in topological Pass 3
+                auto enumTy = tc_.getEnum(canonicalName, {});
                 modScope->types[origName] = enumTy;
                 if (ed.isPublic) {
                     modScope->exportedTypes[origName] = enumTy;
+                }
+                concreteEnums[canonicalName] = { &ed, modScope };
+                recordAndEnumOrder.push_back(canonicalName);
+            }
+        }
+    }
+
+    // Pass 1.5: Process trait impl blocks using canonical mangled target names & validate signatures
+    for (const auto& mod : modules) {
+        if (!mod || !mod->ast) continue;
+        auto* modScope = moduleScopes_[mod->id.logicalName].get();
+        for (auto& decl : mod->ast->decls) {
+            if (decl->kind != DeclKind::Impl || skippedDecls.count(decl.get())) continue;
+            auto& id = static_cast<ImplDecl&>(*decl);
+            auto tr = checker_.findTrait(id.traitName);
+            if (!tr) {
+                diag_.report(id.loc, Severity::Error, "unknown trait '" + id.traitName + "' in impl block");
+                continue;
+            }
+            if (!id.typeParams.empty()) {
+                diag_.report(id.loc, Severity::Error, "generic impl blocks are not yet supported");
+                continue;
+            }
+            checker_.setCurrentModuleScope(modScope);
+            const Type* targetTy = id.targetType ? checker_.resolveType(*id.targetType) : nullptr;
+            if (!targetTy || !targetTy->isRecord()) {
+                diag_.report(id.loc, Severity::Error, "impl target must be a named record type");
+                continue;
+            }
+            std::string canonicalTarget = targetTy->structName;
+            checker_.registerTraitImpl(canonicalTarget, id.traitName);
+
+            auto structIt = concreteStructs.find(canonicalTarget);
+            StructDecl* targetSd = (structIt != concreteStructs.end()) ? structIt->second.first : nullptr;
+            ModuleScope* traitScope = traitModules.count(id.traitName) ? traitModules[id.traitName] : modScope;
+
+            // Validate implemented methods' signatures against TraitMethod definitions
+            for (const auto& im : id.methods) {
+                const TraitMethod* matchingTm = nullptr;
+                for (const auto& tm : tr->methods) {
+                    if (tm.name == im.name) { matchingTm = &tm; break; }
+                }
+                if (!matchingTm) continue;
+                if (im.params.size() != matchingTm->params.size()) {
+                    diag_.report(im.loc, Severity::Error,
+                        "method '" + im.name + "' in impl of trait '" + id.traitName + "' for '" +
+                        canonicalTarget + "' has " + std::to_string(im.params.size()) +
+                        " parameters, expected " + std::to_string(matchingTm->params.size()));
+                    continue;
+                }
+                checker_.setCurrentModuleScope(modScope);
+                const Type* imRet = im.returnType ? checker_.resolveType(*im.returnType) : tc_.getVoid();
+                checker_.setCurrentModuleScope(traitScope);
+                const Type* tmRet = matchingTm->returnType ? checker_.resolveType(*matchingTm->returnType) : tc_.getVoid();
+                if (imRet && tmRet && *imRet != *tmRet) {
+                    diag_.report(im.loc, Severity::Error,
+                        "method '" + im.name + "' return type '" + imRet->toString() +
+                        "' does not match trait method return type '" + tmRet->toString() + "'");
+                }
+                for (size_t pi = 0; pi < im.params.size(); ++pi) {
+                    checker_.setCurrentModuleScope(modScope);
+                    const Type* imParam = im.params[pi].type ? checker_.resolveType(*im.params[pi].type) : tc_.getVoid();
+                    if (im.params[pi].isArray) imParam = tc_.getArrayView(imParam, im.params[pi].isConst);
+                    checker_.setCurrentModuleScope(traitScope);
+                    const Type* tmParam = matchingTm->params[pi].type ? checker_.resolveType(*matchingTm->params[pi].type) : tc_.getVoid();
+                    if (matchingTm->params[pi].isArray) tmParam = tc_.getArrayView(tmParam, matchingTm->params[pi].isConst);
+                    if (imParam && tmParam && *imParam != *tmParam) {
+                        diag_.report(im.params[pi].loc, Severity::Error,
+                            "parameter " + std::to_string(pi + 1) + " of method '" + im.name +
+                            "' has type '" + imParam->toString() + "', expected '" + tmParam->toString() + "'");
+                    }
+                }
+            }
+
+            auto cloneTraitParams = [](const std::vector<ParamDecl>& src) {
+                std::vector<ParamDecl> cloned;
+                for (const auto& p : src) {
+                    auto pTy = Monomorphizer::substituteType(p.type.get(), {});
+                    auto pSz = Monomorphizer::substituteExpr(p.arraySize.get(), {});
+                    auto pDef = p.defaultValue ? Monomorphizer::substituteExpr(p.defaultValue.get(), {}) : nullptr;
+                    cloned.push_back(ParamDecl{
+                        std::move(pTy), p.name, p.isConst, p.isArray, std::move(pSz), p.loc, std::move(pDef)
+                    });
+                }
+                return cloned;
+            };
+
+            // Verify required methods & attach default trait bodies where omitted
+            for (const auto& tm : tr->methods) {
+                bool foundInImpl = false;
+                for (const auto& im : id.methods) {
+                    if (im.name == tm.name) { foundInImpl = true; break; }
+                }
+                if (!foundInImpl) {
+                    if (tm.defaultBody) {
+                        if (targetSd) {
+                            bool alreadyHas = false;
+                            for (const auto& sm : targetSd->methods) {
+                                if (sm.name == tm.name) { alreadyHas = true; break; }
+                            }
+                            if (!alreadyHas) {
+                                auto clonedRet = Monomorphizer::substituteType(tm.returnType.get(), {});
+                                auto clonedParams = cloneTraitParams(tm.params);
+                                auto clonedBody = std::unique_ptr<BlockStmt>(
+                                    static_cast<BlockStmt*>(Monomorphizer::substituteStmt(tm.defaultBody.get(), {}).release()));
+                                MethodDecl md{
+                                    std::move(clonedRet), tm.name, std::move(clonedParams), std::move(clonedBody),
+                                    false, false, false, false, false, AccessSpecifier::Public, tm.loc
+                                };
+                                targetSd->methods.push_back(std::move(md));
+                            }
+                        }
+                    } else {
+                        diag_.report(id.loc, Severity::Error,
+                            "type '" + canonicalTarget + "' does not implement required method '" +
+                            tm.name + "' of trait '" + id.traitName + "'");
+                    }
+                }
+            }
+
+            // Attach methods from impl to target struct declaration
+            if (targetSd) {
+                for (const auto& im : id.methods) {
+                    bool alreadyHas = false;
+                    for (const auto& sm : targetSd->methods) {
+                        if (sm.name == im.name) { alreadyHas = true; break; }
+                    }
+                    if (!alreadyHas) {
+                        auto clonedRet = Monomorphizer::substituteType(im.returnType.get(), {});
+                        auto clonedParams = cloneTraitParams(im.params);
+                        std::unique_ptr<BlockStmt> clonedBody;
+                        if (im.body) {
+                            clonedBody = std::unique_ptr<BlockStmt>(
+                                static_cast<BlockStmt*>(Monomorphizer::substituteStmt(im.body.get(), {}).release()));
+                        }
+                        MethodDecl md{
+                            std::move(clonedRet), im.name, std::move(clonedParams), std::move(clonedBody),
+                            im.isConst, im.isVirtual, im.isOverride, im.isPureVirtual, im.isOperator, im.access, im.loc
+                        };
+                        md.isAsync = im.isAsync;
+                        targetSd->methods.push_back(std::move(md));
+                    }
                 }
             }
         }
     }
 
-    // 4. Pass 2: Base class hierarchy & inheritance cycle detection
+    // Pass 1.8: Pre-populate scalar ConstDecl symbols in ModuleScopes so fixed-size arrays
+    // inside StructDecl/GlobalVarDecl can reference constants declared in the same or imported module.
+    for (int iter = 0; iter < 2; ++iter) {
+        for (const auto& mod : modules) {
+            if (!mod || !mod->ast) continue;
+            auto* modScope = moduleScopes_[mod->id.logicalName].get();
+            checker_.setCurrentModuleScope(modScope);
+            for (auto& decl : mod->ast->decls) {
+                if (decl->kind != DeclKind::Const || skippedDecls.count(decl.get())) continue;
+                auto& cd = static_cast<ConstDecl&>(*decl);
+                if (!cd.value) continue;
+                auto eval = checker_.evalIntConstExpr(*cd.value);
+                if (eval.isConst && !eval.divByZero && !eval.overflow) {
+                    modScope->symbols[cd.name].name = cd.name;
+                    modScope->symbols[cd.name].isConst = true;
+                    modScope->symbols[cd.name].constIntValue = eval.value;
+                    if (cd.isPublic) {
+                        modScope->exportedSymbols[cd.name] = modScope->symbols[cd.name];
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: Base class hierarchy & inheritance cycle detection
     for (const auto& mod : modules) {
+        if (!mod || !mod->ast) continue;
         auto* modScope = moduleScopes_[mod->id.logicalName].get();
         checker_.setCurrentModuleScope(modScope);
         for (auto& decl : mod->ast->decls) {
-            if (decl->kind == DeclKind::Struct) {
+            if (decl->kind == DeclKind::Struct && !skippedDecls.count(decl.get())) {
                 auto& sd = static_cast<StructDecl&>(*decl);
-                if (!sd.typeParams.empty()) continue; // Skip unmonomorphized template
+                if (!sd.typeParams.empty()) continue;
                 if (!sd.baseClasses.empty()) {
                     const auto& baseName = sd.baseClasses[0].name;
                     auto baseTy = checker_.resolveNamedType(baseName, sd.baseClasses[0].loc);
@@ -338,7 +460,6 @@ bool Sema::analyzeModules(const std::vector<std::shared_ptr<driver::Module>>& mo
                         diag_.report(sd.baseClasses[0].loc, Severity::Error,
                                      "base class '" + baseName + "' not found");
                     } else {
-                        // Check for inheritance cycles
                         bool hasCycle = false;
                         const Type* cur = baseTy;
                         while (cur) {
@@ -360,220 +481,164 @@ bool Sema::analyzeModules(const std::vector<std::shared_ptr<driver::Module>>& mo
         }
     }
 
-    // 5. Pass 3: Field types, ABI layouts, methods, constructors, destructors
+    // Pass 3: Mutual struct/enum by-value cycle detection & topological ordering
+    std::unordered_map<std::string, int> visitState; // 0=White, 1=Gray, 2=Black
+    std::unordered_set<std::string> cyclicNodes;
+    std::vector<std::string> topoOrder;
+
+    auto collectNodeDeps = [&](const std::string& nodeName) -> std::vector<std::string> {
+        std::vector<std::string> deps;
+        auto sit = concreteStructs.find(nodeName);
+        if (sit != concreteStructs.end()) {
+            StructDecl* sd = sit->second.first;
+            ModuleScope* ms = sit->second.second;
+            auto thisTy = tc_.findRecord(nodeName);
+            if (thisTy && thisTy->baseClass) {
+                deps.push_back(thisTy->baseClass->structName);
+            }
+            for (const auto& f : sd->fields) {
+                checker_.collectByValueRecordDeps(f.type.get(), ms, deps);
+            }
+            return deps;
+        }
+        auto eit = concreteEnums.find(nodeName);
+        if (eit != concreteEnums.end()) {
+            EnumDecl* ed = eit->second.first;
+            ModuleScope* ms = eit->second.second;
+            for (const auto& v : ed->variants) {
+                for (const auto& pTyNode : v.payloadTypes) {
+                    checker_.collectByValueRecordDeps(pTyNode.get(), ms, deps);
+                }
+            }
+        }
+        return deps;
+    };
+
+    auto reportCycleLoc = [&](const std::string& nodeName) -> SourceLocation {
+        auto sit = concreteStructs.find(nodeName);
+        if (sit != concreteStructs.end()) return sit->second.first->loc;
+        auto eit = concreteEnums.find(nodeName);
+        if (eit != concreteEnums.end()) return eit->second.first->loc;
+        return SourceLocation{};
+    };
+
+    auto dfsTopo = [&](auto& self, const std::string& name) -> void {
+        int& state = visitState[name];
+        if (state == 2) return;
+        if (state == 1) {
+            if (!cyclicNodes.count(name)) {
+                cyclicNodes.insert(name);
+                diag_.report(reportCycleLoc(name), Severity::Error,
+                             "recursive struct definition: by-value containment cycle involving '" + name + "'");
+            }
+            return;
+        }
+        state = 1; // Gray
+        for (const auto& dep : collectNodeDeps(name)) {
+            if (concreteStructs.count(dep) || concreteEnums.count(dep)) {
+                self(self, dep);
+            }
+        }
+        state = 2; // Black
+        topoOrder.push_back(name);
+    };
+
+    for (const auto& name : recordAndEnumOrder) {
+        if (visitState[name] == 0) {
+            dfsTopo(dfsTopo, name);
+        }
+    }
+
+    // Finalize structs and enums in topological dependency order (base/field types before containers)
+    for (const auto& name : topoOrder) {
+        auto sit = concreteStructs.find(name);
+        if (sit != concreteStructs.end()) {
+            StructDecl* sd = sit->second.first;
+            ModuleScope* ms = sit->second.second;
+            checker_.setCurrentModuleScope(ms);
+            checker_.finalizeRecordType(*sd);
+            continue;
+        }
+        auto eit = concreteEnums.find(name);
+        if (eit != concreteEnums.end()) {
+            EnumDecl* ed = eit->second.first;
+            ModuleScope* ms = eit->second.second;
+            checker_.setCurrentModuleScope(ms);
+            std::vector<EnumVariantType> variants;
+            std::unordered_set<std::string> seenVariants;
+            for (int32_t i = 0; i < static_cast<int32_t>(ed->variants.size()); ++i) {
+                const auto& v = ed->variants[i];
+                if (!seenVariants.insert(v.name).second) {
+                    diag_.report(v.loc, Severity::Error,
+                                 "duplicate variant '" + v.name + "' in enum '" + ed->name + "'");
+                }
+                std::vector<const Type*> payloadTys;
+                for (const auto& pTyNode : v.payloadTypes) {
+                    auto pTy = checker_.resolveType(*pTyNode);
+                    if (pTy && pTy->isVoid()) {
+                        diag_.report(pTyNode->loc, Severity::Error,
+                                     "enum variant '" + v.name + "' payload cannot be of type 'void'");
+                    }
+                    payloadTys.push_back(pTy);
+                }
+                variants.push_back(EnumVariantType{v.name, i, std::move(payloadTys)});
+            }
+            tc_.getEnum(ed->name, std::move(variants));
+        }
+    }
+
+    // Clear Pass 1.8 temporary const entries so Pass 4 validates duplicates cleanly while
+    // retaining pre-evaluated const values inside ConstDecl processing.
     for (const auto& mod : modules) {
+        if (!mod || !mod->ast) continue;
         auto* modScope = moduleScopes_[mod->id.logicalName].get();
-        checker_.setCurrentModuleScope(modScope);
         for (auto& decl : mod->ast->decls) {
-            if (decl->kind == DeclKind::Struct) {
-                auto& sd = static_cast<StructDecl&>(*decl);
-                checker_.checkStructCAbi(sd);
-                if (!sd.typeParams.empty()) continue; // Skip unmonomorphized template
-                auto thisTy = const_cast<Type*>(tc_.findRecord(sd.name));
-                if (!thisTy) continue;
-                std::vector<StructFieldType> fieldTypes;
-
-                // Prepend base class fields (single inheritance layout)
-                if (thisTy->baseClass) {
-                    for (const auto& bf : thisTy->baseClass->structFields) {
-                        fieldTypes.push_back(bf);
-                    }
-                }
-
-                for (auto& f : sd.fields) {
-                    auto fTy = checker_.resolveType(*f.type);
-                    if (fTy && fTy->isVoid()) {
-                        diag_.report(f.loc, Severity::Error,
-                                     "field '" + f.name + "' cannot be of type 'void'");
-                    }
-                    if (fTy->isRecord() && fTy->structName == sd.name) {
-                        diag_.report(f.loc, Severity::Error,
-                                     "recursive struct definition: struct '" + sd.name +
-                                     "' cannot contain itself by value");
-                    }
-                    fieldTypes.push_back(StructFieldType{
-                        .name = f.name,
-                        .type = fTy,
-                        .isConst = f.isConst,
-                        .access = static_cast<int>(f.access),
-                    });
-                }
-
-                // Determine polymorphism
-                bool poly = (thisTy && thisTy->baseClass && thisTy->baseClass->isPolymorphic);
-                if (sd.destructor && sd.destructor->isVirtual) poly = true;
-                for (const auto& m : sd.methods) {
-                    if (m.isVirtual || m.isOverride) poly = true;
-                }
-                if (thisTy) thisTy->isPolymorphic = poly;
-
-                if (poly && (!thisTy->baseClass || !thisTy->baseClass->isPolymorphic)) {
-                    StructFieldType vptr;
-                    vptr.name = "_vptr";
-                    vptr.type = tc_.getReference(tc_.getI8());
-                    vptr.offset = 0;
-                    vptr.size = 8;
-                    vptr.alignment = 8;
-                    vptr.isConst = false;
-                    vptr.isCold = false;
-                    vptr.access = 0;
-                    fieldTypes.insert(fieldTypes.begin(), vptr);
-                }
-
-                tc_.getClass(sd.name, std::move(fieldTypes), static_cast<int>(sd.layout),
-                             sd.baseClasses.empty() ? "" : sd.baseClasses[0].name,
-                             sd.isClass, sd.isInterface);
-
-                int nextVtableSlot = 0;
-                if (thisTy->baseClass) {
-                    thisTy->vtable = thisTy->baseClass->vtable;
-                    nextVtableSlot = static_cast<int>(thisTy->vtable.size());
-                }
-
-                std::unordered_map<std::string, bool> pureVirtuals;
-                if (thisTy->baseClass) {
-                    for (const auto& bm : thisTy->baseClass->methods) {
-                        if (bm.isPureVirtual) {
-                            pureVirtuals[bm.name] = true;
-                        }
-                    }
-                }
-
-                for (auto& m : sd.methods) {
-                    auto retTy = checker_.resolveType(*m.returnType);
-                    if (retTy && retTy->hasResourceOwningClass()) {
-                        diag_.report(m.loc, Severity::Error,
-                                     "cannot return resource-owning class '" +
-                                     retTy->structName +
-                                     "' by value; return/move semantics are not supported in this release");
-                    }
-                    std::vector<const Type*> paramTypes;
-                    std::vector<std::string> paramNames;
-                    std::vector<const ast::Expr*> defaultArgs;
-                    bool seenDefault = false;
-                    for (auto& p : m.params) {
-                        auto pTy = checker_.resolveType(*p.type);
-                        if (p.isArray) pTy = tc_.getArrayView(pTy, p.isConst);
-                        if (pTy && pTy->hasResourceOwningClass()) {
-                            diag_.report(p.loc, Severity::Error,
-                                         "cannot pass resource-owning class '" +
-                                         pTy->structName + "' by value; pass by reference instead");
-                        }
-                        if (p.defaultValue) {
-                            seenDefault = true;
-                            defaultArgs.push_back(p.defaultValue.get());
-                        } else {
-                            if (seenDefault) {
-                                diag_.report(p.loc, Severity::Error,
-                                    "parameter without default argument cannot follow parameter with default argument");
-                            }
-                            defaultArgs.push_back(nullptr);
-                        }
-                        paramTypes.push_back(pTy);
-                        paramNames.push_back(p.name);
-                    }
-
-                    int vSlot = -1;
-                    bool isVirt = m.isVirtual;
-
-                    const MethodType* baseMethod = thisTy->baseClass ? thisTy->baseClass->findMethod(m.name) : nullptr;
-                    if (m.isOverride) {
-                        if (!baseMethod || !baseMethod->isVirtual) {
-                            diag_.report(m.loc, Severity::Error,
-                                         "method '" + m.name + "' marked 'override' does not override any virtual base class method");
-                        } else {
-                            isVirt = true;
-                            vSlot = baseMethod->vtableSlot;
-                            pureVirtuals.erase(m.name);
-                        }
-                    } else if (baseMethod && baseMethod->isVirtual) {
-                        isVirt = true;
-                        vSlot = baseMethod->vtableSlot;
-                        pureVirtuals.erase(m.name);
-                    } else if (isVirt) {
-                        vSlot = nextVtableSlot++;
-                    }
-
-                    if (m.isPureVirtual) {
-                        pureVirtuals[m.name] = true;
-                        thisTy->isAbstract = true;
-                    }
-
-                    if (isVirt && vSlot >= 0) {
-                        if (vSlot >= static_cast<int>(thisTy->vtable.size())) {
-                            thisTy->vtable.resize(vSlot + 1);
-                        }
-                        thisTy->vtable[vSlot] = m.isPureVirtual ? "" : mangleMethodName(sd.name, m.name, m.params.size());
-                    }
-
-                    thisTy->methods.push_back(MethodType{
-                        .name = m.name,
-                        .definingClass = sd.name,
-                        .returnType = retTy,
-                        .paramTypes = std::move(paramTypes),
-                        .paramNames = std::move(paramNames),
-                        .defaultArgs = std::move(defaultArgs),
-                        .isConst = m.isConst,
-                        .isVirtual = isVirt,
-                        .isOverride = m.isOverride,
-                        .isPureVirtual = m.isPureVirtual,
-                        .isAsync = m.isAsync,
-                        .vtableSlot = vSlot,
-                        .access = static_cast<int>(m.access),
-                    });
-                }
-
-                if (!pureVirtuals.empty()) {
-                    thisTy->isAbstract = true;
-                }
-
-                for (auto& c : sd.constructors) {
-                    std::vector<const Type*> cParamTypes;
-                    std::vector<std::string> cParamNames;
-                    for (auto& p : c.params) {
-                        auto pTy = checker_.resolveType(*p.type);
-                        if (p.isArray) pTy = tc_.getArrayView(pTy);
-                        if (pTy && pTy->hasResourceOwningClass()) {
-                            diag_.report(p.loc, Severity::Error,
-                                         "cannot pass resource-owning class '" +
-                                         pTy->structName + "' by value; pass by reference instead");
-                        }
-                        cParamTypes.push_back(pTy);
-                        cParamNames.push_back(p.name);
-                    }
-                    thisTy->constructors.push_back(ConstructorType{
-                        .paramTypes = std::move(cParamTypes),
-                        .paramNames = std::move(cParamNames),
-                        .access = static_cast<int>(c.access),
-                    });
-                }
-
-                if (sd.destructor) {
-                    thisTy->destructor = std::make_unique<DestructorType>(DestructorType{
-                        .isVirtual = sd.destructor->isVirtual,
-                        .access = static_cast<int>(sd.destructor->access),
-                    });
-                }
+            if (decl->kind == DeclKind::Const && !skippedDecls.count(decl.get())) {
+                auto& cd = static_cast<ConstDecl&>(*decl);
+                modScope->symbols.erase(cd.name);
+                modScope->exportedSymbols.erase(cd.name);
             }
         }
     }
 
-    // 6. Pass 4: Functions and constants
+    // Pass 4: Functions, constants, and global variables
+    struct PendingGlobalConst { ConstDecl* decl; ModuleScope* scope; };
+    struct PendingGlobalVar { GlobalVarDecl* decl; ModuleScope* scope; };
+    std::vector<PendingGlobalConst> pendingConsts;
+    std::vector<PendingGlobalVar> pendingGlobals;
+
     for (const auto& mod : modules) {
+        if (!mod || !mod->ast) continue;
         auto* modScope = moduleScopes_[mod->id.logicalName].get();
         checker_.setCurrentModuleScope(modScope);
         for (auto& decl : mod->ast->decls) {
+            if (skippedDecls.count(decl.get())) continue;
             if (decl->kind == DeclKind::Function) {
                 auto& fn = static_cast<FunctionDecl&>(*decl);
                 checker_.checkFunctionCAbi(fn);
                 std::string origName = fn.name;
                 if (!fn.typeParams.empty()) {
+                    if (modScope->genericFunctions.count(origName) || modScope->symbols.count(origName)) {
+                        diag_.report(fn.loc, Severity::Error, "redefinition of function '" + origName + "'");
+                        skippedDecls.insert(decl.get());
+                        continue;
+                    }
                     checker_.registerGenericFunction(origName, &fn);
                     modScope->genericFunctions[origName] = &fn;
                     if (fn.isPublic) {
                         modScope->exportedGenericFunctions[origName] = &fn;
                     }
-                    continue; // Skip forward-declaration of unmonomorphized generic function template
+                    continue;
+                }
+                if (modScope->symbols.count(origName) || modScope->genericFunctions.count(origName)) {
+                    const auto& existingSym = modScope->symbols[origName];
+                    // Allow harmless duplicate extern forward prototype only if existing is extern too
+                    bool allowDuplicateExtern = (!fn.body && existingSym.isFunction);
+                    if (!allowDuplicateExtern) {
+                        diag_.report(fn.loc, Severity::Error, "redefinition of function '" + origName + "'");
+                        skippedDecls.insert(decl.get());
+                        continue;
+                    }
                 }
                 auto retTy = checker_.resolveType(*fn.returnType);
                 if (retTy && retTy->hasResourceOwningClass()) {
@@ -650,12 +715,21 @@ bool Sema::analyzeModules(const std::vector<std::shared_ptr<driver::Module>>& mo
                 checker_.registerGlobalFunction(origName, fnTy);
             } else if (decl->kind == DeclKind::Const) {
                 auto& cd = static_cast<ConstDecl&>(*decl);
-                auto ty = checker_.resolveType(*cd.type);
                 std::string origName = cd.name;
+                if (modScope->symbols.count(origName) || modScope->genericFunctions.count(origName)) {
+                    diag_.report(cd.loc, Severity::Error, "redefinition of constant '" + origName + "'");
+                    skippedDecls.insert(decl.get());
+                    continue;
+                }
+                auto ty = checker_.resolveType(*cd.type);
+                if (ty && ty->isVoid()) {
+                    diag_.report(cd.loc, Severity::Error, "constant '" + origName + "' cannot be of type 'void'");
+                }
                 std::string mangledName = modScope->isMainModule
                     ? origName
                     : (modScope->mangledPrefix + origName);
                 cd.name = mangledName;
+                std::optional<int64_t> evalVal;
                 if (cd.value) {
                     auto eval = checker_.evalIntConstExpr(*cd.value);
                     if (eval.divByZero) {
@@ -665,7 +739,10 @@ bool Sema::analyzeModules(const std::vector<std::shared_ptr<driver::Module>>& mo
                         diag_.report(cd.loc, Severity::Error,
                                      "integer overflow in constant expression for '" + origName + "'");
                     } else if (eval.isConst) {
-                        checker_.setConstValue(origName, eval.value);
+                        evalVal = eval.value;
+                        if (modScope->isMainModule) {
+                            checker_.setConstValue(origName, eval.value);
+                        }
                         checker_.setConstValue(mangledName, eval.value);
                     }
                 }
@@ -680,6 +757,7 @@ bool Sema::analyzeModules(const std::vector<std::shared_ptr<driver::Module>>& mo
                     .isPublic = cd.isPublic,
                     .regionId = 0,
                     .provenance = cProv,
+                    .constIntValue = evalVal,
                     .loc = cd.loc,
                 };
                 modScope->symbols[origName] = sym;
@@ -689,24 +767,38 @@ bool Sema::analyzeModules(const std::vector<std::shared_ptr<driver::Module>>& mo
                 }
                 checker_.setVarProvenance(origName, cProv);
                 checker_.setVarProvenance(mangledName, cProv);
+                pendingConsts.push_back({ &cd, modScope });
             } else if (decl->kind == DeclKind::Var) {
                 auto& gv = static_cast<GlobalVarDecl&>(*decl);
+                std::string origName = gv.name;
+                if (modScope->symbols.count(origName) || modScope->genericFunctions.count(origName)) {
+                    diag_.report(gv.loc, Severity::Error, "redefinition of variable '" + origName + "'");
+                    skippedDecls.insert(decl.get());
+                    continue;
+                }
                 auto elemTy = checker_.resolveType(*gv.type);
+                if (elemTy && elemTy->isVoid()) {
+                    diag_.report(gv.loc, Severity::Error, "variable '" + origName + "' cannot be of type 'void'");
+                }
                 const Type* varTy = elemTy;
                 if (gv.isArray) {
                     if (gv.arraySize) {
                         auto eval = checker_.evalIntConstExpr(*gv.arraySize);
-                        if (eval.isConst && !eval.overflow && eval.value >= 0) {
+                        if (eval.isConst && !eval.overflow && !eval.divByZero && eval.value >= 0) {
                             gv.evaluatedArraySize = eval.value;
-                            varTy = tc_.getArray(elemTy, eval.value);
+                            varTy = tc_.getArray(elemTy, eval.value, gv.isConst);
                         } else {
-                            varTy = tc_.getArray(elemTy, 0);
+                            if (eval.divByZero || eval.overflow) {
+                                diag_.report(gv.loc, Severity::Error, "invalid array size constant expression for '" + origName + "'");
+                            } else {
+                                diag_.report(gv.loc, Severity::Error, "global array '" + origName + "' size must be a non-negative constant expression");
+                            }
+                            varTy = tc_.getArray(elemTy, 0, gv.isConst);
                         }
                     } else {
                         varTy = tc_.getArrayView(elemTy, gv.isConst);
                     }
                 }
-                std::string origName = gv.name;
                 std::string mangledName = modScope->isMainModule ? origName : (modScope->mangledPrefix + origName);
                 gv.name = mangledName;
 
@@ -729,6 +821,7 @@ bool Sema::analyzeModules(const std::vector<std::shared_ptr<driver::Module>>& mo
                 }
                 checker_.setVarProvenance(origName, gProv);
                 checker_.setVarProvenance(mangledName, gProv);
+                pendingGlobals.push_back({ &gv, modScope });
 
                 MemoryReportEntry rep;
                 rep.name = origName;
@@ -754,18 +847,29 @@ bool Sema::analyzeModules(const std::vector<std::shared_ptr<driver::Module>>& mo
         checker_.flushMonomorphizedDecls(*entryMod->ast);
     }
 
-    // 7. Check function bodies for each module
+    // 7. Check global constant/variable initializers & function bodies for each module
     for (const auto& mod : modules) {
+        if (!mod || !mod->ast) continue;
         auto* modScope = moduleScopes_[mod->id.logicalName].get();
         checker_.setCurrentModuleScope(modScope);
 
-        // Reset and populate global symbol scope with mod's symbols
         while (syms_.depth() > 0) syms_.popScope();
         syms_.pushScope();
         for (const auto& [name, sym] : modScope->symbols) {
             syms_.declare(name, sym);
             if (!sym.mangledName.empty() && sym.mangledName != name) {
                 syms_.declare(sym.mangledName, sym);
+            }
+        }
+
+        for (auto& pc : pendingConsts) {
+            if (pc.scope == modScope) {
+                checker_.checkGlobalConstDecl(*pc.decl, modScope);
+            }
+        }
+        for (auto& pg : pendingGlobals) {
+            if (pg.scope == modScope) {
+                checker_.checkGlobalVarDecl(*pg.decl, modScope);
             }
         }
 
@@ -780,388 +884,6 @@ bool Sema::analyzeModules(const std::vector<std::shared_ptr<driver::Module>>& mo
     validateMain(*entryMod->ast);
 
     return !diag_.hasErrors();
-}
-
-void Sema::registerTopDecls(ast::Program& prog) {
-    // Pass 1: Forward-declare all struct, class, and interface types in TypeContext
-    for (auto& decl : prog.decls) {
-        if (decl->kind == DeclKind::Struct) {
-            auto& sd = static_cast<StructDecl&>(*decl);
-            tc_.getClass(sd.name, {}, static_cast<int>(sd.layout),
-                         sd.baseClasses.empty() ? "" : sd.baseClasses[0].name,
-                         sd.isClass, sd.isInterface);
-        } else if (decl->kind == DeclKind::Enum) {
-            auto& ed = static_cast<EnumDecl&>(*decl);
-            std::vector<EnumVariantType> variants;
-            for (int32_t i = 0; i < static_cast<int32_t>(ed.variants.size()); ++i) {
-                const auto& v = ed.variants[i];
-                std::vector<const Type*> payloadTys;
-                for (const auto& pTyNode : v.payloadTypes) {
-                    payloadTys.push_back(checker_.resolveType(*pTyNode));
-                }
-                variants.push_back(EnumVariantType{v.name, i, std::move(payloadTys)});
-            }
-            tc_.getEnum(ed.name, std::move(variants));
-        }
-    }
-
-    // Pass 2: Base class hierarchy & inheritance cycle detection
-    for (auto& decl : prog.decls) {
-        if (decl->kind == DeclKind::Struct) {
-            auto& sd = static_cast<StructDecl&>(*decl);
-            if (!sd.baseClasses.empty()) {
-                const auto& baseName = sd.baseClasses[0].name;
-                auto baseTy = tc_.findRecord(baseName);
-                if (!baseTy) {
-                    diag_.report(sd.baseClasses[0].loc, Severity::Error,
-                                 "base class '" + baseName + "' not found");
-                } else {
-                    // Check for inheritance cycles
-                    bool hasCycle = false;
-                    const Type* cur = baseTy;
-                    while (cur) {
-                        if (cur->structName == sd.name) {
-                            diag_.report(sd.baseClasses[0].loc, Severity::Error,
-                                         "inheritance cycle detected involving '" + sd.name + "'");
-                            hasCycle = true;
-                            break;
-                        }
-                        cur = cur->baseClass;
-                    }
-                    if (!hasCycle) {
-                        auto thisTy = const_cast<Type*>(tc_.findRecord(sd.name));
-                        if (thisTy) thisTy->baseClass = baseTy;
-                    }
-                }
-            }
-        }
-    }
-
-    // Pass 3: Resolve struct field types and compute ABI layout (inheriting base fields)
-    for (auto& decl : prog.decls) {
-        if (decl->kind == DeclKind::Struct) {
-            auto& sd = static_cast<StructDecl&>(*decl);
-            checker_.checkStructCAbi(sd);
-            auto thisTy = const_cast<Type*>(tc_.findRecord(sd.name));
-            std::vector<StructFieldType> fieldTypes;
-
-            // Prepend base class fields (single inheritance layout)
-            if (thisTy && thisTy->baseClass) {
-                for (const auto& bf : thisTy->baseClass->structFields) {
-                    fieldTypes.push_back(bf);
-                }
-            }
-
-            for (auto& f : sd.fields) {
-                auto fTy = checker_.resolveType(*f.type);
-                if (fTy && fTy->isVoid()) {
-                    diag_.report(f.loc, Severity::Error,
-                                 "field '" + f.name + "' cannot be of type 'void'");
-                }
-                if (fTy->isRecord() && fTy->structName == sd.name) {
-                    diag_.report(f.loc, Severity::Error,
-                                 "recursive struct definition: struct '" + sd.name +
-                                 "' cannot contain itself by value");
-                }
-                fieldTypes.push_back(StructFieldType{
-                    .name = f.name,
-                    .type = fTy,
-                    .offset = 0,
-                    .size = 0,
-                    .alignment = 1,
-                    .isConst = f.isConst,
-                    .isCold = f.isCold,
-                    .access = static_cast<int>(f.access),
-                });
-            }
-
-            // Determine polymorphism
-            bool poly = (thisTy && thisTy->baseClass && thisTy->baseClass->isPolymorphic);
-            if (sd.destructor && sd.destructor->isVirtual) poly = true;
-            for (const auto& m : sd.methods) {
-                if (m.isVirtual || m.isOverride) poly = true;
-            }
-            if (thisTy) thisTy->isPolymorphic = poly;
-
-            if (poly && (!thisTy->baseClass || !thisTy->baseClass->isPolymorphic)) {
-                StructFieldType vptr;
-                vptr.name = "_vptr";
-                vptr.type = tc_.getReference(tc_.getI8());
-                vptr.offset = 0;
-                vptr.size = 8;
-                vptr.alignment = 8;
-                vptr.isConst = false;
-                vptr.isCold = false;
-                vptr.access = 0;
-                fieldTypes.insert(fieldTypes.begin(), vptr);
-            }
-
-            tc_.getClass(sd.name, std::move(fieldTypes), static_cast<int>(sd.layout),
-                         sd.baseClasses.empty() ? "" : sd.baseClasses[0].name,
-                         sd.isClass, sd.isInterface);
-        }
-    }
-
-    // Pass 4: Register member methods, constructors, and destructors
-    for (auto& decl : prog.decls) {
-        if (decl->kind == DeclKind::Struct) {
-            auto& sd = static_cast<StructDecl&>(*decl);
-            auto thisTy = const_cast<Type*>(tc_.findRecord(sd.name));
-            if (!thisTy) continue;
-
-            int nextVtableSlot = 0;
-            if (thisTy->baseClass) {
-                thisTy->vtable = thisTy->baseClass->vtable;
-                for (const auto& bm : thisTy->baseClass->methods) {
-                    if (bm.vtableSlot >= nextVtableSlot) {
-                        nextVtableSlot = bm.vtableSlot + 1;
-                    }
-                }
-            }
-
-            std::unordered_map<std::string, bool> pureVirtuals;
-            if (thisTy->baseClass) {
-                for (const auto& bm : thisTy->baseClass->methods) {
-                    if (bm.isPureVirtual) pureVirtuals[bm.name] = true;
-                }
-            }
-
-            for (auto& m : sd.methods) {
-                auto retTy = checker_.resolveType(*m.returnType);
-                std::vector<const Type*> paramTypes;
-                std::vector<std::string> paramNames;
-                std::vector<const ast::Expr*> defaultArgs;
-                bool seenDefault = false;
-                for (auto& p : m.params) {
-                    auto pTy = checker_.resolveType(*p.type);
-                    if (p.isArray) pTy = tc_.getArrayView(pTy, p.isConst);
-                    if (p.defaultValue) {
-                        seenDefault = true;
-                        defaultArgs.push_back(p.defaultValue.get());
-                    } else {
-                        if (seenDefault) {
-                            diag_.report(p.loc, Severity::Error,
-                                "parameter without default argument cannot follow parameter with default argument");
-                        }
-                        defaultArgs.push_back(nullptr);
-                    }
-                    paramTypes.push_back(pTy);
-                    paramNames.push_back(p.name);
-                }
-
-                int vSlot = -1;
-                bool isVirt = m.isVirtual;
-
-                const MethodType* baseMethod = thisTy->baseClass ? thisTy->baseClass->findMethod(m.name) : nullptr;
-                if (m.isOverride) {
-                    if (!baseMethod || !baseMethod->isVirtual) {
-                        diag_.report(m.loc, Severity::Error,
-                                     "method '" + m.name + "' marked 'override' does not override any virtual base class method");
-                    } else {
-                        isVirt = true;
-                        vSlot = baseMethod->vtableSlot;
-                        pureVirtuals.erase(m.name);
-                    }
-                } else if (baseMethod && baseMethod->isVirtual) {
-                    isVirt = true;
-                    vSlot = baseMethod->vtableSlot;
-                    pureVirtuals.erase(m.name);
-                } else if (isVirt) {
-                    vSlot = nextVtableSlot++;
-                }
-
-                if (m.isPureVirtual) {
-                    pureVirtuals[m.name] = true;
-                    thisTy->isAbstract = true;
-                }
-
-                if (isVirt && vSlot >= 0) {
-                    if (vSlot >= static_cast<int>(thisTy->vtable.size())) {
-                        thisTy->vtable.resize(vSlot + 1);
-                    }
-                    thisTy->vtable[vSlot] = m.isPureVirtual ? "" : mangleMethodName(sd.name, m.name, m.params.size());
-                }
-
-                thisTy->methods.push_back(MethodType{
-                    .name = m.name,
-                    .definingClass = sd.name,
-                    .returnType = retTy,
-                    .paramTypes = std::move(paramTypes),
-                    .paramNames = std::move(paramNames),
-                    .defaultArgs = std::move(defaultArgs),
-                    .isConst = m.isConst,
-                    .isVirtual = isVirt,
-                    .isOverride = m.isOverride,
-                    .isPureVirtual = m.isPureVirtual,
-                    .isAsync = m.isAsync,
-                    .vtableSlot = vSlot,
-                    .access = static_cast<int>(m.access),
-                });
-            }
-
-            if (!pureVirtuals.empty()) {
-                thisTy->isAbstract = true;
-            }
-
-            for (auto& c : sd.constructors) {
-                std::vector<const Type*> cParamTypes;
-                std::vector<std::string> cParamNames;
-                for (auto& p : c.params) {
-                    auto pTy = checker_.resolveType(*p.type);
-                    if (p.isArray) pTy = tc_.getArrayView(pTy);
-                    cParamTypes.push_back(pTy);
-                    cParamNames.push_back(p.name);
-                }
-                thisTy->constructors.push_back(ConstructorType{
-                    .paramTypes = std::move(cParamTypes),
-                    .paramNames = std::move(cParamNames),
-                    .access = static_cast<int>(c.access),
-                });
-            }
-
-            if (sd.destructor) {
-                thisTy->destructor = std::make_unique<DestructorType>(DestructorType{
-                    .isVirtual = sd.destructor->isVirtual,
-                    .access = static_cast<int>(sd.destructor->access),
-                });
-            }
-        }
-    }
-
-    // Pass 3: Register functions and constants
-    for (auto& decl : prog.decls) {
-        if (decl->kind == DeclKind::Function) {
-            auto& fn = static_cast<FunctionDecl&>(*decl);
-            checker_.checkFunctionCAbi(fn);
-            auto retTy = checker_.resolveType(*fn.returnType);
-
-            std::vector<const Type*> paramTypes;
-            std::vector<const ast::Expr*> defaultArgs;
-            bool seenDefault = false;
-            for (auto& p : fn.params) {
-                auto elemTy = checker_.resolveType(*p.type);
-                if (elemTy && elemTy->isVoid()) {
-                    diag_.report(p.loc, Severity::Error,
-                                 "parameter '" + p.name + "' cannot be of type 'void'");
-                }
-                if (p.defaultValue) {
-                    seenDefault = true;
-                    defaultArgs.push_back(p.defaultValue.get());
-                } else {
-                    if (seenDefault) {
-                        diag_.report(p.loc, Severity::Error,
-                            "parameter without default argument cannot follow parameter with default argument");
-                    }
-                    defaultArgs.push_back(nullptr);
-                }
-                if (p.isArray) {
-                    paramTypes.push_back(tc_.getArrayView(elemTy));
-                } else {
-                    paramTypes.push_back(elemTy);
-                }
-            }
-
-            auto fnTy = tc_.getFunction(retTy, std::move(paramTypes), std::move(defaultArgs));
-            checker_.registerGlobalFunction(fn.name, fnTy);
-
-            Symbol sym{
-                .name        = fn.name,
-                .type        = fnTy,
-                .isConst     = true,
-                .isFunction  = true,
-                .isParameter = false,
-                .isAsync     = fn.isAsync,
-                .loc         = fn.loc,
-            };
-
-            if (!syms_.declare(fn.name, std::move(sym))) {
-                diag_.report(fn.loc, Severity::Error,
-                             "redefinition of function '" + fn.name + "'");
-            }
-        }
-        else if (decl->kind == DeclKind::Const) {
-            auto& cd = static_cast<ConstDecl&>(*decl);
-            auto ty = checker_.resolveType(*cd.type);
-            if (cd.value) {
-                auto eval = checker_.evalIntConstExpr(*cd.value);
-                if (eval.divByZero) {
-                    diag_.report(cd.loc, Severity::Error,
-                                 "division by zero in constant expression for '" + cd.name + "'");
-                } else if (eval.overflow) {
-                    diag_.report(cd.loc, Severity::Error,
-                                 "integer overflow in constant expression for '" + cd.name + "'");
-                } else if (eval.isConst) {
-                    checker_.setConstValue(cd.name, eval.value);
-                }
-            }
-            ProvenanceSet cProv(ProvenanceKind::StaticStorage, 0, cd.name);
-            Symbol sym{
-                .name        = cd.name,
-                .type        = ty,
-                .isConst     = true,
-                .isFunction  = false,
-                .isParameter = false,
-                .regionId    = 0,
-                .provenance  = cProv,
-                .loc         = cd.loc,
-            };
-            checker_.setVarProvenance(cd.name, cProv);
-            if (!syms_.declare(cd.name, std::move(sym))) {
-                diag_.report(cd.loc, Severity::Error,
-                             "redefinition of constant '" + cd.name + "'");
-            }
-        }
-        else if (decl->kind == DeclKind::Var) {
-            auto& gv = static_cast<GlobalVarDecl&>(*decl);
-            auto elemTy = checker_.resolveType(*gv.type);
-            const Type* varTy = elemTy;
-            if (gv.isArray) {
-                if (gv.arraySize) {
-                    auto eval = checker_.evalIntConstExpr(*gv.arraySize);
-                    if (eval.isConst && !eval.overflow && eval.value >= 0) {
-                        varTy = tc_.getArray(elemTy, eval.value);
-                    } else {
-                        varTy = tc_.getArray(elemTy, 0);
-                    }
-                } else {
-                    varTy = tc_.getArrayView(elemTy, gv.isConst);
-                }
-            }
-            ProvenanceSet gProv(ProvenanceKind::StaticStorage, 0, gv.name);
-            Symbol sym{
-                .name        = gv.name,
-                .type        = varTy,
-                .isConst     = gv.isConst,
-                .isFunction  = false,
-                .isParameter = false,
-                .regionId    = 0,
-                .provenance  = gProv,
-                .loc         = gv.loc,
-            };
-            checker_.setVarProvenance(gv.name, gProv);
-            if (!syms_.declare(gv.name, std::move(sym))) {
-                diag_.report(gv.loc, Severity::Error,
-                             "redefinition of variable '" + gv.name + "'");
-            }
-
-            MemoryReportEntry rep;
-            rep.name = gv.name;
-            rep.typeName = varTy ? varTy->toString() : "unknown";
-            rep.size = varTy ? varTy->size() : 0;
-            rep.align = varTy ? varTy->alignment() : 0;
-            rep.storageClass = "Global";
-            rep.storageRegion = "-";
-            rep.lifetime = "Static";
-            rep.dtorKind = (varTy && varTy->hasNonTrivialDestructor()) ? "Direct RAII" : "None";
-            rep.hasNonTrivialDestructor = varTy ? varTy->hasNonTrivialDestructor() : false;
-            rep.requiresSidecar = false;
-            rep.containsReferencesOrViews = varTy ? varTy->canContainBorrow() : false;
-            rep.hasExternalBorrow = false;
-            rep.containsBorrows = rep.containsReferencesOrViews;
-            rep.payloadContribution = rep.size;
-            checker_.addMemoryReportEntry(std::move(rep));
-        }
-    }
 }
 
 void Sema::checkFunctionBodies(ast::Program& prog) {
@@ -1186,7 +908,7 @@ void Sema::checkFunctionBodies(ast::Program& prog) {
                 auto paramTy = fnSym.type->paramTypes[i];
 
                 ProvenanceSet pProv;
-                if (paramTy && (paramTy->isReference() || paramTy->isArrayView() || paramTy->isRecord())) {
+                if (paramTy && (paramTy->isReference() || paramTy->isArrayView() || paramTy->canContainBorrow())) {
                     pProv = ProvenanceSet(ProvenanceKind::ParameterBorrow, i, p.name);
                 }
 
@@ -1207,6 +929,16 @@ void Sema::checkFunctionBodies(ast::Program& prog) {
                 }
                 checker_.markAssigned(p.name);
                 checker_.setVarProvenance(p.name, pProv);
+                if (p.defaultValue) {
+                    auto defTy = checker_.checkExpr(*p.defaultValue);
+                    bool isNullToPtr = paramTy && paramTy->isPointer() && p.defaultValue->kind == ExprKind::IntLiteral &&
+                                       static_cast<const IntLiteralExpr&>(*p.defaultValue).value == 0;
+                    if (defTy && paramTy && !isNullToPtr && !defTy->isImplicitlyConvertibleTo(*paramTy)) {
+                        diag_.report(p.defaultValue->loc, Severity::Error,
+                                     "default argument type mismatch for parameter '" + p.name + "': expected " +
+                                     paramTy->toString() + ", got " + defTy->toString());
+                    }
+                }
             }
 
             if (fn.body) {
@@ -1291,7 +1023,7 @@ void Sema::checkFunctionBodies(ast::Program& prog) {
                     auto pTy = checker_.resolveType(*p.type);
                     if (p.isArray) pTy = tc_.getArrayView(pTy, p.isConst);
                     ProvenanceSet pProv;
-                    if (pTy && (pTy->isReference() || pTy->isArrayView() || pTy->isRecord())) {
+                    if (pTy && (pTy->isReference() || pTy->isArrayView() || pTy->canContainBorrow())) {
                         pProv = ProvenanceSet(ProvenanceKind::ParameterBorrow, i, p.name);
                     }
                     Symbol pSym{
@@ -1304,9 +1036,22 @@ void Sema::checkFunctionBodies(ast::Program& prog) {
                         .provenance  = pProv,
                         .loc         = p.loc,
                     };
-                    syms_.declare(p.name, std::move(pSym));
+                    if (!syms_.declare(p.name, std::move(pSym))) {
+                        diag_.report(p.loc, Severity::Error,
+                                     "duplicate parameter name '" + p.name + "'");
+                    }
                     checker_.markAssigned(p.name);
                     checker_.setVarProvenance(p.name, pProv);
+                    if (p.defaultValue) {
+                        auto defTy = checker_.checkExpr(*p.defaultValue);
+                        bool isNullToPtr = pTy && pTy->isPointer() && p.defaultValue->kind == ExprKind::IntLiteral &&
+                                           static_cast<const IntLiteralExpr&>(*p.defaultValue).value == 0;
+                        if (defTy && pTy && !isNullToPtr && !defTy->isImplicitlyConvertibleTo(*pTy)) {
+                            diag_.report(p.defaultValue->loc, Severity::Error,
+                                         "default argument type mismatch for parameter '" + p.name + "': expected " +
+                                         pTy->toString() + ", got " + defTy->toString());
+                        }
+                    }
                 }
 
                 for (auto& s : c.body->stmts) {
@@ -1379,7 +1124,7 @@ void Sema::checkFunctionBodies(ast::Program& prog) {
                     auto pTy = checker_.resolveType(*p.type);
                     if (p.isArray) pTy = tc_.getArrayView(pTy, p.isConst);
                     ProvenanceSet pProv;
-                    if (pTy && (pTy->isReference() || pTy->isArrayView() || pTy->isRecord())) {
+                    if (pTy && (pTy->isReference() || pTy->isArrayView() || pTy->canContainBorrow())) {
                         pProv = ProvenanceSet(ProvenanceKind::ParameterBorrow, i, p.name);
                     }
                     Symbol pSym{
@@ -1392,9 +1137,22 @@ void Sema::checkFunctionBodies(ast::Program& prog) {
                         .provenance  = pProv,
                         .loc         = p.loc,
                     };
-                    syms_.declare(p.name, std::move(pSym));
+                    if (!syms_.declare(p.name, std::move(pSym))) {
+                        diag_.report(p.loc, Severity::Error,
+                                     "duplicate parameter name '" + p.name + "'");
+                    }
                     checker_.markAssigned(p.name);
                     checker_.setVarProvenance(p.name, pProv);
+                    if (p.defaultValue) {
+                        auto defTy = checker_.checkExpr(*p.defaultValue);
+                        bool isNullToPtr = pTy && pTy->isPointer() && p.defaultValue->kind == ExprKind::IntLiteral &&
+                                           static_cast<const IntLiteralExpr&>(*p.defaultValue).value == 0;
+                        if (defTy && pTy && !isNullToPtr && !defTy->isImplicitlyConvertibleTo(*pTy)) {
+                            diag_.report(p.defaultValue->loc, Severity::Error,
+                                         "default argument type mismatch for parameter '" + p.name + "': expected " +
+                                         pTy->toString() + ", got " + defTy->toString());
+                        }
+                    }
                 }
 
                 for (auto& s : m.body->stmts) {

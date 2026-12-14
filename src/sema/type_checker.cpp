@@ -14,6 +14,7 @@ using namespace ast;
 
 void TypeChecker::registerGenericFunction(const std::string& name, const ast::FunctionDecl* decl) {
     genericFunctions_[name] = decl;
+    if (decl && currentModuleScope_) genericFuncModules_[decl] = currentModuleScope_;
 }
 
 const ast::FunctionDecl* TypeChecker::findGenericFunction(const std::string& name) const {
@@ -44,6 +45,7 @@ const ast::FunctionDecl* TypeChecker::findGenericFunction(const std::string& nam
 
 void TypeChecker::registerGenericStruct(const std::string& name, const ast::StructDecl* decl) {
     genericStructs_[name] = decl;
+    if (decl && currentModuleScope_) genericStructModules_[decl] = currentModuleScope_;
 }
 
 const ast::StructDecl* TypeChecker::findGenericStruct(const std::string& name) const {
@@ -74,6 +76,7 @@ const ast::StructDecl* TypeChecker::findGenericStruct(const std::string& name) c
 
 void TypeChecker::registerGenericEnum(const std::string& name, const ast::EnumDecl* decl) {
     genericEnums_[name] = decl;
+    if (decl && currentModuleScope_) genericEnumModules_[decl] = currentModuleScope_;
 }
 
 const ast::EnumDecl* TypeChecker::findGenericEnum(const std::string& name) const {
@@ -121,10 +124,462 @@ bool TypeChecker::typeImplementsTrait(const std::string& targetTypeName, const s
     return false;
 }
 
+static bool returnsOnAllPathsStmt(const ast::Stmt& stmt) {
+    switch (stmt.kind) {
+        case ast::StmtKind::Return:
+            return true;
+        case ast::StmtKind::Block: {
+            auto& b = static_cast<const ast::BlockStmt&>(stmt);
+            for (const auto& s : b.stmts) {
+                if (s && returnsOnAllPathsStmt(*s)) return true;
+            }
+            return false;
+        }
+        case ast::StmtKind::If: {
+            auto& i = static_cast<const ast::IfStmt&>(stmt);
+            if (!i.elseBlock) return false;
+            return returnsOnAllPathsStmt(*i.thenBlock) && returnsOnAllPathsStmt(*i.elseBlock);
+        }
+        case ast::StmtKind::Region: {
+            auto& r = static_cast<const ast::RegionStmt&>(stmt);
+            return r.body ? returnsOnAllPathsStmt(*r.body) : false;
+        }
+        case ast::StmtKind::TaskScope: {
+            auto& ts = static_cast<const ast::TaskScopeStmt&>(stmt);
+            return ts.body ? returnsOnAllPathsStmt(*ts.body) : false;
+        }
+        case ast::StmtKind::Match: {
+            auto& m = static_cast<const ast::MatchStmt&>(stmt);
+            if (m.cases.empty()) return false;
+            for (const auto& c : m.cases) {
+                if (!c.body || !returnsOnAllPathsStmt(*c.body)) return false;
+            }
+            return true;
+        }
+        case ast::StmtKind::Select: {
+            auto& sel = static_cast<const ast::SelectStmt&>(stmt);
+            if (!sel.hasDefault) return false;
+            for (const auto& c : sel.cases) {
+                bool cr = false;
+                for (const auto& s : c.body) {
+                    if (s && returnsOnAllPathsStmt(*s)) { cr = true; break; }
+                }
+                if (!cr) return false;
+            }
+            for (const auto& s : sel.defaultBody) {
+                if (s && returnsOnAllPathsStmt(*s)) return true;
+            }
+            return false;
+        }
+        default:
+            return false;
+    }
+}
+
+static void collectReturnProvenancesLocal(const ast::Stmt& stmt, const TypeChecker& checker, ProvenanceSet& outProv) {
+    if (stmt.kind == StmtKind::Return) {
+        auto& r = static_cast<const ReturnStmt&>(stmt);
+        if (r.value) {
+            outProv.merge(checker.getExprProvenance(r.value.get()));
+            if (r.value->kind == ExprKind::Identifier) {
+                auto& id = static_cast<const IdentifierExpr&>(*r.value);
+                outProv.merge(checker.getVarProvenance(id.name));
+            }
+            auto lval = checker.resolveLValuePath(r.value.get());
+            if (lval.isValid && lval.bindingId > 0) {
+                outProv.merge(checker.getVarProvenance(lval.bindingId));
+            }
+        }
+    } else if (stmt.kind == StmtKind::Block) {
+        for (const auto& s : static_cast<const BlockStmt&>(stmt).stmts) {
+            if (s) collectReturnProvenancesLocal(*s, checker, outProv);
+        }
+    } else if (stmt.kind == StmtKind::If) {
+        auto& i = static_cast<const IfStmt&>(stmt);
+        if (i.thenBlock) collectReturnProvenancesLocal(*i.thenBlock, checker, outProv);
+        if (i.elseBlock) collectReturnProvenancesLocal(*i.elseBlock, checker, outProv);
+    } else if (stmt.kind == StmtKind::While) {
+        auto& w = static_cast<const WhileStmt&>(stmt);
+        if (w.body) collectReturnProvenancesLocal(*w.body, checker, outProv);
+    } else if (stmt.kind == StmtKind::For) {
+        auto& f = static_cast<const ForStmt&>(stmt);
+        if (f.body) collectReturnProvenancesLocal(*f.body, checker, outProv);
+    } else if (stmt.kind == StmtKind::Region) {
+        auto& reg = static_cast<const RegionStmt&>(stmt);
+        if (reg.body) collectReturnProvenancesLocal(*reg.body, checker, outProv);
+    } else if (stmt.kind == StmtKind::TaskScope) {
+        auto& ts = static_cast<const TaskScopeStmt&>(stmt);
+        if (ts.body) collectReturnProvenancesLocal(*ts.body, checker, outProv);
+    } else if (stmt.kind == StmtKind::Match) {
+        auto& m = static_cast<const MatchStmt&>(stmt);
+        for (const auto& c : m.cases) {
+            if (c.body) collectReturnProvenancesLocal(*c.body, checker, outProv);
+        }
+    } else if (stmt.kind == StmtKind::ParallelFor) {
+        auto& pf = static_cast<const ParallelForStmt&>(stmt);
+        if (pf.body) collectReturnProvenancesLocal(*pf.body, checker, outProv);
+    } else if (stmt.kind == StmtKind::Select) {
+        auto& sel = static_cast<const SelectStmt&>(stmt);
+        for (const auto& c : sel.cases) {
+            for (const auto& s : c.body) if (s) collectReturnProvenancesLocal(*s, checker, outProv);
+        }
+        for (const auto& s : sel.defaultBody) if (s) collectReturnProvenancesLocal(*s, checker, outProv);
+    }
+}
+
+void TypeChecker::collectByValueRecordDeps(const ast::TypeNode* node, const ModuleScope* modScope,
+                                           std::vector<std::string>& outDeps) const {
+    if (!node) return;
+    switch (node->kind) {
+        case TypeNodeKind::Reference:
+        case TypeNodeKind::Handle:
+        case TypeNodeKind::Slab:
+        case TypeNodeKind::Task:
+        case TypeNodeKind::Function:
+        case TypeNodeKind::Primitive:
+        case TypeNodeKind::Auto:
+            return;
+        case TypeNodeKind::Array: {
+            auto& at = static_cast<const ArrayTypeNode&>(*node);
+            if (!at.sizeExpr) return; // ArrayView slice does not embed elements by value
+            collectByValueRecordDeps(at.elementType.get(), modScope, outDeps);
+            return;
+        }
+        case TypeNodeKind::Tuple: {
+            auto& tt = static_cast<const TupleTypeNode&>(*node);
+            for (const auto& el : tt.elements) {
+                collectByValueRecordDeps(el.get(), modScope, outDeps);
+            }
+            return;
+        }
+        case TypeNodeKind::Named: {
+            auto& nt = static_cast<const NamedTypeNode&>(*node);
+            if (nt.typeArgs.empty()) {
+                const Type* ty = nullptr;
+                if (nt.name.find("::") != std::string::npos && modScope) {
+                    size_t colonPos = nt.name.find("::");
+                    auto mit = modScope->aliasToModule.find(nt.name.substr(0, colonPos));
+                    if (mit != modScope->aliasToModule.end()) {
+                        auto tit = mit->second->exportedTypes.find(nt.name.substr(colonPos + 2));
+                        if (tit != mit->second->exportedTypes.end()) ty = tit->second;
+                    }
+                } else {
+                    if (modScope) {
+                        auto tit = modScope->types.find(nt.name);
+                        if (tit != modScope->types.end()) ty = tit->second;
+                    }
+                    if (!ty) ty = tc_.findRecord(nt.name);
+                    if (!ty) ty = tc_.findEnum(nt.name);
+                }
+                if (ty) {
+                    if (ty->isRecord()) outDeps.push_back(ty->structName);
+                    else if (ty->isEnum()) outDeps.push_back(ty->enumName);
+                }
+            }
+            return;
+        }
+    }
+}
+
+const Type* TypeChecker::finalizeRecordType(ast::StructDecl& sd) {
+    checkStructCAbi(sd);
+    auto thisTy = const_cast<Type*>(tc_.findRecord(sd.name));
+    if (!thisTy) return nullptr;
+
+    std::vector<StructFieldType> fieldTypes;
+    if (thisTy->baseClass) {
+        for (const auto& bf : thisTy->baseClass->structFields) {
+            fieldTypes.push_back(bf);
+        }
+    }
+
+    std::unordered_set<std::string> seenOwnFields;
+    for (auto& f : sd.fields) {
+        if (!seenOwnFields.insert(f.name).second) {
+            diag_.report(f.loc, Severity::Error,
+                         "duplicate field '" + f.name + "' in struct '" + sd.name + "'");
+        }
+        auto fTy = resolveType(*f.type);
+        if (fTy && fTy->isVoid()) {
+            diag_.report(f.loc, Severity::Error,
+                         "field '" + f.name + "' cannot be of type 'void'");
+        }
+        if (fTy && fTy->isRecord() && fTy->structName == sd.name) {
+            diag_.report(f.loc, Severity::Error,
+                         "recursive struct definition: struct '" + sd.name +
+                         "' cannot contain itself by value");
+        }
+        fieldTypes.push_back(StructFieldType{
+            .name = f.name,
+            .type = fTy,
+            .isConst = f.isConst,
+            .isCold = f.isCold,
+            .access = static_cast<int>(f.access),
+            .definingClass = sd.name,
+        });
+    }
+
+    bool poly = (thisTy->baseClass && thisTy->baseClass->isPolymorphic);
+    if (sd.destructor && sd.destructor->isVirtual) poly = true;
+    for (const auto& m : sd.methods) {
+        if (m.isVirtual || m.isOverride) poly = true;
+    }
+    thisTy->isPolymorphic = poly;
+
+    if (poly && (!thisTy->baseClass || !thisTy->baseClass->isPolymorphic)) {
+        StructFieldType vptr;
+        vptr.name = "_vptr";
+        vptr.definingClass = sd.name;
+        vptr.type = tc_.getReference(tc_.getI8());
+        vptr.offset = 0;
+        vptr.size = 8;
+        vptr.alignment = 8;
+        vptr.isConst = false;
+        vptr.isCold = false;
+        vptr.access = 0;
+        fieldTypes.insert(fieldTypes.begin(), vptr);
+    }
+
+    tc_.getClass(sd.name, std::move(fieldTypes), static_cast<int>(sd.layout),
+                 sd.baseClasses.empty() ? "" : sd.baseClasses[0].name,
+                 sd.isClass, sd.isInterface);
+
+    thisTy->methods.clear();
+    thisTy->constructors.clear();
+
+    int nextVtableSlot = 0;
+    if (thisTy->baseClass) {
+        thisTy->vtable = thisTy->baseClass->vtable;
+        nextVtableSlot = static_cast<int>(thisTy->vtable.size());
+    }
+
+    std::unordered_map<std::string, bool> pureVirtuals;
+    if (thisTy->baseClass) {
+        for (const auto& bm : thisTy->baseClass->methods) {
+            if (bm.isPureVirtual) {
+                pureVirtuals[bm.name] = true;
+            }
+        }
+    }
+
+    for (auto& m : sd.methods) {
+        auto retTy = resolveType(*m.returnType);
+        if (retTy && retTy->hasResourceOwningClass()) {
+            diag_.report(m.loc, Severity::Error,
+                         "cannot return resource-owning class '" +
+                         retTy->structName +
+                         "' by value; return/move semantics are not supported in this release");
+        }
+        std::vector<const Type*> paramTypes;
+        std::vector<std::string> paramNames;
+        std::vector<const ast::Expr*> defaultArgs;
+        bool seenDefault = false;
+        for (auto& p : m.params) {
+            auto pTy = resolveType(*p.type);
+            if (pTy && pTy->isVoid()) {
+                diag_.report(p.loc, Severity::Error,
+                             "parameter '" + p.name + "' cannot be of type 'void'");
+            }
+            if (p.isArray) pTy = tc_.getArrayView(pTy, p.isConst);
+            if (pTy && pTy->hasResourceOwningClass()) {
+                diag_.report(p.loc, Severity::Error,
+                             "cannot pass resource-owning class '" +
+                             pTy->structName + "' by value; pass by reference instead");
+            }
+            if (p.defaultValue) {
+                seenDefault = true;
+                defaultArgs.push_back(p.defaultValue.get());
+            } else {
+                if (seenDefault) {
+                    diag_.report(p.loc, Severity::Error,
+                        "parameter without default argument cannot follow parameter with default argument");
+                }
+                defaultArgs.push_back(nullptr);
+            }
+            paramTypes.push_back(pTy);
+            paramNames.push_back(p.name);
+        }
+
+        int vSlot = -1;
+        bool isVirt = m.isVirtual;
+
+        const MethodType* baseMethod = thisTy->baseClass ? thisTy->baseClass->findMethod(m.name) : nullptr;
+        if (m.isOverride) {
+            if (!baseMethod || !baseMethod->isVirtual) {
+                diag_.report(m.loc, Severity::Error,
+                             "method '" + m.name + "' marked 'override' does not override any virtual base class method");
+            } else {
+                isVirt = true;
+                vSlot = baseMethod->vtableSlot;
+                pureVirtuals.erase(m.name);
+            }
+        } else if (baseMethod && baseMethod->isVirtual) {
+            isVirt = true;
+            vSlot = baseMethod->vtableSlot;
+            pureVirtuals.erase(m.name);
+        } else if (isVirt) {
+            vSlot = nextVtableSlot++;
+        }
+
+        if (m.isPureVirtual) {
+            pureVirtuals[m.name] = true;
+            thisTy->isAbstract = true;
+        }
+
+        if (isVirt && vSlot >= 0) {
+            if (vSlot >= static_cast<int>(thisTy->vtable.size())) {
+                thisTy->vtable.resize(vSlot + 1);
+            }
+            thisTy->vtable[vSlot] = m.isPureVirtual ? "" : mangleMethodName(sd.name, m.name, m.params.size());
+        }
+
+        thisTy->methods.push_back(MethodType{
+            .name = m.name,
+            .definingClass = sd.name,
+            .returnType = retTy,
+            .paramTypes = std::move(paramTypes),
+            .paramNames = std::move(paramNames),
+            .defaultArgs = std::move(defaultArgs),
+            .isConst = m.isConst,
+            .isVirtual = isVirt,
+            .isOverride = m.isOverride,
+            .isPureVirtual = m.isPureVirtual,
+            .isAsync = m.isAsync,
+            .vtableSlot = vSlot,
+            .access = static_cast<int>(m.access),
+        });
+    }
+
+    if (!pureVirtuals.empty()) {
+        thisTy->isAbstract = true;
+    }
+
+    for (auto& c : sd.constructors) {
+        std::vector<const Type*> cParamTypes;
+        std::vector<std::string> cParamNames;
+        for (auto& p : c.params) {
+            auto pTy = resolveType(*p.type);
+            if (pTy && pTy->isVoid()) {
+                diag_.report(p.loc, Severity::Error,
+                             "parameter '" + p.name + "' cannot be of type 'void'");
+            }
+            if (p.isArray) pTy = tc_.getArrayView(pTy, p.isConst);
+            if (pTy && pTy->hasResourceOwningClass()) {
+                diag_.report(p.loc, Severity::Error,
+                             "cannot pass resource-owning class '" +
+                             pTy->structName + "' by value; pass by reference instead");
+            }
+            cParamTypes.push_back(pTy);
+            cParamNames.push_back(p.name);
+        }
+        thisTy->constructors.push_back(ConstructorType{
+            .paramTypes = std::move(cParamTypes),
+            .paramNames = std::move(cParamNames),
+            .access = static_cast<int>(c.access),
+        });
+    }
+
+    if (sd.destructor) {
+        thisTy->destructor = std::make_unique<DestructorType>(DestructorType{
+            .isVirtual = sd.destructor->isVirtual,
+            .access = static_cast<int>(sd.destructor->access),
+        });
+    }
+
+    return thisTy;
+}
+
+void TypeChecker::checkGlobalConstDecl(ast::ConstDecl& cd, const ModuleScope* /*modScope*/) {
+    auto ty = resolveType(*cd.type);
+    if (!cd.value) {
+        diag_.report(cd.loc, Severity::Error, "constant '" + cd.name + "' requires an initializer");
+        return;
+    }
+    if (ty && ty->isStruct() && cd.value->kind == ExprKind::CompoundInit) {
+        auto& cie = static_cast<CompoundInitExpr&>(*cd.value);
+        if (!cie.type) setExprType(&cie, ty);
+    }
+    const Type* valTy = checkExpr(*cd.value);
+    if (!valTy || !ty) return;
+    adaptOptionOrResultExpr(cd.value.get(), valTy, ty);
+    bool isNullToPtr = ty->isPointer() && cd.value->kind == ExprKind::IntLiteral &&
+                       static_cast<const IntLiteralExpr&>(*cd.value).value == 0;
+    bool ok = (*valTy == *ty || valTy->isImplicitlyConvertibleTo(*ty) || isNullToPtr);
+    if (!ok && ty->isArray() && valTy->isArray() && *ty->elementType == *valTy->elementType &&
+        (ty->arraySize < 0 || valTy->arraySize <= ty->arraySize)) {
+        ok = true;
+    }
+    if (!ok) {
+        diag_.report(cd.value->loc, Severity::Error,
+                     "cannot initialize constant " + ty->toString() + " with " + valTy->toString());
+    }
+    ProvenanceSet valProv = getExprProvenance(cd.value.get());
+    std::string reason;
+    if (!canAssignProvenance(valProv, 0, /*isDestGlobal=*/true, reason)) {
+        diag_.report(cd.value->loc, Severity::Error, reason);
+    }
+}
+
+void TypeChecker::checkGlobalVarDecl(ast::GlobalVarDecl& gv, const ModuleScope* /*modScope*/) {
+    const Symbol* sym = syms_.lookup(gv.name);
+    const Type* varTy = sym ? sym->type : resolveType(*gv.type);
+    if (!varTy || !gv.initializer) return;
+    if (varTy->hasNonTrivialDestructor() && !isRValue(gv.initializer.get())) {
+        std::string typeName = varTy->isEnum() ? varTy->enumName : varTy->structName;
+        std::string srcName = (gv.initializer->kind == ExprKind::Identifier) ? static_cast<IdentifierExpr&>(*gv.initializer).name : "value";
+        diag_.report(gv.loc, Severity::Error,
+                     "cannot copy resource-owning class '" + typeName + "'; use 'move(" + srcName + ")' to transfer ownership");
+    }
+    if (varTy->isStruct() && gv.initializer->kind == ExprKind::CompoundInit) {
+        auto& cie = static_cast<CompoundInitExpr&>(*gv.initializer);
+        if (!cie.type) setExprType(&cie, varTy);
+    }
+    const Type* initTy = checkExpr(*gv.initializer);
+    if (!initTy) return;
+    adaptOptionOrResultExpr(gv.initializer.get(), initTy, varTy);
+    bool isNullToPtr = varTy->isPointer() && gv.initializer->kind == ExprKind::IntLiteral &&
+                       static_cast<const IntLiteralExpr&>(*gv.initializer).value == 0;
+    bool canInit = initTy->isImplicitlyConvertibleTo(*varTy) || isNullToPtr;
+    if (!canInit && varTy->isArray() && initTy->isArrayView() &&
+        varTy->elementType && initTy->elementType && *varTy->elementType == *initTy->elementType &&
+        (!initTy->isConst || varTy->isConst)) {
+        canInit = true;
+    }
+    if (!canInit && varTy->isSlab() && gv.initializer->kind == ExprKind::Construct) {
+        canInit = true;
+    }
+    if (!canInit) {
+        diag_.report(gv.initializer->loc, Severity::Error,
+                     "cannot initialize " + varTy->toString() + " with " + initTy->toString());
+    }
+    if (varTy->isArray() && gv.initializer->kind == ExprKind::ArrayInit) {
+        auto* aInit = static_cast<const ArrayInitExpr*>(gv.initializer.get());
+        if (varTy->arraySize >= 0 && static_cast<int64_t>(aInit->elements.size()) > varTy->arraySize) {
+            diag_.report(gv.initializer->loc, Severity::Error,
+                         "excess elements in array initializer: expected at most " +
+                         std::to_string(varTy->arraySize) + ", got " + std::to_string(aInit->elements.size()));
+        }
+    }
+    ProvenanceSet initProv = getExprProvenance(gv.initializer.get());
+    std::string reason;
+    if (!canAssignProvenance(initProv, 0, /*isDestGlobal=*/true, reason)) {
+        diag_.report(gv.initializer->loc, Severity::Error, reason);
+    }
+}
+
 const Type* TypeChecker::instantiateGenericStruct(
     const ast::StructDecl& tmpl,
     const std::vector<const Type*>& typeArgs,
     SourceLocation loc) {
+
+    if (++genericInstDepth_ > MAX_GENERIC_DEPTH) {
+        diag_.report(loc, Severity::Error,
+                     "generic struct instantiation depth exceeded maximum limit (" +
+                     std::to_string(MAX_GENERIC_DEPTH) + ") involving '" + tmpl.name + "'");
+        --genericInstDepth_;
+        return tc_.getI32();
+    }
+    struct InstDepthGuard { int& d; ~InstDepthGuard() { --d; } } depthGuard{genericInstDepth_};
 
     if (typeArgs.size() != tmpl.typeParams.size()) {
         diag_.report(loc, Severity::Error,
@@ -153,6 +608,16 @@ const Type* TypeChecker::instantiateGenericStruct(
     auto existing = tc_.findRecord(mangledName);
     if (existing) return existing;
 
+    const ModuleScope* savedModScope = currentModuleScope_;
+    const Type* savedRec = currentRecord_;
+    bool savedConstMethod = isCurrentMethodConst_;
+    auto modIt = genericStructModules_.find(&tmpl);
+    if (modIt != genericStructModules_.end() && modIt->second) {
+        currentModuleScope_ = modIt->second;
+    }
+    currentRecord_ = nullptr;
+    isCurrentMethodConst_ = false;
+
     TypeSubstMap subst;
     std::vector<TypePtr> ownedNodes;
     for (size_t i = 0; i < tmpl.typeParams.size(); ++i) {
@@ -162,88 +627,24 @@ const Type* TypeChecker::instantiateGenericStruct(
     }
 
     auto specializedStruct = Monomorphizer::monomorphizeStruct(tmpl, mangledName, subst);
-
     std::string baseClassName = specializedStruct->baseClasses.empty() ? "" : specializedStruct->baseClasses[0].name;
 
-    // Forward declare the record in TypeContext
     tc_.getClass(mangledName, {}, static_cast<int>(specializedStruct->layout),
                  baseClassName, specializedStruct->isClass, specializedStruct->isInterface);
 
-    // Resolve field types
-    std::vector<StructFieldType> fieldTypes;
-    for (const auto& f : specializedStruct->fields) {
-        auto fTy = resolveType(*f.type);
-        fieldTypes.push_back(StructFieldType{
-            .name = f.name,
-            .type = fTy,
-            .isConst = f.isConst,
-            .isCold = f.isCold,
-            .access = static_cast<int>(f.access),
-        });
-    }
-
-    // Register full struct in TypeContext
-    auto recTy = tc_.getClass(mangledName, std::move(fieldTypes),
-                              static_cast<int>(specializedStruct->layout),
-                              baseClassName, specializedStruct->isClass, specializedStruct->isInterface);
-
-    auto mutRecTy = const_cast<Type*>(recTy);
-    if (!baseClassName.empty()) {
+    auto mutRecTy = const_cast<Type*>(tc_.findRecord(mangledName));
+    if (!baseClassName.empty() && mutRecTy) {
         mutRecTy->baseClass = tc_.findRecord(baseClassName);
         if (!mutRecTy->baseClass) {
             mutRecTy->baseClass = resolveNamedType(baseClassName, specializedStruct->baseClasses[0].loc);
         }
     }
 
-    // Register methods
-    for (auto& m : specializedStruct->methods) {
-        auto retTy = resolveType(*m.returnType);
-        std::vector<const Type*> paramTypes;
-        std::vector<std::string> paramNames;
-        for (auto& p : m.params) {
-            auto pTy = resolveType(*p.type);
-            if (p.isArray) pTy = tc_.getArrayView(pTy, p.isConst);
-            paramTypes.push_back(pTy);
-            paramNames.push_back(p.name);
-        }
-        mutRecTy->methods.push_back(MethodType{
-            .name = m.name,
-            .definingClass = mangledName,
-            .returnType = retTy,
-            .paramTypes = std::move(paramTypes),
-            .paramNames = std::move(paramNames),
-            .isConst = m.isConst,
-            .isVirtual = m.isVirtual,
-            .isOverride = m.isOverride,
-            .isPureVirtual = m.isPureVirtual,
-            .isAsync = m.isAsync,
-            .access = static_cast<int>(m.access),
-        });
-    }
+    const Type* recTy = finalizeRecordType(*specializedStruct);
 
-    // Register constructors
-    for (auto& c : specializedStruct->constructors) {
-        std::vector<const Type*> cParamTypes;
-        std::vector<std::string> cParamNames;
-        for (auto& p : c.params) {
-            auto pTy = resolveType(*p.type);
-            if (p.isArray) pTy = tc_.getArrayView(pTy);
-            cParamTypes.push_back(pTy);
-            cParamNames.push_back(p.name);
-        }
-        mutRecTy->constructors.push_back(ConstructorType{
-            .paramTypes = std::move(cParamTypes),
-            .paramNames = std::move(cParamNames),
-            .access = static_cast<int>(c.access),
-        });
-    }
-
-    if (specializedStruct->destructor) {
-        mutRecTy->destructor = std::make_unique<DestructorType>(DestructorType{
-            .isVirtual = specializedStruct->destructor->isVirtual,
-            .access = static_cast<int>(specializedStruct->destructor->access),
-        });
-    }
+    currentModuleScope_ = savedModScope;
+    currentRecord_ = savedRec;
+    isCurrentMethodConst_ = savedConstMethod;
 
     if (activeProgram_) {
         activeProgram_->decls.push_back(std::move(specializedStruct));
@@ -260,6 +661,15 @@ const Type* TypeChecker::instantiateGenericFunction(
     const std::vector<const Type*>& typeArgs,
     SourceLocation loc,
     std::string& outMangledName) {
+
+    if (++genericInstDepth_ > MAX_GENERIC_DEPTH) {
+        diag_.report(loc, Severity::Error,
+                     "generic function instantiation depth exceeded maximum limit (" +
+                     std::to_string(MAX_GENERIC_DEPTH) + ") involving '" + tmpl.name + "'");
+        --genericInstDepth_;
+        return tc_.getI32();
+    }
+    struct InstDepthGuard { int& d; ~InstDepthGuard() { --d; } } depthGuard{genericInstDepth_};
 
     if (typeArgs.size() != tmpl.typeParams.size()) {
         diag_.report(loc, Severity::Error,
@@ -289,8 +699,59 @@ const Type* TypeChecker::instantiateGenericFunction(
 
     auto it = instantiatedFunctionTypes_.find(mangledName);
     if (it != instantiatedFunctionTypes_.end()) {
+        if (!syms_.lookup(mangledName)) {
+            Symbol cachedSym{
+                .name = mangledName,
+                .mangledName = mangledName,
+                .type = it->second,
+                .isConst = true,
+                .isFunction = true,
+                .isParameter = false,
+                .isPublic = tmpl.isPublic,
+                .isGlobal = true,
+                .isAsync = tmpl.isAsync,
+                .loc = loc,
+            };
+            syms_.declareGlobal(mangledName, std::move(cachedSym));
+        }
         return it->second;
     }
+
+    // Save & isolate caller context while instantiating generic template body in its own module
+    const ModuleScope* savedModScope = currentModuleScope_;
+    auto savedFunc = currentFunctionName_;
+    auto savedRet = currentFuncReturnType_;
+    const Type* savedRec = currentRecord_;
+    bool savedConstMethod = isCurrentMethodConst_;
+    int savedLoopDepth = loopDepth_;
+    auto savedLoopEntryDepths = loopEntryDepths_;
+    size_t savedPforDepth = parallelLoopScopeDepth_;
+    int savedTaskDepth = taskScopeDepth_;
+    auto savedActiveRegions = activeRegionIds_;
+    auto savedLambdas = std::move(activeLambdaStack_);
+    auto savedRedVars = activeReductionVars_;
+    auto savedIndVars = parallelLoopInductionVars_;
+    auto savedPforWrites = parallelLoopWrittenArrays_;
+    auto savedPforReads = parallelLoopReadArrays_;
+    auto savedTaskScopes = std::move(taskScopeStack_);
+
+    auto modIt = genericFuncModules_.find(&tmpl);
+    if (modIt != genericFuncModules_.end() && modIt->second) {
+        currentModuleScope_ = modIt->second;
+    }
+    currentRecord_ = nullptr;
+    isCurrentMethodConst_ = false;
+    loopDepth_ = 0;
+    loopEntryDepths_.clear();
+    parallelLoopScopeDepth_ = 0;
+    taskScopeDepth_ = 0;
+    activeRegionIds_.clear();
+    activeLambdaStack_.clear();
+    activeReductionVars_.clear();
+    parallelLoopInductionVars_.clear();
+    parallelLoopWrittenArrays_.clear();
+    parallelLoopReadArrays_.clear();
+    taskScopeStack_.clear();
 
     TypeSubstMap subst;
     std::vector<TypePtr> ownedNodes;
@@ -301,15 +762,44 @@ const Type* TypeChecker::instantiateGenericFunction(
     }
 
     auto specializedFn = Monomorphizer::monomorphizeFunction(tmpl, mangledName, subst);
+    checkFunctionCAbi(*specializedFn);
 
     auto retTy = resolveType(*specializedFn->returnType);
+    if (retTy && retTy->hasResourceOwningClass()) {
+        diag_.report(specializedFn->loc, Severity::Error,
+                     "cannot return resource-owning class '" +
+                     retTy->structName +
+                     "' by value; return/move semantics are not supported in this release");
+    }
+
     std::vector<const Type*> paramTys;
+    std::vector<const ast::Expr*> defaultArgs;
+    bool seenDefault = false;
     for (auto& p : specializedFn->params) {
         auto pTy = resolveType(*p.type);
+        if (pTy && pTy->isVoid()) {
+            diag_.report(p.loc, Severity::Error,
+                         "parameter '" + p.name + "' cannot be of type 'void'");
+        }
+        if (pTy && pTy->hasResourceOwningClass()) {
+            diag_.report(p.loc, Severity::Error,
+                         "cannot pass resource-owning class '" +
+                         pTy->structName + "' by value; pass by reference instead");
+        }
+        if (p.defaultValue) {
+            seenDefault = true;
+            defaultArgs.push_back(p.defaultValue.get());
+        } else {
+            if (seenDefault) {
+                diag_.report(p.loc, Severity::Error,
+                    "parameter without default argument cannot follow parameter with default argument");
+            }
+            defaultArgs.push_back(nullptr);
+        }
         if (p.isArray) pTy = tc_.getArrayView(pTy, p.isConst);
         paramTys.push_back(pTy);
     }
-    auto fnTy = tc_.getFunction(retTy, std::move(paramTys));
+    auto fnTy = tc_.getFunction(retTy, std::move(paramTys), std::move(defaultArgs));
 
     Symbol sym{
         .name = mangledName,
@@ -319,34 +809,36 @@ const Type* TypeChecker::instantiateGenericFunction(
         .isFunction = true,
         .isParameter = false,
         .isPublic = specializedFn->isPublic,
+        .isAsync = specializedFn->isAsync,
         .loc = loc,
     };
-    syms_.declare(mangledName, sym);
+    syms_.declareGlobal(mangledName, sym);
     registerGlobalFunction(mangledName, fnTy);
     instantiatedFunctionTypes_[mangledName] = fnTy;
 
     FunctionBorrowSummary summary;
     summary.functionName = mangledName;
     summary.hasBody = (specializedFn->body != nullptr);
-    summary.isExternal = false;
+    summary.isExternal = (specializedFn->body == nullptr && specializedFn->isExtern);
     summary.isBuiltin = false;
-    summary.parameterEffects.resize(specializedFn->params.size(), BorrowEffect::NoEscape);
-    summary.receiverEffect = BorrowEffect::NoEscape;
+    summary.parameterEffects.resize(specializedFn->params.size(), summary.isExternal ? BorrowEffect::Unknown : BorrowEffect::NoEscape);
+    summary.receiverEffect = summary.isExternal ? BorrowEffect::Unknown : BorrowEffect::NoEscape;
     registerFunctionSummary(mangledName, summary);
 
     // Type check function body
     if (specializedFn->body) {
         syms_.pushScope();
         pushScope();
-        auto savedFunc = currentFunctionName_;
-        auto savedRet = currentFuncReturnType_;
         currentFunctionName_ = mangledName;
         currentFuncReturnType_ = retTy;
 
         for (size_t i = 0; i < specializedFn->params.size(); ++i) {
             const auto& p = specializedFn->params[i];
             const auto* pTy = fnTy->paramTypes[i];
-            ProvenanceSet paramProv(ProvenanceKind::ParameterBorrow, 0, p.name);
+            ProvenanceSet paramProv;
+            if (pTy && (pTy->isReference() || pTy->isArrayView() || pTy->canContainBorrow())) {
+                paramProv = ProvenanceSet(ProvenanceKind::ParameterBorrow, i, p.name);
+            }
             Symbol pSym{
                 .name = p.name,
                 .mangledName = p.name,
@@ -359,18 +851,55 @@ const Type* TypeChecker::instantiateGenericFunction(
                 .provenance = paramProv,
                 .loc = p.loc,
             };
-            syms_.declare(p.name, pSym);
+            if (!syms_.declare(p.name, pSym)) {
+                diag_.report(p.loc, Severity::Error,
+                             "duplicate parameter name '" + p.name + "'");
+            }
             setVarProvenance(p.name, paramProv);
             markAssigned(p.name);
         }
 
-        checkStmt(*specializedFn->body, retTy);
+        for (auto& s : specializedFn->body->stmts) {
+            checkStmt(*s, retTy);
+        }
 
-        currentFunctionName_ = savedFunc;
-        currentFuncReturnType_ = savedRet;
+        ProvenanceSet retOrigins;
+        collectReturnProvenancesLocal(*specializedFn->body, *this, retOrigins);
+        for (const auto& o : retOrigins.origins) {
+            if (o.kind == ProvenanceKind::ParameterBorrow) {
+                summary.returnBorrowsFromParam.push_back(static_cast<int>(o.identity));
+            }
+        }
+        registerFunctionSummary(mangledName, summary);
+
+        if (!retTy->isVoid() && !returnsOnAllPathsStmt(*specializedFn->body)) {
+            diag_.report(specializedFn->loc, Severity::Error,
+                         "control reaches end of non-void function '" + mangledName + "'");
+        }
+
         popScope();
         syms_.popScope();
+    } else if (!specializedFn->isExtern && !retTy->isVoid()) {
+        diag_.report(specializedFn->loc, Severity::Error,
+                     "non-void function '" + mangledName + "' has no body");
     }
+
+    currentModuleScope_ = savedModScope;
+    currentFunctionName_ = savedFunc;
+    currentFuncReturnType_ = savedRet;
+    currentRecord_ = savedRec;
+    isCurrentMethodConst_ = savedConstMethod;
+    loopDepth_ = savedLoopDepth;
+    loopEntryDepths_ = std::move(savedLoopEntryDepths);
+    parallelLoopScopeDepth_ = savedPforDepth;
+    taskScopeDepth_ = savedTaskDepth;
+    activeRegionIds_ = std::move(savedActiveRegions);
+    activeLambdaStack_ = std::move(savedLambdas);
+    activeReductionVars_ = std::move(savedRedVars);
+    parallelLoopInductionVars_ = std::move(savedIndVars);
+    parallelLoopWrittenArrays_ = std::move(savedPforWrites);
+    parallelLoopReadArrays_ = std::move(savedPforReads);
+    taskScopeStack_ = std::move(savedTaskScopes);
 
     if (activeProgram_) {
         activeProgram_->decls.push_back(std::move(specializedFn));
@@ -386,6 +915,15 @@ const Type* TypeChecker::instantiateGenericEnum(
     const std::vector<const Type*>& typeArgs,
     SourceLocation loc) {
 
+    if (++genericInstDepth_ > MAX_GENERIC_DEPTH) {
+        diag_.report(loc, Severity::Error,
+                     "generic enum instantiation depth exceeded maximum limit (" +
+                     std::to_string(MAX_GENERIC_DEPTH) + ") involving '" + tmpl.name + "'");
+        --genericInstDepth_;
+        return tc_.getI32();
+    }
+    struct InstDepthGuard { int& d; ~InstDepthGuard() { --d; } } depthGuard{genericInstDepth_};
+
     if (typeArgs.size() != tmpl.typeParams.size()) {
         diag_.report(loc, Severity::Error,
             "generic enum '" + tmpl.name + "' expects " +
@@ -398,6 +936,12 @@ const Type* TypeChecker::instantiateGenericEnum(
     auto existing = tc_.findEnum(mangledName);
     if (existing) return existing;
 
+    const ModuleScope* savedModScope = currentModuleScope_;
+    auto modIt = genericEnumModules_.find(&tmpl);
+    if (modIt != genericEnumModules_.end() && modIt->second) {
+        currentModuleScope_ = modIt->second;
+    }
+
     TypeSubstMap subst;
     std::vector<TypePtr> ownedNodes;
     for (size_t i = 0; i < tmpl.typeParams.size(); ++i) {
@@ -409,16 +953,33 @@ const Type* TypeChecker::instantiateGenericEnum(
     auto specializedEnum = Monomorphizer::monomorphizeEnum(tmpl, mangledName, subst);
 
     std::vector<EnumVariantType> variants;
-    bool isNiche = false;
     for (int32_t i = 0; i < static_cast<int32_t>(specializedEnum->variants.size()); ++i) {
         const auto& v = specializedEnum->variants[i];
         std::vector<const Type*> payloadTys;
         for (const auto& pTyNode : v.payloadTypes) {
             auto pTy = resolveType(*pTyNode);
-            if (pTy && pTy->isHandle()) isNiche = true;
+            if (pTy && pTy->isVoid()) {
+                diag_.report(pTyNode->loc, Severity::Error,
+                             "enum variant '" + v.name + "' payload cannot be of type 'void'");
+            }
             payloadTys.push_back(pTy);
         }
         variants.push_back(EnumVariantType{v.name, i, std::move(payloadTys)});
+    }
+
+    currentModuleScope_ = savedModScope;
+
+    bool isNiche = false;
+    if (variants.size() == 2) {
+        bool v0EmptyHandle1 = variants[0].payloadTypes.empty() &&
+                              variants[1].payloadTypes.size() == 1 &&
+                              variants[1].payloadTypes[0] && variants[1].payloadTypes[0]->isHandle();
+        bool v1EmptyHandle0 = variants[1].payloadTypes.empty() &&
+                              variants[0].payloadTypes.size() == 1 &&
+                              variants[0].payloadTypes[0] && variants[0].payloadTypes[0]->isHandle();
+        if (v0EmptyHandle1 || v1EmptyHandle0) {
+            isNiche = true;
+        }
     }
 
     auto enumTy = tc_.getEnum(mangledName, std::move(variants), isNiche);
@@ -686,7 +1247,7 @@ bool TypeChecker::canAssignProvenance(const ProvenanceSet& srcProv, uint64_t des
                 return false;
             }
         }
-        if (o.kind == ProvenanceKind::Unknown) {
+    if (o.kind == ProvenanceKind::Unknown) {
             outReason = "cannot escape indeterminate provenance to outer lifetime";
             return false;
         }
@@ -694,8 +1255,952 @@ bool TypeChecker::canAssignProvenance(const ProvenanceSet& srcProv, uint64_t des
     return true;
 }
 
+bool TypeChecker::adaptOptionOrResultExpr(ast::Expr* expr, const Type*& exprTy, const Type* targetTy) {
+    if (!expr || !exprTy || !targetTy || !targetTy->isEnum()) return false;
+    if (*exprTy == *targetTy) return true;
+
+    if (targetTy->enumName.rfind("Option<", 0) == 0 && !targetTy->enumVariants.empty()) {
+        const Type* innerTarget = (!targetTy->enumVariants[0].payloadTypes.empty())
+                                      ? targetTy->enumVariants[0].payloadTypes[0]
+                                      : nullptr;
+        if (expr->kind == ExprKind::Identifier &&
+            static_cast<const IdentifierExpr&>(*expr).name == "Option::None") {
+            setExprType(expr, targetTy);
+            exprTy = targetTy;
+            return true;
+        }
+        if (expr->kind == ExprKind::Call && innerTarget) {
+            auto& ce = static_cast<CallExpr&>(*expr);
+            if (ce.callee == "Option::Some" && ce.args.size() == 1) {
+                const Type* argTy = getExprType(ce.args[0].get());
+                if (argTy) {
+                    adaptOptionOrResultExpr(ce.args[0].get(), argTy, innerTarget);
+                    bool isNullToPtr = innerTarget->isPointer() && ce.args[0]->kind == ExprKind::IntLiteral &&
+                                       static_cast<const IntLiteralExpr&>(*ce.args[0]).value == 0;
+                    if (*argTy == *innerTarget || argTy->isImplicitlyConvertibleTo(*innerTarget) || isNullToPtr) {
+                        setExprType(expr, targetTy);
+                        exprTy = targetTy;
+                        return true;
+                    }
+                }
+            }
+        }
+        if (expr->kind == ExprKind::Ternary) {
+            auto& te = static_cast<TernaryExpr&>(*expr);
+            const Type* tTy = getExprType(te.thenExpr.get());
+            const Type* eTy = getExprType(te.elseExpr.get());
+            bool okT = tTy && (*tTy == *targetTy || adaptOptionOrResultExpr(te.thenExpr.get(), tTy, targetTy));
+            bool okE = eTy && (*eTy == *targetTy || adaptOptionOrResultExpr(te.elseExpr.get(), eTy, targetTy));
+            if (okT && okE) {
+                setExprType(expr, targetTy);
+                exprTy = targetTy;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if (targetTy->enumName.rfind("Result<", 0) == 0 && targetTy->enumVariants.size() == 2) {
+        const Type* okTarget = (!targetTy->enumVariants[0].payloadTypes.empty())
+                                   ? targetTy->enumVariants[0].payloadTypes[0]
+                                   : nullptr;
+        const Type* errTarget = (!targetTy->enumVariants[1].payloadTypes.empty())
+                                    ? targetTy->enumVariants[1].payloadTypes[0]
+                                    : nullptr;
+        if (expr->kind == ExprKind::Call) {
+            auto& ce = static_cast<CallExpr&>(*expr);
+            if (ce.callee == "Result::Ok" && ce.args.size() == 1 && okTarget) {
+                const Type* argTy = getExprType(ce.args[0].get());
+                if (argTy) {
+                    adaptOptionOrResultExpr(ce.args[0].get(), argTy, okTarget);
+                    bool isNullToPtr = okTarget->isPointer() && ce.args[0]->kind == ExprKind::IntLiteral &&
+                                       static_cast<const IntLiteralExpr&>(*ce.args[0]).value == 0;
+                    if (*argTy == *okTarget || argTy->isImplicitlyConvertibleTo(*okTarget) || isNullToPtr) {
+                        setExprType(expr, targetTy);
+                        exprTy = targetTy;
+                        return true;
+                    }
+                }
+            } else if (ce.callee == "Result::Err" && ce.args.size() == 1 && errTarget) {
+                const Type* argTy = getExprType(ce.args[0].get());
+                if (argTy) {
+                    adaptOptionOrResultExpr(ce.args[0].get(), argTy, errTarget);
+                    bool isNullToPtr = errTarget->isPointer() && ce.args[0]->kind == ExprKind::IntLiteral &&
+                                       static_cast<const IntLiteralExpr&>(*ce.args[0]).value == 0;
+                    if (*argTy == *errTarget || argTy->isImplicitlyConvertibleTo(*errTarget) || isNullToPtr) {
+                        setExprType(expr, targetTy);
+                        exprTy = targetTy;
+                        return true;
+                    }
+                }
+            }
+        }
+        if (expr->kind == ExprKind::Ternary) {
+            auto& te = static_cast<TernaryExpr&>(*expr);
+            const Type* tTy = getExprType(te.thenExpr.get());
+            const Type* eTy = getExprType(te.elseExpr.get());
+            bool okT = tTy && (*tTy == *targetTy || adaptOptionOrResultExpr(te.thenExpr.get(), tTy, targetTy));
+            bool okE = eTy && (*eTy == *targetTy || adaptOptionOrResultExpr(te.elseExpr.get(), eTy, targetTy));
+            if (okT && okE) {
+                setExprType(expr, targetTy);
+                exprTy = targetTy;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool TypeChecker::isExprConstLValue(const ast::Expr* expr, std::string* outReason) const {
+    if (!expr) return false;
+    switch (expr->kind) {
+        case ExprKind::This:
+            if (isCurrentMethodConst_) {
+                if (outReason) *outReason = "cannot modify member in const method";
+                return true;
+            }
+            return false;
+        case ExprKind::Identifier: {
+            auto& id = static_cast<const IdentifierExpr&>(*expr);
+            auto sym = syms_.lookup(id.name);
+            if (!sym && currentRecord_) {
+                auto f = currentRecord_->findField(id.name);
+                if (f) {
+                    if (isCurrentMethodConst_) {
+                        if (outReason) *outReason = "cannot modify field '" + id.name + "' in const method";
+                        return true;
+                    }
+                    if (f->isConst) {
+                        if (outReason) *outReason = "cannot assign to const field '" + id.name + "'";
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if (sym) {
+                if (sym->isConst) {
+                    if (outReason) *outReason = "cannot modify const variable '" + id.name + "'";
+                    return true;
+                }
+                if (sym->type && ((sym->type->isReference() && sym->type->isConstRef) || sym->type->isConst)) {
+                    if (outReason) *outReason = "cannot modify const reference or view '" + id.name + "'";
+                    return true;
+                }
+            }
+            return false;
+        }
+        case ExprKind::Field: {
+            auto& fe = static_cast<const FieldExpr&>(*expr);
+            const Type* rawObjTy = getExprType(fe.object.get());
+            const Type* baseTy = rawObjTy;
+            if (baseTy && baseTy->isReference()) baseTy = baseTy->elementType;
+            if (baseTy && baseTy->isRecord()) {
+                auto f = baseTy->findField(fe.fieldName);
+                if (f && f->isConst && (!f->type || !f->type->isArrayView())) {
+                    if (outReason) *outReason = "cannot modify const field '" + fe.fieldName + "'";
+                    return true;
+                }
+            }
+            if (rawObjTy && rawObjTy->isReference()) {
+                if (rawObjTy->isConstRef) {
+                    if (outReason) *outReason = "cannot modify field '" + fe.fieldName + "' through const pointer or reference";
+                    return true;
+                }
+                return false;
+            }
+            return isExprConstLValue(fe.object.get(), outReason);
+        }
+        case ExprKind::Index: {
+            auto& idx = static_cast<const IndexExpr&>(*expr);
+            if (idx.array->kind == ExprKind::StringLiteral) {
+                if (outReason) *outReason = "cannot modify string literal";
+                return true;
+            }
+            const Type* arrTy = getExprType(idx.array.get());
+            if (arrTy) {
+                if (arrTy->isPointer() && arrTy->isConstRef) {
+                    if (outReason) *outReason = "cannot modify element through const pointer";
+                    return true;
+                }
+                if (arrTy->isRef()) {
+                    if (arrTy->isConstRef || (arrTy->elementType && arrTy->elementType->isConst)) {
+                        if (outReason) *outReason = "cannot modify element of const array or view";
+                        return true;
+                    }
+                }
+                if (arrTy->isConst) {
+                    if (outReason) *outReason = "cannot modify element of const array or string literal view";
+                    return true;
+                }
+                if (arrTy->isArray() || arrTy->isArrayView()) {
+                    return isExprConstLValue(idx.array.get(), outReason);
+                }
+            }
+            return false;
+        }
+        case ExprKind::TupleIndex: {
+            auto& ti = static_cast<const TupleIndexExpr&>(*expr);
+            const Type* tupTy = getExprType(ti.tuple.get());
+            if (tupTy && (tupTy->isConst || (tupTy->isReference() && tupTy->isConstRef))) {
+                if (outReason) *outReason = "cannot modify element of const tuple";
+                return true;
+            }
+            return isExprConstLValue(ti.tuple.get(), outReason);
+        }
+        case ExprKind::Unary: {
+            auto& un = static_cast<const UnaryExpr&>(*expr);
+            if (un.op == UnaryOp::Deref) {
+                const Type* ptrTy = getExprType(un.operand.get());
+                if (ptrTy && ptrTy->isReference() && ptrTy->isConstRef) {
+                    if (outReason) *outReason = "cannot modify through pointer/reference to const";
+                    return true;
+                }
+            }
+            return false;
+        }
+        default: {
+            const Type* ty = getExprType(expr);
+            if (ty && ty->isReference() && ty->isConstRef) {
+                if (outReason) *outReason = "cannot modify const reference";
+                return true;
+            }
+            return false;
+        }
+    }
+}
+
+bool TypeChecker::canAccessMember(const std::string& definingClass, int access) const {
+    if (access == 0 /* Public */) return true;
+    if (definingClass.empty()) return true;
+    const Type* ownerTy = tc_.findRecord(definingClass);
+    if (!currentRecord_) return false;
+    if (access == 1 /* Private */) {
+        return currentRecord_ == ownerTy || currentRecord_->structName == definingClass;
+    }
+    if (access == 2 /* Protected */) {
+        if (currentRecord_ == ownerTy || currentRecord_->structName == definingClass) return true;
+        return ownerTy && currentRecord_->inheritsFrom(ownerTy);
+    }
+    return true;
+}
+
+bool TypeChecker::validateMoveVar(const std::string& varName, const std::string& /*typeName*/, SourceLocation loc) {
+    auto sym = syms_.lookup(varName);
+    if (!sym) {
+        diag_.report(loc, Severity::Error, "use of undeclared identifier '" + varName + "'");
+        return false;
+    }
+    if (sym->type && sym->type->isReference()) {
+        diag_.report(loc, Severity::Error,
+                     "cannot move through reference or pointer '" + varName + "'; value must be owned directly");
+        return false;
+    }
+    if (!checkBorrowMove(varName, loc)) {
+        return false;
+    }
+    if (isMoved(varName)) {
+        diag_.report(loc, Severity::Error, "use of moved variable '" + varName + "'");
+        return false;
+    }
+    if (!sym->isParameter && !isAssigned(varName)) {
+        diag_.report(loc, Severity::Error, "variable '" + varName + "' is used before being initialized");
+        return false;
+    }
+    if (!loopEntryDepths_.empty()) {
+        size_t declDepth = syms_.lookupScopeDepth(varName);
+        if (declDepth > 0 && declDepth <= loopEntryDepths_.back()) {
+            diag_.report(loc, Severity::Error, "use of moved variable '" + varName + "' inside loop");
+            return false;
+        }
+    }
+    markMoved(varName);
+    return true;
+}
+
+static bool isThreadSafeConcurrentType(const Type* ty) {
+    if (!ty) return false;
+    if (ty->isReference()) ty = ty->elementType;
+    if (!ty || !ty->isRecord()) return false;
+    const std::string& n = ty->structName;
+    return n.find("Channel") != std::string::npos ||
+           n.find("Mutex") != std::string::npos ||
+           n.find("RwLock") != std::string::npos ||
+           n.find("Atomic") != std::string::npos;
+}
+
+static std::string buildSpawnAccessKey(const ast::Expr* expr, const SymbolTable& syms, uint64_t& outBid, std::string& outRootName) {
+    outBid = 0;
+    outRootName.clear();
+    if (!expr) return "";
+    if (expr->kind == ExprKind::Identifier) {
+        outRootName = static_cast<const IdentifierExpr&>(*expr).name;
+        if (auto sym = syms.lookup(outRootName)) outBid = sym->bindingId;
+        return outRootName;
+    }
+    if (expr->kind == ExprKind::Field) {
+        auto& fe = static_cast<const FieldExpr&>(*expr);
+        std::string inner = buildSpawnAccessKey(fe.object.get(), syms, outBid, outRootName);
+        return inner.empty() ? fe.fieldName : (inner + "." + fe.fieldName);
+    }
+    if (expr->kind == ExprKind::TupleIndex) {
+        auto& ti = static_cast<const TupleIndexExpr&>(*expr);
+        std::string inner = buildSpawnAccessKey(ti.tuple.get(), syms, outBid, outRootName);
+        return (inner.empty() ? "tuple" : inner) + "." + std::to_string(ti.index);
+    }
+    if (expr->kind == ExprKind::Index) {
+        auto& idx = static_cast<const IndexExpr&>(*expr);
+        std::string inner = buildSpawnAccessKey(idx.array.get(), syms, outBid, outRootName);
+        std::string idxStr = "?";
+        if (idx.index && idx.index->kind == ExprKind::IntLiteral) {
+            idxStr = std::to_string(static_cast<const IntLiteralExpr&>(*idx.index).value);
+        }
+        return (inner.empty() ? "arr" : inner) + "[" + idxStr + "]";
+    }
+    if (expr->kind == ExprKind::Unary && static_cast<const UnaryExpr&>(*expr).op == UnaryOp::Deref) {
+        return buildSpawnAccessKey(static_cast<const UnaryExpr&>(*expr).operand.get(), syms, outBid, outRootName);
+    }
+    return "";
+}
+
+static bool spawnKeysConflict(const std::string& a, const std::string& b) {
+    if (a == b) return true;
+    // One accesses whole aggregate/prefix while the other accesses field/element
+    if (a.size() < b.size() && b.compare(0, a.size(), a) == 0 && (b[a.size()] == '.' || b[a.size()] == '[')) return true;
+    if (b.size() < a.size() && a.compare(0, b.size(), b) == 0 && (a[b.size()] == '.' || a[b.size()] == '[')) return true;
+    // Dynamic index arr[?] conflicts with any arr[...]
+    auto bracketWildA = a.find("[?]");
+    if (bracketWildA != std::string::npos) {
+        std::string pfx = a.substr(0, bracketWildA + 1);
+        if (b.compare(0, pfx.size(), pfx) == 0) return true;
+    }
+    auto bracketWildB = b.find("[?]");
+    if (bracketWildB != std::string::npos) {
+        std::string pfx = b.substr(0, bracketWildB + 1);
+        if (a.compare(0, pfx.size(), pfx) == 0) return true;
+    }
+    return false;
+}
+
+static bool isPureLValueChain(const ast::Expr* expr) {
+    while (expr) {
+        if (expr->kind == ExprKind::Identifier || expr->kind == ExprKind::This) return true;
+        if (expr->kind == ExprKind::Field) expr = static_cast<const FieldExpr*>(expr)->object.get();
+        else if (expr->kind == ExprKind::TupleIndex) expr = static_cast<const TupleIndexExpr*>(expr)->tuple.get();
+        else if (expr->kind == ExprKind::Index) expr = static_cast<const IndexExpr*>(expr)->array.get();
+        else if (expr->kind == ExprKind::Unary && static_cast<const UnaryExpr*>(expr)->op == UnaryOp::Deref)
+            expr = static_cast<const UnaryExpr*>(expr)->operand.get();
+        else return false;
+    }
+    return false;
+}
+
+void TypeChecker::collectSpawnStmtEffects(const ast::Stmt* stmt, SpawnEffects& outFx,
+                                          std::unordered_set<std::string>& spawnLocals) const {
+    if (!stmt || taskScopeStack_.empty()) return;
+
+    auto recordAccess = [&](const ast::Expr* e, bool isWrite, SourceLocation loc) {
+        if (!e) return;
+        uint64_t bid = 0;
+        std::string rootName;
+        std::string key = buildSpawnAccessKey(e, syms_, bid, rootName);
+        if (key.empty() || rootName.empty()) return;
+        if (spawnLocals.count(rootName)) return;
+        auto sym = syms_.lookup(rootName);
+        if (!sym || sym->isFunction || sym->isConst) return;
+        if (isThreadSafeConcurrentType(sym->type)) return;
+        if (sym->isGlobal || syms_.lookupScopeDepth(rootName) == 1) {
+            bid = (bid > 0) ? bid : 1;
+        }
+        uint64_t kHash = bid ^ (std::hash<std::string>{}(key) + 0x9e3779b97f4a7c15ULL + (bid << 6) + (bid >> 2));
+        if (isWrite) {
+            outFx.writes[kHash] = key;
+            outFx.writeLocs[kHash] = loc;
+        } else {
+            outFx.reads[kHash] = key;
+            outFx.readLocs[kHash] = loc;
+        }
+    };
+
+    std::function<void(const ast::Expr*, bool)> walkExpr;
+    std::function<void(const ast::Stmt*)> walkStmt;
+
+    auto walkLValueIndices = [&](const ast::Expr* e) {
+        while (e) {
+            if (e->kind == ExprKind::Index) {
+                auto& idx = static_cast<const IndexExpr&>(*e);
+                if (idx.index) walkExpr(idx.index.get(), /*inLValRoot=*/false);
+                e = idx.array.get();
+            } else if (e->kind == ExprKind::Field) {
+                e = static_cast<const FieldExpr&>(*e).object.get();
+            } else if (e->kind == ExprKind::TupleIndex) {
+                e = static_cast<const TupleIndexExpr&>(*e).tuple.get();
+            } else if (e->kind == ExprKind::Unary && static_cast<const UnaryExpr&>(*e).op == UnaryOp::Deref) {
+                e = static_cast<const UnaryExpr&>(*e).operand.get();
+            } else {
+                if (e->kind != ExprKind::Identifier && e->kind != ExprKind::This) {
+                    walkExpr(e, false);
+                }
+                break;
+            }
+        }
+    };
+
+    walkExpr = [&](const ast::Expr* e, bool /*unused*/) {
+        if (!e) return;
+        switch (e->kind) {
+            case ExprKind::Identifier: {
+                recordAccess(e, false, e->loc);
+                break;
+            }
+            case ExprKind::Field:
+            case ExprKind::TupleIndex: {
+                if (isPureLValueChain(e)) {
+                    recordAccess(e, false, e->loc);
+                    walkLValueIndices(e);
+                } else if (e->kind == ExprKind::Field) {
+                    walkExpr(static_cast<const FieldExpr&>(*e).object.get(), false);
+                } else {
+                    walkExpr(static_cast<const TupleIndexExpr&>(*e).tuple.get(), false);
+                }
+                break;
+            }
+            case ExprKind::Index: {
+                auto& idx = static_cast<const IndexExpr&>(*e);
+                if (isPureLValueChain(e)) {
+                    recordAccess(e, false, e->loc);
+                    walkLValueIndices(e);
+                } else {
+                    walkExpr(idx.array.get(), false);
+                    if (idx.index) walkExpr(idx.index.get(), false);
+                }
+                break;
+            }
+            case ExprKind::Unary: {
+                auto& un = static_cast<const UnaryExpr&>(*e);
+                if (un.op == UnaryOp::PreInc || un.op == UnaryOp::PreDec ||
+                    un.op == UnaryOp::PostInc || un.op == UnaryOp::PostDec) {
+                    if (isPureLValueChain(un.operand.get())) {
+                        recordAccess(un.operand.get(), true, e->loc);
+                        walkLValueIndices(un.operand.get());
+                    } else {
+                        walkExpr(un.operand.get(), false);
+                    }
+                } else if (un.op == UnaryOp::AddrOf) {
+                    bool isConstL = isExprConstLValue(un.operand.get());
+                    if (isPureLValueChain(un.operand.get())) {
+                        recordAccess(un.operand.get(), !isConstL, e->loc);
+                        walkLValueIndices(un.operand.get());
+                    } else {
+                        walkExpr(un.operand.get(), false);
+                    }
+                } else if (un.op == UnaryOp::Deref) {
+                    if (isPureLValueChain(e)) {
+                        recordAccess(e, false, e->loc);
+                        walkLValueIndices(e);
+                    } else {
+                        walkExpr(un.operand.get(), false);
+                    }
+                } else {
+                    walkExpr(un.operand.get(), false);
+                }
+                break;
+            }
+            case ExprKind::Binary: {
+                auto& bin = static_cast<const BinaryExpr&>(*e);
+                walkExpr(bin.lhs.get(), false);
+                walkExpr(bin.rhs.get(), false);
+                break;
+            }
+            case ExprKind::Assign: {
+                auto& as = static_cast<const AssignExpr&>(*e);
+                if (isPureLValueChain(as.target.get())) {
+                    recordAccess(as.target.get(), true, e->loc);
+                    walkLValueIndices(as.target.get());
+                } else {
+                    walkExpr(as.target.get(), false);
+                }
+                walkExpr(as.value.get(), false);
+                break;
+            }
+            case ExprKind::MethodCall: {
+                auto& mc = static_cast<const MethodCallExpr&>(*e);
+                const Type* objTy = getExprType(mc.object.get());
+                const Type* baseTy = (objTy && objTy->isReference()) ? objTy->elementType : objTy;
+                if (isThreadSafeConcurrentType(baseTy)) {
+                    for (const auto& a : mc.args) walkExpr(a.get(), false);
+                    break;
+                }
+                bool isMut = true;
+                if (baseTy && baseTy->isSlab()) {
+                    isMut = (mc.methodName == "insert" || mc.methodName == "remove" || mc.methodName == "clear");
+                } else if (baseTy && baseTy->isRecord()) {
+                    if (auto m = baseTy->findMethod(mc.methodName)) isMut = !m->isConst;
+                } else if (baseTy && baseTy->isHandle()) {
+                    isMut = false;
+                }
+                if (isPureLValueChain(mc.object.get())) {
+                    recordAccess(mc.object.get(), isMut, e->loc);
+                    walkLValueIndices(mc.object.get());
+                } else {
+                    walkExpr(mc.object.get(), false);
+                }
+                if (baseTy && baseTy->isSlab() && mc.methodName == "try_get" && mc.args.size() >= 2) {
+                    walkExpr(mc.args[0].get(), false);
+                    if (isPureLValueChain(mc.args[1].get())) {
+                        recordAccess(mc.args[1].get(), true, mc.args[1]->loc);
+                        walkLValueIndices(mc.args[1].get());
+                    } else {
+                        walkExpr(mc.args[1].get(), false);
+                    }
+                } else {
+                    for (const auto& a : mc.args) walkExpr(a.get(), false);
+                }
+                break;
+            }
+            case ExprKind::Call: {
+                auto& ce = static_cast<const CallExpr&>(*e);
+                bool isAtomic = ce.callee.rfind("__builtin_atomic_", 0) == 0;
+                if (isAtomic) {
+                    if (!ce.args.empty()) walkLValueIndices(ce.args[0].get());
+                    for (size_t i = 1; i < ce.args.size(); ++i) walkExpr(ce.args[i].get(), false);
+                    break;
+                }
+                bool firstIsMut = (ce.callee == "move" || ce.callee == "__builtin_free" || ce.callee == "mem::free" ||
+                                   ce.callee == "__builtin_realloc" || ce.callee == "mem::realloc" ||
+                                   ce.callee == "__builtin_memcpy" || ce.callee == "mem::copy" ||
+                                   ce.callee == "__builtin_memmove" || ce.callee == "mem::move" ||
+                                   ce.callee == "__builtin_memset" || ce.callee == "mem::set" ||
+                                   ce.callee == "__builtin_set_unchecked" || ce.callee == "mem::set_unchecked" ||
+                                   ce.callee == "getInput" || ce.callee == "readLine");
+                for (size_t i = 0; i < ce.args.size(); ++i) {
+                    bool argMut = (i == 0 && firstIsMut);
+                    if (!argMut && i == 0) { /* regular args checked below */ }
+                    if (argMut && isPureLValueChain(ce.args[i].get())) {
+                        recordAccess(ce.args[i].get(), true, ce.args[i]->loc);
+                        walkLValueIndices(ce.args[i].get());
+                    } else {
+                        walkExpr(ce.args[i].get(), false);
+                    }
+                }
+                break;
+            }
+            case ExprKind::Cast:
+                walkExpr(static_cast<const CastExpr&>(*e).operand.get(), false);
+                break;
+            case ExprKind::ArrayInit:
+                for (const auto& el : static_cast<const ArrayInitExpr&>(*e).elements) walkExpr(el.get(), false);
+                break;
+            case ExprKind::CompoundInit:
+                for (const auto& f : static_cast<const CompoundInitExpr&>(*e).fields) walkExpr(f.value.get(), false);
+                break;
+            case ExprKind::Construct:
+                for (const auto& a : static_cast<const ConstructExpr&>(*e).args) walkExpr(a.get(), false);
+                break;
+            case ExprKind::Tuple:
+                for (const auto& el : static_cast<const TupleExpr&>(*e).elements) walkExpr(el.get(), false);
+                break;
+            case ExprKind::Ternary: {
+                auto& te = static_cast<const TernaryExpr&>(*e);
+                walkExpr(te.condition.get(), false);
+                walkExpr(te.thenExpr.get(), false);
+                walkExpr(te.elseExpr.get(), false);
+                break;
+            }
+            case ExprKind::Await:
+                walkExpr(static_cast<const AwaitExpr&>(*e).operand.get(), false);
+                break;
+            case ExprKind::Try:
+                walkExpr(static_cast<const TryExpr&>(*e).operand.get(), false);
+                break;
+            case ExprKind::Match: {
+                auto& me = static_cast<const MatchExpr&>(*e);
+                walkExpr(me.expr.get(), false);
+                for (const auto& c : me.cases) {
+                    if (c.guard) walkExpr(c.guard.get(), false);
+                    if (c.body) walkStmt(c.body.get());
+                }
+                break;
+            }
+            case ExprKind::Lambda: {
+                auto& le = static_cast<const LambdaExpr&>(*e);
+                std::vector<std::string> added;
+                for (const auto& p : le.params) {
+                    if (spawnLocals.insert(p.name).second) added.push_back(p.name);
+                }
+                if (le.exprBody) walkExpr(le.exprBody.get(), false);
+                if (le.blockBody) walkStmt(le.blockBody.get());
+                for (const auto& n : added) spawnLocals.erase(n);
+                break;
+            }
+            default:
+                break;
+        }
+    };
+
+    walkStmt = [&](const ast::Stmt* s) {
+        if (!s) return;
+        switch (s->kind) {
+            case StmtKind::Block:
+                for (const auto& st : static_cast<const BlockStmt&>(*s).stmts) walkStmt(st.get());
+                break;
+            case StmtKind::VarDecl: {
+                auto& v = static_cast<const VarDeclStmt&>(*s);
+                if (v.initializer) walkExpr(v.initializer.get(), false);
+                spawnLocals.insert(v.name);
+                break;
+            }
+            case StmtKind::DestructureVarDecl: {
+                auto& ds = static_cast<const DestructureVarDeclStmt&>(*s);
+                if (ds.initializer) walkExpr(ds.initializer.get(), false);
+                for (const auto& n : ds.names) spawnLocals.insert(n);
+                break;
+            }
+            case StmtKind::Expr:
+                walkExpr(static_cast<const ExprStmt&>(*s).expr.get(), false);
+                break;
+            case StmtKind::Return:
+                walkExpr(static_cast<const ReturnStmt&>(*s).value.get(), false);
+                break;
+            case StmtKind::If: {
+                auto& i = static_cast<const IfStmt&>(*s);
+                walkExpr(i.condition.get(), false);
+                walkStmt(i.thenBlock.get());
+                walkStmt(i.elseBlock.get());
+                break;
+            }
+            case StmtKind::While: {
+                auto& w = static_cast<const WhileStmt&>(*s);
+                walkExpr(w.condition.get(), false);
+                walkStmt(w.body.get());
+                break;
+            }
+            case StmtKind::For: {
+                auto& f = static_cast<const ForStmt&>(*s);
+                walkStmt(f.init.get());
+                walkExpr(f.condition.get(), false);
+                walkExpr(f.increment.get(), false);
+                walkStmt(f.body.get());
+                break;
+            }
+            case StmtKind::Match: {
+                auto& m = static_cast<const MatchStmt&>(*s);
+                walkExpr(m.expr.get(), false);
+                for (const auto& c : m.cases) {
+                    std::vector<std::string> added;
+                    for (const auto& b : c.pattern.bindings) {
+                        if (spawnLocals.insert(b).second) added.push_back(b);
+                    }
+                    if (c.guard) walkExpr(c.guard.get(), false);
+                    walkStmt(c.body.get());
+                    for (const auto& b : added) spawnLocals.erase(b);
+                }
+                break;
+            }
+            case StmtKind::Region:
+                walkStmt(static_cast<const RegionStmt&>(*s).body.get());
+                break;
+            case StmtKind::TaskScope:
+                walkStmt(static_cast<const TaskScopeStmt&>(*s).body.get());
+                break;
+            case StmtKind::Spawn:
+                walkStmt(static_cast<const SpawnStmt&>(*s).body.get());
+                break;
+            default:
+                break;
+        }
+    };
+
+    walkStmt(stmt);
+}
+
+void TypeChecker::checkSpawnConflict(const SpawnEffects& newFx, bool isInLoop, SourceLocation defaultLoc) {
+    if (taskScopeStack_.empty()) return;
+    auto& tracker = taskScopeStack_.back();
+    if (isInLoop) {
+        for (const auto& [wh, wKey] : newFx.writes) {
+            if (wKey.find("[?]") == std::string::npos) {
+                SourceLocation wLoc = newFx.writeLocs.count(wh) ? newFx.writeLocs.at(wh) : defaultLoc;
+                diag_.report(wLoc, Severity::Error,
+                             "data-race safety violation: spawned task inside loop mutates shared variable '" + wKey + "'");
+            }
+        }
+    }
+    for (const auto& prev : tracker.spawns) {
+        for (const auto& [wh, wKey] : newFx.writes) {
+            SourceLocation wLoc = newFx.writeLocs.count(wh) ? newFx.writeLocs.at(wh) : defaultLoc;
+            for (const auto& [pw, pwKey] : prev.writes) {
+                (void)pw;
+                if (spawnKeysConflict(wKey, pwKey)) {
+                    diag_.report(wLoc, Severity::Error,
+                                 "data-race safety violation: concurrent writes to '" + wKey +
+                                 "' across spawned tasks inside task_scope");
+                }
+            }
+            for (const auto& [pr, prKey] : prev.reads) {
+                (void)pr;
+                if (spawnKeysConflict(wKey, prKey)) {
+                    diag_.report(wLoc, Severity::Error,
+                                 "data-race safety violation: write to '" + wKey +
+                                 "' races with concurrent read of '" + prKey + "' in spawned task");
+                }
+            }
+        }
+        for (const auto& [rh, rKey] : newFx.reads) {
+            SourceLocation rLoc = newFx.readLocs.count(rh) ? newFx.readLocs.at(rh) : defaultLoc;
+            for (const auto& [pw, pwKey] : prev.writes) {
+                (void)pw;
+                if (spawnKeysConflict(rKey, pwKey)) {
+                    diag_.report(rLoc, Severity::Error,
+                                 "data-race safety violation: read of '" + rKey +
+                                 "' races with concurrent write to '" + pwKey + "' in spawned task");
+                }
+            }
+        }
+    }
+}
+
+void TypeChecker::recordParallelRead(const ast::Expr* expr) {
+    if (parallelLoopScopeDepth_ == 0 || !expr || expr->kind != ExprKind::Index) return;
+    auto& idx = static_cast<const IndexExpr&>(*expr);
+    if (!idx.array || idx.array->kind != ExprKind::Identifier) return;
+    auto arrName = static_cast<const IdentifierExpr&>(*idx.array).name;
+    size_t arrDepth = syms_.lookupScopeDepth(arrName);
+    if (arrDepth == 0 || arrDepth >= parallelLoopScopeDepth_) return;
+
+    bool exactIndVar = false;
+    if (idx.index && idx.index->kind == ExprKind::Identifier) {
+        if (parallelLoopInductionVars_.count(static_cast<const IdentifierExpr&>(*idx.index).name)) {
+            exactIndVar = true;
+        }
+    }
+    if (!exactIndVar) {
+        // Non-diagonal / shifted index read (e.g. arr[i - 1], arr[0], arr[k])
+        parallelLoopReadArrays_.insert(arrName);
+        if (parallelLoopWrittenArrays_.count(arrName)) {
+            diag_.report(expr->loc, Severity::Error,
+                         "data-race safety violation: loop-carried dependency on array '" + arrName +
+                         "' in parallel loop; iterations read and write across iteration boundaries");
+        }
+    }
+}
+
+void TypeChecker::validateMutationAccess(const ast::Expr* targetExpr, const std::string& actionDesc,
+                                         SourceLocation loc, bool /*isAddressTaken*/) {
+    if (!targetExpr) return;
+    std::string constReason;
+    if (isExprConstLValue(targetExpr, &constReason)) {
+        diag_.report(loc, Severity::Error, constReason.empty() ? ("cannot " + actionDesc + " const value") : constReason);
+    }
+
+    // Parallel loop race checks across arbitrary lvalue chains
+    if (parallelLoopScopeDepth_ > 0) {
+        const ast::Expr* root = targetExpr;
+        int indexCount = 0;
+        const IndexExpr* rootIdx = nullptr;
+        bool hasDeref = false;
+        while (root) {
+            if (root->kind == ExprKind::Field) {
+                auto& fe = static_cast<const FieldExpr&>(*root);
+                if (fe.isArrow) hasDeref = true;
+                root = fe.object.get();
+            } else if (root->kind == ExprKind::TupleIndex) {
+                root = static_cast<const TupleIndexExpr&>(*root).tuple.get();
+            } else if (root->kind == ExprKind::Index) {
+                rootIdx = static_cast<const IndexExpr*>(root);
+                ++indexCount;
+                root = rootIdx->array.get();
+            } else if (root->kind == ExprKind::Unary && static_cast<const UnaryExpr&>(*root).op == UnaryOp::Deref) {
+                hasDeref = true;
+                break;
+            } else {
+                break;
+            }
+        }
+        if (hasDeref) {
+            diag_.report(loc, Severity::Error,
+                         "data-race safety violation: mutation through pointer dereference inside parallel loop is disallowed");
+        } else if (root && root->kind == ExprKind::Identifier) {
+            const std::string& rName = static_cast<const IdentifierExpr&>(*root).name;
+            size_t rDepth = syms_.lookupScopeDepth(rName);
+            if (rDepth > 0 && rDepth < parallelLoopScopeDepth_) {
+                if (indexCount == 0) {
+                    if (!parallelLoopInductionVars_.count(rName) && !activeReductionVars_.count(rName)) {
+                        diag_.report(loc, Severity::Error,
+                                     "data-race safety violation: mutation of outer scalar or aggregate '" + rName +
+                                     "' is disallowed inside parallel loop; use a parallel reduction or lane-local variable");
+                    }
+                } else {
+                    bool isDisjoint = false;
+                    // Only single top-level index over linear induction var expr: arr[i] / arr[i +- c] / arr[i].field
+                    const ast::Expr* outerIdxBase = rootIdx->array.get();
+                    if (indexCount == 1 && outerIdxBase && outerIdxBase->kind == ExprKind::Identifier && rootIdx->index) {
+                        for (const auto& indVar : parallelLoopInductionVars_) {
+                            if (rootIdx->index->kind == ExprKind::Identifier &&
+                                static_cast<const IdentifierExpr&>(*rootIdx->index).name == indVar) {
+                                isDisjoint = true;
+                                break;
+                            } else if (rootIdx->index->kind == ExprKind::Binary) {
+                                auto& bin = static_cast<const BinaryExpr&>(*rootIdx->index);
+                                if ((bin.op == BinaryOp::Add || bin.op == BinaryOp::Sub) &&
+                                    bin.lhs->kind == ExprKind::Identifier &&
+                                    static_cast<const IdentifierExpr&>(*bin.lhs).name == indVar &&
+                                    bin.rhs->kind == ExprKind::IntLiteral) {
+                                    isDisjoint = true;
+                                    break;
+                                }
+                                if (bin.op == BinaryOp::Add &&
+                                    bin.rhs->kind == ExprKind::Identifier &&
+                                    static_cast<const IdentifierExpr&>(*bin.rhs).name == indVar &&
+                                    bin.lhs->kind == ExprKind::IntLiteral) {
+                                    isDisjoint = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    parallelLoopWrittenArrays_.insert(rName);
+                    if (!isDisjoint) {
+                        diag_.report(loc, Severity::Error,
+                                     "data-race safety violation: array write index in parallel loop is non-disjoint and may cause concurrent writes to the same element");
+                    } else if (parallelLoopReadArrays_.count(rName)) {
+                        diag_.report(loc, Severity::Error,
+                                     "data-race safety violation: loop-carried dependency on array '" + rName +
+                                     "' in parallel loop; iterations read and write across iteration boundaries");
+                    }
+                }
+            }
+        }
+    }
+}
+
+void TypeChecker::registerBorrowsInInitializer(const std::string& borrowerBase, const Type* targetTy,
+                                               const ast::Expr* initExpr, size_t scopeDepth, SourceLocation loc) {
+    if (!initExpr || !targetTy) return;
+    if (initExpr->kind == ExprKind::Unary && static_cast<const UnaryExpr&>(*initExpr).op == UnaryOp::AddrOf) {
+        auto& un = static_cast<const UnaryExpr&>(*initExpr);
+        auto [tStr, rTarget] = std::pair<std::string, std::string>{"", ""};
+        // Delegate to normal borrow registration using borrowerBase
+        if (un.operand->kind == ExprKind::Identifier) {
+            auto n = static_cast<const IdentifierExpr&>(*un.operand).name;
+            auto sym = syms_.lookup(n);
+            if (sym && sym->type && sym->type->isRef()) {
+                for (const auto& frame : activeBorrowsStack_) {
+                    for (const auto& b : frame) {
+                        if (b.borrower == n) { tStr = b.target; rTarget = b.rootTarget; break; }
+                    }
+                    if (!tStr.empty()) break;
+                }
+            }
+            if (tStr.empty()) { tStr = n; rTarget = n; }
+        } else {
+            // Field/Index
+            uint64_t bid = 0;
+            std::string rk;
+            tStr = buildSpawnAccessKey(un.operand.get(), syms_, bid, rk);
+            rTarget = rk;
+        }
+        if (!tStr.empty()) {
+            bool isMut = targetTy->isReference() ? !targetTy->isConstRef : true;
+            registerBorrow(borrowerBase, tStr, rTarget, isMut, scopeDepth, loc);
+        }
+        return;
+    }
+    if (initExpr->kind == ExprKind::CompoundInit && targetTy->isRecord()) {
+        auto& cie = static_cast<const CompoundInitExpr&>(*initExpr);
+        for (size_t i = 0; i < cie.fields.size(); ++i) {
+            const StructFieldType* sft = cie.fields[i].fieldName.empty()
+                ? (i < targetTy->structFields.size() ? &targetTy->structFields[i] : nullptr)
+                : targetTy->findField(cie.fields[i].fieldName);
+            if (sft && sft->type) {
+                registerBorrowsInInitializer(borrowerBase + "." + sft->name, sft->type, cie.fields[i].value.get(), scopeDepth, loc);
+            }
+        }
+        return;
+    }
+    if (initExpr->kind == ExprKind::ArrayInit && (targetTy->isArray() || targetTy->isArrayView())) {
+        auto& aie = static_cast<const ArrayInitExpr&>(*initExpr);
+        if (targetTy->elementType) {
+            for (size_t i = 0; i < aie.elements.size(); ++i) {
+                registerBorrowsInInitializer(borrowerBase + "[" + std::to_string(i) + "]",
+                                             targetTy->elementType, aie.elements[i].get(), scopeDepth, loc);
+            }
+        }
+        return;
+    }
+    if (initExpr->kind == ExprKind::Tuple && targetTy->isTuple()) {
+        auto& te = static_cast<const TupleExpr&>(*initExpr);
+        for (size_t i = 0; i < te.elements.size() && i < targetTy->tupleElements.size(); ++i) {
+            registerBorrowsInInitializer(borrowerBase + "." + std::to_string(i),
+                                         targetTy->tupleElements[i], te.elements[i].get(), scopeDepth, loc);
+        }
+    }
+}
+
+ProvenanceSet TypeChecker::computeAddrOfProvenance(const ast::Expr& targetExpr) const {
+    if (targetExpr.kind == ExprKind::Identifier) {
+        const std::string& name = static_cast<const IdentifierExpr&>(targetExpr).name;
+        auto sym = syms_.lookup(name);
+        if (!sym && currentRecord_) {
+            return ProvenanceSet(ProvenanceKind::ThisBorrow, 0, "this");
+        }
+        if (sym) {
+            size_t sDepth = syms_.lookupScopeDepth(name);
+            if (sym->type && sym->type->isRef()) {
+                // Address of a Tamarin reference alias &r refers to r's underlying target
+                ProvenanceSet p = getVarProvenance(name);
+                if (p.empty()) p = sym->provenance;
+                if (!p.empty()) return p;
+            }
+            if (sym->regionId > 0) return ProvenanceSet(ProvenanceKind::LocalRegion, sym->regionId, name);
+            if (sDepth == 1 || sym->isGlobal || sym->provenance.hasStaticStorage()) {
+                return ProvenanceSet(ProvenanceKind::StaticStorage, 0, name);
+            }
+            // By-value parameters and stack locals live in the callee stack frame
+            return ProvenanceSet(ProvenanceKind::LocalStack, sDepth > 0 ? sDepth : syms_.depth(), name);
+        }
+    } else if (targetExpr.kind == ExprKind::Field) {
+        auto& fe = static_cast<const FieldExpr&>(targetExpr);
+        const Type* objTy = getExprType(fe.object.get());
+        if (fe.isArrow || (objTy && objTy->isReference())) {
+            ProvenanceSet opProv = getExprProvenance(fe.object.get());
+            if (!opProv.empty()) return opProv;
+            uint64_t objRid = getExprRegionProvenance(fe.object.get());
+            if (objRid > 0) return ProvenanceSet(ProvenanceKind::LocalRegion, objRid);
+        }
+        return computeAddrOfProvenance(*fe.object);
+    } else if (targetExpr.kind == ExprKind::Index) {
+        auto& idx = static_cast<const IndexExpr&>(targetExpr);
+        const Type* arrTy = getExprType(idx.array.get());
+        if (arrTy && (arrTy->isArrayView() || arrTy->isPointer() || arrTy->isRef())) {
+            ProvenanceSet arrProv = getExprProvenance(idx.array.get());
+            if (!arrProv.empty()) return arrProv;
+            uint64_t arrRid = getExprRegionProvenance(idx.array.get());
+            if (arrRid > 0) return ProvenanceSet(ProvenanceKind::LocalRegion, arrRid);
+        }
+        return computeAddrOfProvenance(*idx.array);
+    } else if (targetExpr.kind == ExprKind::TupleIndex) {
+        return computeAddrOfProvenance(*static_cast<const TupleIndexExpr&>(targetExpr).tuple);
+    } else if (targetExpr.kind == ExprKind::Unary && static_cast<const UnaryExpr&>(targetExpr).op == UnaryOp::Deref) {
+        const auto* inner = static_cast<const UnaryExpr&>(targetExpr).operand.get();
+        ProvenanceSet p = getExprProvenance(inner);
+        if (!p.empty()) return p;
+        uint64_t rid = getExprRegionProvenance(inner);
+        if (rid > 0) return ProvenanceSet(ProvenanceKind::LocalRegion, rid);
+    }
+    ProvenanceSet opProv = getExprProvenance(&targetExpr);
+    if (!opProv.empty()) return opProv;
+    uint64_t opRid = getExprRegionProvenance(&targetExpr);
+    if (opRid > 0) return ProvenanceSet(ProvenanceKind::LocalRegion, opRid);
+    return {};
+}
+
 TypeChecker::ConstEvalResult TypeChecker::evalIntConstExpr(const ast::Expr& expr) const {
+    return evalIntConstExprImpl(expr, 0);
+}
+
+TypeChecker::ConstEvalResult TypeChecker::evalIntConstExprImpl(const ast::Expr& expr, int depth) const {
     ConstEvalResult res;
+    if (depth > MAX_TYPE_DEPTH) return res;
     switch (expr.kind) {
         case ExprKind::IntLiteral: {
             auto& lit = static_cast<const IntLiteralExpr&>(expr);
@@ -711,57 +2216,116 @@ TypeChecker::ConstEvalResult TypeChecker::evalIntConstExpr(const ast::Expr& expr
         }
         case ExprKind::Cast: {
             auto& c = static_cast<const CastExpr&>(expr);
-            auto opRes = evalIntConstExpr(*c.operand);
+            auto opRes = evalIntConstExprImpl(*c.operand, depth + 1);
             if (!opRes.isConst) return res;
             if (opRes.overflow || opRes.divByZero) return opRes;
+            int64_t val = opRes.value;
+            if (c.targetType && c.targetType->kind == TypeNodeKind::Primitive) {
+                auto pk = static_cast<const PrimitiveTypeNode&>(*c.targetType).primKind;
+                switch (pk) {
+                    case PrimitiveKind::Bool:          val = (val != 0) ? 1 : 0; break;
+                    case PrimitiveKind::I8:            val = static_cast<int8_t>(val); break;
+                    case PrimitiveKind::U8:
+                    case PrimitiveKind::Char:
+                    case PrimitiveKind::Byte:
+                    case PrimitiveKind::UnsignedChar:  val = static_cast<uint8_t>(val); break;
+                    case PrimitiveKind::I16:
+                    case PrimitiveKind::Short:         val = static_cast<int16_t>(val); break;
+                    case PrimitiveKind::U16:
+                    case PrimitiveKind::UnsignedShort: val = static_cast<uint16_t>(val); break;
+                    case PrimitiveKind::I32:
+                    case PrimitiveKind::Int:           val = static_cast<int32_t>(val); break;
+                    case PrimitiveKind::U32:
+                    case PrimitiveKind::UnsignedInt:   val = static_cast<int64_t>(static_cast<uint32_t>(val)); break;
+                    default: break;
+                }
+            }
             res.isConst = true;
-            res.value = opRes.value;
+            res.value = val;
             return res;
         }
         case ExprKind::Identifier: {
             auto& id = static_cast<const IdentifierExpr&>(expr);
-            auto val = getConstValue(id.name);
-            if (val.has_value()) {
-                res.isConst = true;
-                res.value = *val;
+            size_t colonPos = id.name.find("::");
+            if (colonPos != std::string::npos && currentModuleScope_) {
+                std::string prefix = id.name.substr(0, colonPos);
+                std::string member = id.name.substr(colonPos + 2);
+                auto ait = currentModuleScope_->aliasToModule.find(prefix);
+                if (ait != currentModuleScope_->aliasToModule.end()) {
+                    const ModuleScope* targetMod = ait->second;
+                    auto sit = targetMod->exportedSymbols.find(member);
+                    if (sit != targetMod->exportedSymbols.end() && sit->second.isConst) {
+                        if (sit->second.constIntValue.has_value()) {
+                            res.isConst = true;
+                            res.value = *sit->second.constIntValue;
+                            return res;
+                        }
+                        auto mVal = getConstValue(sit->second.mangledName);
+                        if (mVal.has_value()) {
+                            res.isConst = true;
+                            res.value = *mVal;
+                            return res;
+                        }
+                    }
+                }
+                return res;
+            }
+            if (auto sym = syms_.lookup(id.name)) {
+                if (sym->isConst) {
+                    if (sym->constIntValue.has_value()) {
+                        res.isConst = true;
+                        res.value = *sym->constIntValue;
+                        return res;
+                    }
+                    auto sVal = getConstValue(sym->mangledName.empty() ? sym->name : sym->mangledName);
+                    if (sVal.has_value()) {
+                        res.isConst = true;
+                        res.value = *sVal;
+                        return res;
+                    }
+                }
+                // Found in current lexical scope, do not fall back to shadowed global constants
                 return res;
             }
             if (currentModuleScope_) {
                 auto it = currentModuleScope_->symbols.find(id.name);
                 if (it != currentModuleScope_->symbols.end() && it->second.isConst) {
-                    auto mVal = getConstValue(it->second.name);
+                    if (it->second.constIntValue.has_value()) {
+                        res.isConst = true;
+                        res.value = *it->second.constIntValue;
+                        return res;
+                    }
+                    auto mVal = getConstValue(it->second.mangledName.empty() ? it->second.name : it->second.mangledName);
                     if (mVal.has_value()) {
                         res.isConst = true;
                         res.value = *mVal;
                         return res;
                     }
                 }
+                return res;
             }
-            auto sym = syms_.lookup(id.name);
-            if (sym && sym->isConst) {
-                auto sVal = getConstValue(sym->name);
-                if (sVal.has_value()) {
-                    res.isConst = true;
-                    res.value = *sVal;
-                    return res;
-                }
+            auto val = getConstValue(id.name);
+            if (val.has_value()) {
+                res.isConst = true;
+                res.value = *val;
+                return res;
             }
             return res;
         }
         case ExprKind::Ternary: {
             auto& t = static_cast<const TernaryExpr&>(expr);
-            auto cond = evalIntConstExpr(*t.condition);
+            auto cond = evalIntConstExprImpl(*t.condition, depth + 1);
             if (!cond.isConst) return res;
             if (cond.overflow || cond.divByZero) return cond;
             if (cond.value != 0) {
-                return evalIntConstExpr(*t.thenExpr);
+                return evalIntConstExprImpl(*t.thenExpr, depth + 1);
             } else {
-                return evalIntConstExpr(*t.elseExpr);
+                return evalIntConstExprImpl(*t.elseExpr, depth + 1);
             }
         }
         case ExprKind::Unary: {
             auto& u = static_cast<const UnaryExpr&>(expr);
-            auto opRes = evalIntConstExpr(*u.operand);
+            auto opRes = evalIntConstExprImpl(*u.operand, depth + 1);
             if (!opRes.isConst) return res;
             if (opRes.overflow || opRes.divByZero) return opRes;
             res.isConst = true;
@@ -782,7 +2346,7 @@ TypeChecker::ConstEvalResult TypeChecker::evalIntConstExpr(const ast::Expr& expr
         }
         case ExprKind::Binary: {
             auto& b = static_cast<const BinaryExpr&>(expr);
-            auto left = evalIntConstExpr(*b.lhs);
+            auto left = evalIntConstExprImpl(*b.lhs, depth + 1);
             if (!left.isConst) return res;
             if (left.overflow || left.divByZero) return left;
             if (b.op == BinaryOp::And) {
@@ -791,7 +2355,7 @@ TypeChecker::ConstEvalResult TypeChecker::evalIntConstExpr(const ast::Expr& expr
                     res.value = 0;
                     return res;
                 }
-                auto right = evalIntConstExpr(*b.rhs);
+                auto right = evalIntConstExprImpl(*b.rhs, depth + 1);
                 if (!right.isConst) return res;
                 if (right.overflow || right.divByZero) return right;
                 res.isConst = true;
@@ -804,14 +2368,14 @@ TypeChecker::ConstEvalResult TypeChecker::evalIntConstExpr(const ast::Expr& expr
                     res.value = 1;
                     return res;
                 }
-                auto right = evalIntConstExpr(*b.rhs);
+                auto right = evalIntConstExprImpl(*b.rhs, depth + 1);
                 if (!right.isConst) return res;
                 if (right.overflow || right.divByZero) return right;
                 res.isConst = true;
                 res.value = (right.value != 0) ? 1 : 0;
                 return res;
             }
-            auto right = evalIntConstExpr(*b.rhs);
+            auto right = evalIntConstExprImpl(*b.rhs, depth + 1);
             if (!right.isConst) return res;
             if (right.overflow || right.divByZero) return right;
             if (left.divByZero || right.divByZero) {
@@ -976,6 +2540,75 @@ void TypeChecker::popScope() {
     }
 }
 
+static std::string findActiveBorrowerRoot(
+    const ast::Expr* expr,
+    const std::vector<std::vector<TypeChecker::ActiveBorrow>>& activeBorrows) {
+    const ast::Expr* rootE = expr;
+    while (rootE) {
+        if (rootE->kind == ast::ExprKind::Field) rootE = static_cast<const ast::FieldExpr*>(rootE)->object.get();
+        else if (rootE->kind == ast::ExprKind::TupleIndex) rootE = static_cast<const ast::TupleIndexExpr*>(rootE)->tuple.get();
+        else if (rootE->kind == ast::ExprKind::Index) rootE = static_cast<const ast::IndexExpr*>(rootE)->array.get();
+        else if (rootE->kind == ast::ExprKind::Unary && static_cast<const ast::UnaryExpr*>(rootE)->op == ast::UnaryOp::Deref)
+            rootE = static_cast<const ast::UnaryExpr*>(rootE)->operand.get();
+        else break;
+    }
+    if (rootE && rootE->kind == ast::ExprKind::Identifier) {
+        const std::string& cand = static_cast<const ast::IdentifierExpr&>(*rootE).name;
+        for (const auto& frame : activeBorrows) {
+            for (const auto& b : frame) {
+                if (b.borrower == cand) return cand;
+            }
+        }
+    }
+    return "";
+}
+
+static std::pair<std::string, std::string> extractBorrowTargetImpl(
+    const ast::Expr* expr,
+    const SymbolTable& syms,
+    const std::vector<std::vector<TypeChecker::ActiveBorrow>>* activeBorrows) {
+    if (!expr) return {"", ""};
+    if (expr->kind == ast::ExprKind::Identifier) {
+        std::string n = static_cast<const ast::IdentifierExpr*>(expr)->name;
+        if (activeBorrows) {
+            auto sym = syms.lookup(n);
+            if (sym && sym->type && sym->type->isRef()) {
+                for (const auto& frame : *activeBorrows) {
+                    for (const auto& b : frame) {
+                        if (b.borrower == n) {
+                            return {b.target, b.rootTarget};
+                        }
+                    }
+                }
+            }
+        }
+        return {n, n};
+    }
+    if (expr->kind == ast::ExprKind::Field) {
+        auto& fe = static_cast<const ast::FieldExpr&>(*expr);
+        auto [innerTarget, root] = extractBorrowTargetImpl(fe.object.get(), syms, activeBorrows);
+        std::string t = innerTarget.empty() ? fe.fieldName : (innerTarget + "." + fe.fieldName);
+        return {t, root.empty() ? innerTarget : root};
+    }
+    if (expr->kind == ast::ExprKind::Index) {
+        auto& idx = static_cast<const ast::IndexExpr&>(*expr);
+        auto [innerTarget, root] = extractBorrowTargetImpl(idx.array.get(), syms, activeBorrows);
+        std::string idxStr = "?";
+        if (idx.index->kind == ast::ExprKind::IntLiteral) {
+            idxStr = std::to_string(static_cast<const ast::IntLiteralExpr&>(*idx.index).value);
+        } else if (idx.index->kind == ast::ExprKind::Identifier) {
+            idxStr = static_cast<const ast::IdentifierExpr&>(*idx.index).name;
+        }
+        std::string t = (innerTarget.empty() ? "arr" : innerTarget) + "[" + idxStr + "]";
+        return {t, root.empty() ? innerTarget : root};
+    }
+    if (expr->kind == ast::ExprKind::Unary &&
+        static_cast<const ast::UnaryExpr&>(*expr).op == ast::UnaryOp::Deref) {
+        return extractBorrowTargetImpl(static_cast<const ast::UnaryExpr&>(*expr).operand.get(), syms, activeBorrows);
+    }
+    return {"", ""};
+}
+
 static std::pair<std::string, std::string> extractBorrowTarget(const ast::Expr* expr) {
     if (!expr) return {"", ""};
     if (expr->kind == ast::ExprKind::Identifier) {
@@ -1095,12 +2728,26 @@ void TypeChecker::checkCallSiteBorrowSafety(const std::string& calleeName,
             auto paramTy = paramTypes[i];
             if (paramTy->isReference() && !paramTy->isConstRef) {
                 std::string tStr, rTarget;
-                if (args[i]->kind == ExprKind::Unary &&
-                    static_cast<UnaryExpr&>(*args[i]).op == UnaryOp::AddrOf) {
-                    auto& un = static_cast<UnaryExpr&>(*args[i]);
-                    std::tie(tStr, rTarget) = extractBorrowTarget(un.operand.get());
-                } else if (args[i]->kind == ExprKind::Identifier) {
-                    auto idName = static_cast<IdentifierExpr&>(*args[i]).name;
+                const ast::Expr* argRoot = args[i].get();
+                // Unwrap pointer arithmetic (e.g. &x + 0, p + 1) to trace underlying target
+                while (argRoot && argRoot->kind == ExprKind::Binary) {
+                    auto& bin = static_cast<const BinaryExpr&>(*argRoot);
+                    const Type* lTy = getExprType(bin.lhs.get());
+                    const Type* rTy = getExprType(bin.rhs.get());
+                    if (lTy && (lTy->isPointer() || lTy->isReference())) {
+                        argRoot = bin.lhs.get();
+                    } else if (rTy && (rTy->isPointer() || rTy->isReference())) {
+                        argRoot = bin.rhs.get();
+                    } else {
+                        break;
+                    }
+                }
+                if (argRoot && argRoot->kind == ExprKind::Unary &&
+                    static_cast<const UnaryExpr&>(*argRoot).op == UnaryOp::AddrOf) {
+                    auto& un = static_cast<const UnaryExpr&>(*argRoot);
+                    std::tie(tStr, rTarget) = extractBorrowTargetImpl(un.operand.get(), syms_, &activeBorrowsStack_);
+                } else if (argRoot && argRoot->kind == ExprKind::Identifier) {
+                    auto idName = static_cast<const IdentifierExpr&>(*argRoot).name;
                     for (const auto& frame : activeBorrowsStack_) {
                         for (const auto& b : frame) {
                             if (b.borrower == idName) {
@@ -1114,6 +2761,16 @@ void TypeChecker::checkCallSiteBorrowSafety(const std::string& calleeName,
                     if (tStr.empty()) {
                         tStr = idName;
                         rTarget = idName;
+                    }
+                } else if (argRoot) {
+                    ProvenanceSet argProv = getExprProvenance(argRoot);
+                    for (const auto& o : argProv.origins) {
+                        if ((o.kind == ProvenanceKind::LocalStack || o.kind == ProvenanceKind::ParameterBorrow) &&
+                            !o.detail.empty()) {
+                            tStr = o.detail;
+                            rTarget = o.detail;
+                            break;
+                        }
                     }
                 }
 
@@ -1228,10 +2885,12 @@ void TypeChecker::checkCallSiteBorrowSafety(const std::string& calleeName,
     }
 }
 
-bool TypeChecker::checkBorrowMutation(const std::string& targetOrRoot, const std::string& targetExprStr, SourceLocation loc) {
+bool TypeChecker::checkBorrowMutation(const std::string& targetOrRoot, const std::string& targetExprStr,
+                                      SourceLocation loc, const std::string& exemptBorrower) {
     for (const auto& frame : activeBorrowsStack_) {
         for (const auto& b : frame) {
             if (b.borrower == targetOrRoot) continue;
+            if (!exemptBorrower.empty() && b.borrower == exemptBorrower) continue;
             if (b.rootTarget == targetOrRoot || b.target == targetOrRoot || (!targetExprStr.empty() && b.target == targetExprStr)) {
                 diag_.report(loc, Severity::Error,
                              "cannot mutate '" + targetOrRoot + "' while active pointer '" + b.borrower + "' borrows it");
@@ -1265,12 +2924,24 @@ bool TypeChecker::isRValue(const ast::Expr* expr) {
         case ast::ExprKind::CompoundInit:
         case ast::ExprKind::ArrayInit:
         case ast::ExprKind::Match:
-        case ast::ExprKind::Ternary:
+        case ast::ExprKind::Await:
+        case ast::ExprKind::Try:
         case ast::ExprKind::IntLiteral:
         case ast::ExprKind::FloatLiteral:
         case ast::ExprKind::StringLiteral:
         case ast::ExprKind::BoolLiteral:
             return true;
+        case ast::ExprKind::Ternary: {
+            auto& t = static_cast<const ast::TernaryExpr&>(*expr);
+            return isRValue(t.thenExpr.get()) && isRValue(t.elseExpr.get());
+        }
+        case ast::ExprKind::Tuple: {
+            auto& tup = static_cast<const ast::TupleExpr&>(*expr);
+            for (const auto& el : tup.elements) {
+                if (!isRValue(el.get())) return false;
+            }
+            return true;
+        }
         default:
             return false;
     }
@@ -1386,7 +3057,11 @@ void TypeChecker::markArrayElementAssigned(const std::string& arrName, int64_t i
     for (auto it = uninitArrayElementsStack_.rbegin(); it != uninitArrayElementsStack_.rend(); ++it) {
         auto found = it->find(arrName);
         if (found != it->end()) {
-            found->second.erase(idx);
+            if (found->second.count(-1) > 0) {
+                if (idx >= 0) found->second.insert(idx);
+            } else {
+                found->second.erase(idx);
+            }
             return;
         }
     }
@@ -1406,6 +3081,9 @@ bool TypeChecker::isArrayElementUninitialized(const std::string& arrName, int64_
     for (auto it = uninitArrayElementsStack_.rbegin(); it != uninitArrayElementsStack_.rend(); ++it) {
         auto found = it->find(arrName);
         if (found != it->end()) {
+            if (found->second.count(-1) > 0) {
+                return found->second.count(idx) == 0;
+            }
             return found->second.count(idx) > 0;
         }
     }
@@ -1416,7 +3094,31 @@ bool TypeChecker::isArrayPartiallyInitialized(const std::string& arrName, int64_
     for (auto it = uninitArrayElementsStack_.rbegin(); it != uninitArrayElementsStack_.rend(); ++it) {
         auto found = it->find(arrName);
         if (found != it->end()) {
+            if (found->second.count(-1) > 0) return found->second.size() > 1;
             return !found->second.empty() && static_cast<int64_t>(found->second.size()) < totalSize;
+        }
+    }
+    return false;
+}
+
+bool TypeChecker::isArrayCompletelyUninitialized(const std::string& arrName, int64_t totalSize) const {
+    for (auto it = uninitArrayElementsStack_.rbegin(); it != uninitArrayElementsStack_.rend(); ++it) {
+        auto found = it->find(arrName);
+        if (found != it->end()) {
+            if (found->second.count(-1) > 0) return found->second.size() <= 1;
+            if (totalSize > 0) return static_cast<int64_t>(found->second.size()) >= totalSize;
+            return !found->second.empty();
+        }
+    }
+    return false;
+}
+
+bool TypeChecker::hasAnyUninitializedField(const std::string& varName, std::string* outFirstField) const {
+    for (auto it = uninitFieldsStack_.rbegin(); it != uninitFieldsStack_.rend(); ++it) {
+        auto found = it->find(varName);
+        if (found != it->end() && !found->second.empty()) {
+            if (outFirstField) *outFirstField = *found->second.begin();
+            return true;
         }
     }
     return false;
@@ -1529,10 +3231,28 @@ const Symbol* TypeChecker::findSymbol(const std::string& name, SourceLocation lo
         return nullptr;
     }
 
-    return syms_.lookup(name);
+    if (auto* s = syms_.lookup(name)) {
+        return s;
+    }
+    if (currentModuleScope_) {
+        auto it = currentModuleScope_->symbols.find(name);
+        if (it != currentModuleScope_->symbols.end()) {
+            return &it->second;
+        }
+    }
+    return nullptr;
 }
 
 const Type* TypeChecker::resolveType(const ast::TypeNode& node) {
+    return resolveTypeImpl(node, 0);
+}
+
+const Type* TypeChecker::resolveTypeImpl(const ast::TypeNode& node, int depth) {
+    if (depth > MAX_TYPE_DEPTH) {
+        diag_.report(node.loc, Severity::Error,
+                     "type nesting depth exceeds maximum supported limit of " + std::to_string(MAX_TYPE_DEPTH));
+        return tc_.getI32();
+    }
     switch (node.kind) {
         case TypeNodeKind::Primitive: {
             auto& pt = static_cast<const PrimitiveTypeNode&>(node);
@@ -1577,7 +3297,11 @@ const Type* TypeChecker::resolveType(const ast::TypeNode& node) {
         }
         case TypeNodeKind::Array: {
             auto& at = static_cast<const ArrayTypeNode&>(node);
-            auto elemTy = resolveType(*at.elementType);
+            auto elemTy = resolveTypeImpl(*at.elementType, depth + 1);
+            if (elemTy && elemTy->isVoid()) {
+                diag_.report(at.loc, Severity::Error, "cannot form array or slice of type 'void'");
+                elemTy = tc_.getI32();
+            }
             if (at.sizeExpr) {
                 // Fixed size array
                 auto eval = evalIntConstExpr(*at.sizeExpr);
@@ -1610,21 +3334,24 @@ const Type* TypeChecker::resolveType(const ast::TypeNode& node) {
                 auto tmplStruct = findGenericStruct(nt.name);
                 if (tmplStruct) {
                     std::vector<const Type*> resolvedArgs;
-                    for (const auto& ta : nt.typeArgs) resolvedArgs.push_back(resolveType(*ta));
+                    for (const auto& ta : nt.typeArgs) resolvedArgs.push_back(resolveTypeImpl(*ta, depth + 1));
                     return instantiateGenericStruct(*tmplStruct, resolvedArgs, nt.loc);
                 }
                 auto tmplEnum = findGenericEnum(nt.name);
                 if (tmplEnum) {
                     std::vector<const Type*> resolvedArgs;
-                    for (const auto& ta : nt.typeArgs) resolvedArgs.push_back(resolveType(*ta));
+                    for (const auto& ta : nt.typeArgs) resolvedArgs.push_back(resolveTypeImpl(*ta, depth + 1));
                     return instantiateGenericEnum(*tmplEnum, resolvedArgs, nt.loc);
                 }
                 if (nt.name == "Task" && nt.typeArgs.size() == 1) {
-                    auto inner = resolveType(*nt.typeArgs[0]);
+                    auto inner = resolveTypeImpl(*nt.typeArgs[0], depth + 1);
                     return tc_.getTask(inner);
                 }
                 if (nt.name == "Option" && nt.typeArgs.size() == 1) {
-                    auto inner = resolveType(*nt.typeArgs[0]);
+                    auto inner = resolveTypeImpl(*nt.typeArgs[0], depth + 1);
+                    if (inner && inner->isVoid()) {
+                        diag_.report(nt.loc, Severity::Error, "Option<void> is invalid; Option payload cannot be 'void'");
+                    }
                     bool isNiche = inner && inner->isHandle();
                     std::string optName = "Option<" + inner->toString() + ">";
                     auto existing = tc_.findEnum(optName);
@@ -1635,8 +3362,11 @@ const Type* TypeChecker::resolveType(const ast::TypeNode& node) {
                     return tc_.getEnum(optName, std::move(variants), isNiche);
                 }
                 if (nt.name == "Result" && nt.typeArgs.size() == 2) {
-                    auto okTy = resolveType(*nt.typeArgs[0]);
-                    auto errTy = resolveType(*nt.typeArgs[1]);
+                    auto okTy = resolveTypeImpl(*nt.typeArgs[0], depth + 1);
+                    auto errTy = resolveTypeImpl(*nt.typeArgs[1], depth + 1);
+                    if ((okTy && okTy->isVoid()) || (errTy && errTy->isVoid())) {
+                        diag_.report(nt.loc, Severity::Error, "Result type parameters cannot be 'void'");
+                    }
                     std::string resName = "Result<" + okTy->toString() + ", " + errTy->toString() + ">";
                     auto existing = tc_.findEnum(resName);
                     if (existing) return existing;
@@ -1650,21 +3380,30 @@ const Type* TypeChecker::resolveType(const ast::TypeNode& node) {
         }
         case TypeNodeKind::Reference: {
             auto& rt = static_cast<const ReferenceTypeNode&>(node);
-            auto refTy = resolveType(*rt.referentType);
+            auto refTy = resolveTypeImpl(*rt.referentType, depth + 1);
+            if (!rt.isPointer && refTy && refTy->isVoid()) {
+                diag_.report(rt.loc, Severity::Error, "cannot form reference '&void' to type 'void'");
+            }
             return tc_.getReference(refTy, rt.isConst, rt.isPointer);
         }
         case TypeNodeKind::Handle: {
             auto& ht = static_cast<const HandleTypeNode&>(node);
-            auto elemTy = resolveType(*ht.innerType);
+            auto elemTy = resolveTypeImpl(*ht.innerType, depth + 1);
+            if (elemTy && elemTy->isVoid()) {
+                diag_.report(ht.loc, Severity::Error, "Handle element type cannot be 'void'");
+            }
             return tc_.getHandle(elemTy);
         }
         case TypeNodeKind::Slab: {
             auto& st = static_cast<const SlabTypeNode&>(node);
-            auto elemTy = resolveType(*st.elementType);
+            auto elemTy = resolveTypeImpl(*st.elementType, depth + 1);
+            if (elemTy && elemTy->isVoid()) {
+                diag_.report(st.loc, Severity::Error, "Slab element type cannot be 'void'");
+            }
             int64_t cap = 0;
             if (st.capacityExpr) {
                 auto eval = evalIntConstExpr(*st.capacityExpr);
-                if (eval.isConst && !eval.overflow && eval.value > 0) {
+                if (eval.isConst && !eval.overflow && !eval.divByZero && eval.value > 0) {
                     cap = eval.value;
                 }
             }
@@ -1677,22 +3416,30 @@ const Type* TypeChecker::resolveType(const ast::TypeNode& node) {
             auto& tt = static_cast<const ast::TupleTypeNode&>(node);
             std::vector<const Type*> elemTypes;
             for (const auto& elem : tt.elements) {
-                elemTypes.push_back(resolveType(*elem));
+                auto elTy = resolveTypeImpl(*elem, depth + 1);
+                if (elTy && elTy->isVoid()) {
+                    diag_.report(elem->loc, Severity::Error, "tuple element cannot be of type 'void'");
+                }
+                elemTypes.push_back(elTy);
             }
             return tc_.getTuple(std::move(elemTypes));
         }
         case TypeNodeKind::Function: {
             auto& ft = static_cast<const ast::FunctionTypeNode&>(node);
-            auto retTy = resolveType(*ft.returnType);
+            auto retTy = resolveTypeImpl(*ft.returnType, depth + 1);
             std::vector<const Type*> paramTypes;
             for (const auto& p : ft.paramTypes) {
-                paramTypes.push_back(resolveType(*p));
+                auto pTy = resolveTypeImpl(*p, depth + 1);
+                if (pTy && pTy->isVoid()) {
+                    diag_.report(p->loc, Severity::Error, "function parameter cannot be of type 'void'");
+                }
+                paramTypes.push_back(pTy);
             }
             return tc_.getFunction(retTy, std::move(paramTypes));
         }
         case TypeNodeKind::Task: {
             auto& tt = static_cast<const ast::TaskTypeNode&>(node);
-            auto elemTy = tt.elementType ? resolveType(*tt.elementType) : tc_.getVoid();
+            auto elemTy = tt.elementType ? resolveTypeImpl(*tt.elementType, depth + 1) : tc_.getVoid();
             return tc_.getTask(elemTy);
         }
     }
@@ -1700,25 +3447,49 @@ const Type* TypeChecker::resolveType(const ast::TypeNode& node) {
 }
 
 void TypeChecker::checkCAbiType(const Type* ty, SourceLocation loc) {
-    if (!ty) return;
-    if (ty->isFunction()) {
-        diag_.report(loc, Severity::Error,
-                     "closure type '" + ty->toString() + "' has a 16-byte fat-pointer layout and cannot cross C ABI boundaries directly");
-        return;
-    }
-    if (ty->isTask()) {
-        diag_.report(loc, Severity::Error,
-                     "task type '" + ty->toString() + "' cannot cross C ABI boundaries directly");
-        return;
-    }
-    if (ty->isArrayView()) {
-        diag_.report(loc, Severity::Error,
-                     "slice type '" + ty->toString() + "' has a 16-byte fat-pointer layout and cannot cross C ABI boundaries directly; use raw pointer (*T) instead");
-        return;
-    }
-    if (ty->isReference() || ty->isArray()) {
-        checkCAbiType(ty->elementType, loc);
-    }
+    std::unordered_set<const Type*> visited;
+    auto checkImpl = [&](auto& self, const Type* t) -> void {
+        if (!t || !visited.insert(t).second) return;
+        if (t->isFunction()) {
+            diag_.report(loc, Severity::Error,
+                         "closure type '" + t->toString() + "' has a 16-byte fat-pointer layout and cannot cross C ABI boundaries directly");
+            return;
+        }
+        if (t->isTask()) {
+            diag_.report(loc, Severity::Error,
+                         "task type '" + t->toString() + "' cannot cross C ABI boundaries directly");
+            return;
+        }
+        if (t->isArrayView()) {
+            diag_.report(loc, Severity::Error,
+                         "slice type '" + t->toString() + "' has a 16-byte fat-pointer layout and cannot cross C ABI boundaries directly; use raw pointer (*T) instead");
+            return;
+        }
+        if (t->isSlab()) {
+            diag_.report(loc, Severity::Error,
+                         "slab type '" + t->toString() + "' cannot cross C ABI boundaries directly");
+            return;
+        }
+        if (t->isReference() || t->isArray()) {
+            self(self, t->elementType);
+        } else if (t->isTuple()) {
+            for (const auto* el : t->tupleElements) {
+                self(self, el);
+            }
+        } else if (t->isRecord()) {
+            for (const auto& f : t->structFields) {
+                if (f.name == "_vptr") continue;
+                self(self, f.type);
+            }
+        } else if (t->isEnum()) {
+            for (const auto& v : t->enumVariants) {
+                for (const auto* p : v.payloadTypes) {
+                    self(self, p);
+                }
+            }
+        }
+    };
+    checkImpl(checkImpl, ty);
 }
 
 void TypeChecker::checkFunctionCAbi(const ast::FunctionDecl& fn) {
@@ -1870,6 +3641,10 @@ const Type* TypeChecker::checkIdentifier(IdentifierExpr& expr) {
         if (currentRecord_) {
             auto f = currentRecord_->findField(expr.name);
             if (f) {
+                if (!activeLambdaStack_.empty()) {
+                    diag_.report(expr.loc, Severity::Error,
+                                 "cannot implicitly capture 'this' inside lambda expression when accessing field '" + expr.name + "'");
+                }
                 ProvenanceSet thisProv(ProvenanceKind::ThisBorrow, 0, "this");
                 setExprProvenance(&expr, thisProv);
                 return f->type ? f->type : tc_.getI32();
@@ -1916,7 +3691,7 @@ const Type* TypeChecker::checkIdentifier(IdentifierExpr& expr) {
     }
 
     const Type* retTy = sym->type;
-    if (sym->isConst && !retTy->isConst) {
+    if ((sym->isConst || (retTy && retTy->isConst)) && retTy && !retTy->isConst) {
         if (retTy->isArray()) {
             retTy = tc_.getArray(retTy->elementType, retTy->arraySize, true);
         } else if (retTy->isArrayView()) {
@@ -1927,6 +3702,25 @@ const Type* TypeChecker::checkIdentifier(IdentifierExpr& expr) {
 }
 
 const Type* TypeChecker::checkBinary(BinaryExpr& expr) {
+    auto propagateBinProv = [this](BinaryExpr& b, const Type* resTy) {
+        if (!resTy) return;
+        if (resTy->isPointer() || resTy->isReference() || resTy->isArrayView()) {
+            const Type* lTy = getExprType(b.lhs.get());
+            const Type* rTy = getExprType(b.rhs.get());
+            ProvenanceSet prov;
+            if (lTy && (lTy->isPointer() || lTy->isReference() || lTy->isArrayView())) {
+                prov.merge(getExprProvenance(b.lhs.get()));
+            }
+            if (rTy && (rTy->isPointer() || rTy->isReference() || rTy->isArrayView())) {
+                prov.merge(getExprProvenance(b.rhs.get()));
+            }
+            if (!prov.empty()) {
+                setExprProvenance(&b, prov);
+                if (prov.hasRegion()) setExprRegionProvenance(&b, prov.primaryRegionId());
+            }
+        }
+    };
+
     // Collect the left spine of binary expressions to avoid deep recursion
     std::vector<BinaryExpr*> spine;
     BinaryExpr* curr = &expr;
@@ -1940,19 +3734,23 @@ const Type* TypeChecker::checkBinary(BinaryExpr& expr) {
         auto rightTy = checkExpr(*curr->rhs);
         auto accTy = checkBinaryOpTypes(*curr, leftTy, rightTy);
         setExprType(curr, accTy);
+        propagateBinProv(*curr, accTy);
 
         for (auto it = spine.rbegin(); it != spine.rend(); ++it) {
             BinaryExpr* b = *it;
             auto rTy = checkExpr(*b->rhs);
             accTy = checkBinaryOpTypes(*b, accTy, rTy);
             setExprType(b, accTy);
+            propagateBinProv(*b, accTy);
         }
         return accTy;
     }
 
     auto lhsTy = checkExpr(*expr.lhs);
     auto rhsTy = checkExpr(*expr.rhs);
-    return checkBinaryOpTypes(expr, lhsTy, rhsTy);
+    auto resTy = checkBinaryOpTypes(expr, lhsTy, rhsTy);
+    propagateBinProv(expr, resTy);
+    return resTy;
 }
 
 const Type* TypeChecker::checkBinaryOpTypes(BinaryExpr& expr, const Type* lhsTy, const Type* rhsTy) {
@@ -1998,7 +3796,27 @@ const Type* TypeChecker::checkBinaryOpTypes(BinaryExpr& expr, const Type* lhsTy,
         }
     }
 
+    // Dereference language references (T&) for built-in operator checks (keep raw pointers intact)
+    if (lhsTy->isRef() && lhsTy->elementType) lhsTy = lhsTy->elementType;
+    if (rhsTy->isRef() && rhsTy->elementType) rhsTy = rhsTy->elementType;
+
     if (lhsTy->isSIMDVector() || rhsTy->isSIMDVector()) {
+        if (expr.op == BinaryOp::And || expr.op == BinaryOp::Or ||
+            expr.op == BinaryOp::Lt || expr.op == BinaryOp::Gt ||
+            expr.op == BinaryOp::LtEq || expr.op == BinaryOp::GtEq ||
+            expr.op == BinaryOp::EqEq || expr.op == BinaryOp::NotEq) {
+            diag_.report(expr.loc, Severity::Error,
+                         "relational and logical operators are not supported on SIMD vectors");
+            return tc_.getBool();
+        }
+        const Type* vecTy = lhsTy->isSIMDVector() ? lhsTy : rhsTy;
+        if (vecTy->elementType && vecTy->elementType->isFloat() &&
+            (expr.op == BinaryOp::BitAnd || expr.op == BinaryOp::BitOr || expr.op == BinaryOp::BitXor ||
+             expr.op == BinaryOp::Mod || expr.op == BinaryOp::Shl || expr.op == BinaryOp::Shr)) {
+            diag_.report(expr.loc, Severity::Error,
+                         "bitwise and modulo operators are not supported on floating-point SIMD vectors");
+            return vecTy;
+        }
         if (lhsTy->isSIMDVector() && rhsTy->isSIMDVector()) {
             if (*lhsTy == *rhsTy) {
                 return lhsTy;
@@ -2017,7 +3835,7 @@ const Type* TypeChecker::checkBinaryOpTypes(BinaryExpr& expr, const Type* lhsTy,
         diag_.report(expr.loc, Severity::Error,
                      "invalid binary operation with SIMD vector and " +
                      (lhsTy->isSIMDVector() ? rhsTy->toString() : lhsTy->toString()));
-        return lhsTy->isSIMDVector() ? lhsTy : rhsTy;
+        return vecTy;
     }
 
     // Comparison operators -> bool result
@@ -2027,7 +3845,43 @@ const Type* TypeChecker::checkBinaryOpTypes(BinaryExpr& expr, const Type* lhsTy,
         case BinaryOp::LtEq:
         case BinaryOp::GtEq:
         case BinaryOp::EqEq:
-        case BinaryOp::NotEq:
+        case BinaryOp::NotEq: {
+            bool isOrdering = (expr.op == BinaryOp::Lt || expr.op == BinaryOp::Gt ||
+                               expr.op == BinaryOp::LtEq || expr.op == BinaryOp::GtEq);
+            if (isOrdering) {
+                if (lhsTy->isRecord() || rhsTy->isRecord() || lhsTy->isEnum() || rhsTy->isEnum() ||
+                    lhsTy->isArray() || rhsTy->isArray() || lhsTy->isArrayView() || rhsTy->isArrayView() ||
+                    lhsTy->isTuple() || rhsTy->isTuple() || lhsTy->isHandle() || rhsTy->isHandle() ||
+                    lhsTy->isSlab() || rhsTy->isSlab() || lhsTy->isTask() || rhsTy->isTask() ||
+                    lhsTy->isFunction() || rhsTy->isFunction() || lhsTy->isBool() || rhsTy->isBool()) {
+                    diag_.report(expr.loc, Severity::Error,
+                                 "ordering comparison not supported for types " + lhsTy->toString() +
+                                 " and " + rhsTy->toString());
+                    return tc_.getBool();
+                }
+            } else {
+                // Equality (==, !=)
+                if (lhsTy->isRecord() || rhsTy->isRecord() ||
+                    lhsTy->isArray() || rhsTy->isArray() || lhsTy->isArrayView() || rhsTy->isArrayView() ||
+                    lhsTy->isTuple() || rhsTy->isTuple() || lhsTy->isSlab() || rhsTy->isSlab() ||
+                    lhsTy->isTask() || rhsTy->isTask()) {
+                    diag_.report(expr.loc, Severity::Error,
+                                 "equality comparison not supported for types " + lhsTy->toString() +
+                                 " and " + rhsTy->toString());
+                    return tc_.getBool();
+                }
+                if (lhsTy->isEnum() && rhsTy->isEnum() && *lhsTy == *rhsTy) {
+                    bool hasPayloads = false;
+                    for (const auto& v : lhsTy->enumVariants) {
+                        if (!v.payloadTypes.empty()) { hasPayloads = true; break; }
+                    }
+                    if (hasPayloads) {
+                        diag_.report(expr.loc, Severity::Error,
+                                     "cannot compare enum '" + lhsTy->enumName + "' with payloads using '==' or '!='; use 'match' instead");
+                    }
+                    return tc_.getBool();
+                }
+            }
             if (*lhsTy != *rhsTy && !lhsTy->isImplicitlyConvertibleTo(*rhsTy) &&
                 !rhsTy->isImplicitlyConvertibleTo(*lhsTy)) {
                 if (lhsTy->isNumeric() && rhsTy->isNumeric()) {
@@ -2036,8 +3890,11 @@ const Type* TypeChecker::checkBinaryOpTypes(BinaryExpr& expr, const Type* lhsTy,
                 if (lhsTy->isPointer() && rhsTy->isPointer()) {
                     return tc_.getBool();
                 }
-                if ((expr.op == BinaryOp::EqEq || expr.op == BinaryOp::NotEq) &&
-                    ((lhsTy->isPointer() && rhsTy->isInteger()) || (rhsTy->isPointer() && lhsTy->isInteger()))) {
+                if (!isOrdering &&
+                    ((lhsTy->isPointer() && rhsTy->isInteger() && expr.rhs->kind == ExprKind::IntLiteral &&
+                      static_cast<const IntLiteralExpr&>(*expr.rhs).value == 0) ||
+                     (rhsTy->isPointer() && lhsTy->isInteger() && expr.lhs->kind == ExprKind::IntLiteral &&
+                      static_cast<const IntLiteralExpr&>(*expr.lhs).value == 0))) {
                     return tc_.getBool();
                 }
                 diag_.report(expr.loc, Severity::Error,
@@ -2045,6 +3902,7 @@ const Type* TypeChecker::checkBinaryOpTypes(BinaryExpr& expr, const Type* lhsTy,
                              " vs " + rhsTy->toString());
             }
             return tc_.getBool();
+        }
 
         case BinaryOp::And:
         case BinaryOp::Or:
@@ -2057,16 +3915,29 @@ const Type* TypeChecker::checkBinaryOpTypes(BinaryExpr& expr, const Type* lhsTy,
         default:
             // Pointer arithmetic
             if (lhsTy->isPointer() || rhsTy->isPointer()) {
+                const Type* pTy = lhsTy->isPointer() ? lhsTy : rhsTy;
+                if (!pTy->elementType || pTy->elementType->isVoid()) {
+                    diag_.report(expr.loc, Severity::Error,
+                                 "pointer arithmetic on 'void*' is not allowed");
+                    return pTy;
+                }
                 if (expr.op == BinaryOp::Add) {
                     if (lhsTy->isPointer() && rhsTy->isInteger()) return lhsTy;
                     if (lhsTy->isInteger() && rhsTy->isPointer()) return rhsTy;
                 }
                 if (expr.op == BinaryOp::Sub) {
                     if (lhsTy->isPointer() && rhsTy->isInteger()) return lhsTy;
-                    if (lhsTy->isPointer() && rhsTy->isPointer()) return tc_.getI64();
+                    if (lhsTy->isPointer() && rhsTy->isPointer()) {
+                        if (*lhsTy->elementType != *rhsTy->elementType) {
+                            diag_.report(expr.loc, Severity::Error,
+                                         "cannot subtract incompatible pointer types " +
+                                         lhsTy->toString() + " and " + rhsTy->toString());
+                        }
+                        return tc_.getI64();
+                    }
                 }
                 diag_.report(expr.loc, Severity::Error, "invalid binary operation on pointer types");
-                return lhsTy->isPointer() ? lhsTy : rhsTy;
+                return pTy;
             }
 
             // Shift operations: result type is always the type of the left operand
@@ -2142,124 +4013,65 @@ const Type* TypeChecker::checkUnary(UnaryExpr& expr) {
         }
     }
 
+    const Type* valOpTy = (opTy->isRef() && opTy->elementType) ? opTy->elementType : opTy;
+
     switch (expr.op) {
         case UnaryOp::Neg:
-            if (!opTy->isNumeric()) {
+            if (!valOpTy->isNumeric()) {
                 diag_.report(expr.loc, Severity::Error, "cannot negate non-numeric type");
             }
-            return opTy;
+            return valOpTy;
         case UnaryOp::Not:
-            if (!opTy->isBool()) {
+            if (!valOpTy->isBool()) {
                 diag_.report(expr.loc, Severity::Error, "logical not requires bool");
             }
             return tc_.getBool();
         case UnaryOp::BitNot:
-            if (!opTy->isInteger()) {
+            if (!valOpTy->isInteger()) {
                 diag_.report(expr.loc, Severity::Error, "bitwise not requires integer");
             }
-            return opTy;
+            return valOpTy;
         case UnaryOp::PreInc:
         case UnaryOp::PreDec:
         case UnaryOp::PostInc:
         case UnaryOp::PostDec: {
-            if (!opTy->isInteger()) {
+            if (!valOpTy->isInteger()) {
                 diag_.report(expr.loc, Severity::Error, "increment/decrement requires integer");
             }
-            bool isLVal = false;
-            bool isConstVal = false;
-            if (expr.operand->kind == ExprKind::Identifier) {
-                isLVal = true;
-                auto& id = static_cast<IdentifierExpr&>(*expr.operand);
-                if (parallelLoopScopeDepth_ > 0 && !parallelLoopInductionVars_.count(id.name) && !activeReductionVars_.count(id.name)) {
-                    size_t symDepth = syms_.lookupScopeDepth(id.name);
-                    if (symDepth > 0 && symDepth < parallelLoopScopeDepth_) {
-                        diag_.report(expr.loc, Severity::Error,
-                                     "data-race safety violation: mutation of outer scalar variable '" + id.name +
-                                     "' is disallowed inside parallel loop; use a parallel reduction or lane-local variable");
+            bool isLVal = (expr.operand->kind == ExprKind::Identifier ||
+                           expr.operand->kind == ExprKind::Field ||
+                           expr.operand->kind == ExprKind::Index ||
+                           expr.operand->kind == ExprKind::TupleIndex ||
+                           (expr.operand->kind == ExprKind::Unary && static_cast<UnaryExpr&>(*expr.operand).op == UnaryOp::Deref) ||
+                           opTy->isReference());
+            if (!isLVal) {
+                diag_.report(expr.loc, Severity::Error, "expression is not incrementable (must be a mutable lvalue)");
+            } else {
+                validateMutationAccess(expr.operand.get(), "increment/decrement", expr.loc);
+                if (expr.operand->kind == ExprKind::Identifier) {
+                    auto& id = static_cast<IdentifierExpr&>(*expr.operand);
+                    auto sym = syms_.lookup(id.name);
+                    if (isMoved(id.name)) {
+                        diag_.report(id.loc, Severity::Error, "use of moved variable '" + id.name + "'");
+                    } else if (sym && !sym->isParameter && !sym->isConst && !isAssigned(id.name)) {
+                        diag_.report(id.loc, Severity::Error, "variable '" + id.name + "' is used before being initialized");
                     }
-                }
-                auto sym = syms_.lookup(id.name);
-                if (sym && sym->isConst) {
-                    isConstVal = true;
-                    diag_.report(expr.loc, Severity::Error, "cannot modify const variable '" + id.name + "'");
-                }
-                if (isMoved(id.name)) {
-                    diag_.report(id.loc, Severity::Error, "use of moved variable '" + id.name + "'");
-                } else if (sym && !sym->isParameter && !isAssigned(id.name)) {
-                    diag_.report(id.loc, Severity::Error, "variable '" + id.name + "' is used before being initialized");
-                }
-                if (!activeLambdaStack_.empty() && sym && !sym->isFunction && !sym->isGlobal) {
-                    size_t symDepth = syms_.lookupScopeDepth(id.name);
-                    for (auto& lctx : activeLambdaStack_) {
-                        if (symDepth > 1 && symDepth < lctx.scopeDepth) {
-                            lctx.captures[id.name] = LambdaCapture{id.name, sym->type, true, symDepth, id.loc};
+                    if (!activeLambdaStack_.empty() && sym && !sym->isFunction && !sym->isGlobal) {
+                        size_t symDepth = syms_.lookupScopeDepth(id.name);
+                        for (auto& lctx : activeLambdaStack_) {
+                            if (symDepth > 1 && symDepth < lctx.scopeDepth) {
+                                lctx.captures[id.name] = LambdaCapture{id.name, sym->type, true, symDepth, id.loc};
+                            }
                         }
                     }
                 }
-            } else if (expr.operand->kind == ExprKind::Field) {
-                isLVal = true;
-                auto& fe = static_cast<FieldExpr&>(*expr.operand);
-                auto baseTy = getExprType(fe.object.get());
-                if (baseTy && baseTy->isReference()) baseTy = baseTy->elementType;
-                if (baseTy && baseTy->isRecord()) {
-                    auto f = baseTy->findField(fe.fieldName);
-                    if (f && f->isConst) isConstVal = true;
-                }
-                if (fe.object->kind == ExprKind::Identifier) {
-                    auto sym = syms_.lookup(static_cast<IdentifierExpr&>(*fe.object).name);
-                    if (sym && sym->isConst) isConstVal = true;
-                }
-                if (isConstVal) {
-                    diag_.report(expr.loc, Severity::Error, "cannot modify const field '" + fe.fieldName + "'");
-                }
-            } else if (expr.operand->kind == ExprKind::Index) {
-                isLVal = true;
-                auto& idx = static_cast<IndexExpr&>(*expr.operand);
-                auto arrTy = getExprType(idx.array.get());
-                if (arrTy && arrTy->isConst) {
-                    isConstVal = true;
-                    diag_.report(expr.loc, Severity::Error, "cannot modify element of const array");
-                }
-                if (idx.array->kind == ExprKind::Identifier) {
-                    auto sym = syms_.lookup(static_cast<IdentifierExpr&>(*idx.array).name);
-                    if (sym && sym->isConst) {
-                        isConstVal = true;
-                        diag_.report(expr.loc, Severity::Error, "cannot modify element of const array '" + sym->name + "'");
-                    }
-                }
-            } else if (expr.operand->kind == ExprKind::Unary && static_cast<UnaryExpr&>(*expr.operand).op == UnaryOp::Deref) {
-                isLVal = true;
-                auto ptrTy = getExprType(static_cast<UnaryExpr&>(*expr.operand).operand.get());
-                if (ptrTy && ptrTy->isReference() && ptrTy->isConstRef) {
-                    isConstVal = true;
-                    diag_.report(expr.loc, Severity::Error, "cannot modify through pointer to const");
-                }
-            } else if (expr.operand->kind == ExprKind::TupleIndex) {
-                isLVal = true;
-                auto& ti = static_cast<TupleIndexExpr&>(*expr.operand);
-                auto tupTy = getExprType(ti.tuple.get());
-                if (tupTy && tupTy->isConst) {
-                    isConstVal = true;
-                    diag_.report(expr.loc, Severity::Error, "cannot modify element of const tuple");
-                }
-                if (ti.tuple->kind == ExprKind::Identifier) {
-                    auto sym = syms_.lookup(static_cast<IdentifierExpr&>(*ti.tuple).name);
-                    if (sym && sym->isConst) {
-                        isConstVal = true;
-                        diag_.report(expr.loc, Severity::Error, "cannot modify element of const tuple '" + sym->name + "'");
-                    }
-                }
-            } else if (opTy && opTy->isReference()) {
-                isLVal = true;
-                if (opTy->isConstRef) {
-                    isConstVal = true;
-                    diag_.report(expr.loc, Severity::Error, "cannot modify const reference");
+                std::string exemptBorrower = findActiveBorrowerRoot(expr.operand.get(), activeBorrowsStack_);
+                auto [tStr, rTarget] = extractBorrowTargetImpl(expr.operand.get(), syms_, &activeBorrowsStack_);
+                if (!rTarget.empty()) {
+                    checkBorrowMutation(rTarget, tStr, expr.loc, exemptBorrower);
                 }
             }
-            if (!isLVal) {
-                diag_.report(expr.loc, Severity::Error, "expression is not incrementable (must be a mutable lvalue)");
-            }
-            return opTy;
+            return valOpTy;
         }
         case UnaryOp::AddrOf: {
             bool isLVal = (expr.operand->kind == ExprKind::Identifier ||
@@ -2271,35 +4083,16 @@ const Type* TypeChecker::checkUnary(UnaryExpr& expr) {
             if (!isLVal) {
                 diag_.report(expr.loc, Severity::Error, "cannot take address of rvalue");
             }
-            bool isOpConst = opTy->isConst;
-            if (expr.operand->kind == ExprKind::Identifier) {
-                auto sym = syms_.lookup(static_cast<IdentifierExpr&>(*expr.operand).name);
-                if (sym && sym->isConst) isOpConst = true;
-            } else if (expr.operand->kind == ExprKind::Field) {
-                auto& fe = static_cast<FieldExpr&>(*expr.operand);
-                auto baseTy = getExprType(fe.object.get());
-                if (baseTy && baseTy->isReference()) baseTy = baseTy->elementType;
-                if (baseTy && baseTy->isRecord()) {
-                    auto f = baseTy->findField(fe.fieldName);
-                    if (f && f->isConst) isOpConst = true;
-                }
-                if (fe.object->kind == ExprKind::Identifier) {
-                    auto sym = syms_.lookup(static_cast<IdentifierExpr&>(*fe.object).name);
-                    if (sym && sym->isConst) isOpConst = true;
-                }
-            } else if (expr.operand->kind == ExprKind::Index) {
-                auto arrTy = getExprType(static_cast<IndexExpr&>(*expr.operand).array.get());
-                if (arrTy && arrTy->isConst) isOpConst = true;
-            }
+            bool isOpConst = isExprConstLValue(expr.operand.get());
             if (!activeLambdaStack_.empty()) {
-                auto [tStr, rTarget] = extractBorrowTarget(expr.operand.get());
+                auto [tStr, rTarget] = extractBorrowTargetImpl(expr.operand.get(), syms_, &activeBorrowsStack_);
                 if (!rTarget.empty()) {
                     size_t symDepth = syms_.lookupScopeDepth(rTarget);
                     auto sym = syms_.lookup(rTarget);
                     if (sym && !sym->isFunction && !sym->isGlobal) {
                         for (auto& lctx : activeLambdaStack_) {
                             if (symDepth > 1 && symDepth < lctx.scopeDepth) {
-                                lctx.captures[rTarget] = LambdaCapture{rTarget, sym->type, true, symDepth, expr.loc};
+                                lctx.captures[rTarget] = LambdaCapture{rTarget, sym->type, !isOpConst, symDepth, expr.loc};
                             }
                         }
                     }
@@ -2315,54 +4108,27 @@ const Type* TypeChecker::checkUnary(UnaryExpr& expr) {
                     }
                 }
             }
-            ProvenanceSet opProv = getExprProvenance(expr.operand.get());
-            if (opProv.empty()) {
-                uint64_t opRid = getExprRegionProvenance(expr.operand.get());
-                if (opRid > 0) opProv = ProvenanceSet(ProvenanceKind::LocalRegion, opRid);
-            }
-            if (opProv.empty() && expr.operand->kind == ExprKind::Index) {
-                auto& idx = static_cast<IndexExpr&>(*expr.operand);
-                opProv = getExprProvenance(idx.array.get());
-                if (opProv.empty()) {
-                    uint64_t arrRid = getExprRegionProvenance(idx.array.get());
-                    if (arrRid > 0) opProv = ProvenanceSet(ProvenanceKind::LocalRegion, arrRid);
-                }
-            }
-            if (opProv.empty() && expr.operand->kind == ExprKind::Field) {
-                auto& fe = static_cast<FieldExpr&>(*expr.operand);
-                opProv = getExprProvenance(fe.object.get());
-                if (opProv.empty()) {
-                    uint64_t objRid = getExprRegionProvenance(fe.object.get());
-                    if (objRid > 0) opProv = ProvenanceSet(ProvenanceKind::LocalRegion, objRid);
-                }
-            }
-            if (opProv.empty()) {
-                auto [targetStr, rootName] = extractBorrowTarget(expr.operand.get());
-                if (!rootName.empty()) {
-                    auto sym = syms_.lookup(rootName);
-                    if (sym) {
-                        size_t sDepth = syms_.lookupScopeDepth(rootName);
-                        if (sym->isParameter) {
-                            opProv = ProvenanceSet(ProvenanceKind::ParameterBorrow, sDepth, rootName);
-                        } else if (sym->regionId > 0) {
-                            opProv = ProvenanceSet(ProvenanceKind::LocalRegion, sym->regionId, rootName);
-                        } else if (sDepth == 0) {
-                            opProv = ProvenanceSet(ProvenanceKind::StaticStorage, 0, rootName);
-                        } else {
-                            opProv = ProvenanceSet(ProvenanceKind::LocalStack, sDepth, rootName);
-                        }
-                    }
-                }
-            }
+            ProvenanceSet opProv = computeAddrOfProvenance(*expr.operand);
             if (!opProv.empty()) {
                 setExprProvenance(&expr, opProv);
                 if (opProv.hasRegion()) {
                     setExprRegionProvenance(&expr, opProv.primaryRegionId());
                 }
             }
-            return tc_.getReference(opTy, isOpConst, /*isPointer=*/true);
+            // Unwrap language reference (T& -> T*) so taking & of T& never yields T&*
+            const Type* pointeeTy = (opTy && opTy->isRef() && opTy->elementType) ? opTy->elementType : opTy;
+            return tc_.getReference(pointeeTy, isOpConst, /*isPointer=*/true);
         }
         case UnaryOp::Deref: {
+            if (!opTy->isReference()) {
+                diag_.report(expr.loc, Severity::Error,
+                             "cannot dereference non-pointer type '" + opTy->toString() + "'");
+                return opTy;
+            }
+            if (!opTy->elementType || opTy->elementType->isVoid()) {
+                diag_.report(expr.loc, Severity::Error, "cannot dereference 'void*' pointer");
+                return tc_.getI32();
+            }
             ProvenanceSet opProv = getExprProvenance(expr.operand.get());
             if (opProv.empty()) {
                 uint64_t opRid = getExprRegionProvenance(expr.operand.get());
@@ -2374,7 +4140,7 @@ const Type* TypeChecker::checkUnary(UnaryExpr& expr) {
                     setExprRegionProvenance(&expr, opProv.primaryRegionId());
                 }
             }
-            return opTy->isReference() ? opTy->elementType : opTy;
+            return opTy->elementType;
         }
     }
     return opTy;
@@ -2445,21 +4211,33 @@ const Type* TypeChecker::checkAssign(AssignExpr& expr) {
     } else if (expr.target->kind == ExprKind::Field) {
         auto& fe = static_cast<FieldExpr&>(*expr.target);
         if (expr.op == AssignOp::Assign) {
-            if (fe.object->kind == ExprKind::Identifier) {
-                auto& bId = static_cast<IdentifierExpr&>(*fe.object);
-                markFieldAssigned(bId.name, fe.fieldName);
-            } else if (fe.object->kind == ExprKind::Index) {
-                auto& innerIdx = static_cast<IndexExpr&>(*fe.object);
-                const ast::Expr* rootArr = innerIdx.array.get();
-                while (rootArr && rootArr->kind == ExprKind::Index) {
-                    rootArr = static_cast<const IndexExpr*>(rootArr)->array.get();
+            const ast::Expr* cur = expr.target.get();
+            const ast::Expr* childAboveRoot = nullptr;
+            while (cur && (cur->kind == ExprKind::Field || cur->kind == ExprKind::Index || cur->kind == ExprKind::TupleIndex)) {
+                if (cur->kind == ExprKind::Field) {
+                    const auto* obj = static_cast<const FieldExpr*>(cur)->object.get();
+                    if (obj && obj->kind == ExprKind::Identifier) { childAboveRoot = cur; cur = obj; break; }
+                    cur = obj;
+                } else if (cur->kind == ExprKind::Index) {
+                    const auto* arr = static_cast<const IndexExpr*>(cur)->array.get();
+                    if (arr && arr->kind == ExprKind::Identifier) { childAboveRoot = cur; cur = arr; break; }
+                    cur = arr;
+                } else {
+                    const auto* tup = static_cast<const TupleIndexExpr*>(cur)->tuple.get();
+                    if (tup && tup->kind == ExprKind::Identifier) { childAboveRoot = cur; cur = tup; break; }
+                    cur = tup;
                 }
-                if (rootArr && rootArr->kind == ExprKind::Identifier) {
-                    auto& id = static_cast<const IdentifierExpr&>(*rootArr);
-                    if (innerIdx.array.get() == rootArr && innerIdx.index->kind == ExprKind::IntLiteral) {
-                        markArrayElementAssigned(id.name, static_cast<const IntLiteralExpr&>(*innerIdx.index).value);
+            }
+            if (cur && cur->kind == ExprKind::Identifier && childAboveRoot) {
+                const std::string& rootName = static_cast<const IdentifierExpr&>(*cur).name;
+                if (childAboveRoot->kind == ExprKind::Field) {
+                    markFieldAssigned(rootName, static_cast<const FieldExpr*>(childAboveRoot)->fieldName);
+                } else if (childAboveRoot->kind == ExprKind::Index) {
+                    const auto& rootIdx = static_cast<const IndexExpr&>(*childAboveRoot);
+                    if (rootIdx.index && rootIdx.index->kind == ExprKind::IntLiteral) {
+                        markArrayElementAssigned(rootName, static_cast<const IntLiteralExpr&>(*rootIdx.index).value);
                     } else {
-                        markAllArrayElementsAssigned(id.name);
+                        markAllArrayElementsAssigned(rootName);
                     }
                 }
             }
@@ -2473,30 +4251,37 @@ const Type* TypeChecker::checkAssign(AssignExpr& expr) {
             if (sym && sym->isConst) {
                 diag_.report(expr.loc, Severity::Error,
                              "cannot assign to field '" + fe.fieldName + "' of const struct '" + bId.name + "'");
+            } else {
+                validateMutationAccess(expr.target.get(), "assign to field", expr.loc);
             }
-        }
-        auto baseTy = getExprType(fe.object.get());
-        if (baseTy && baseTy->isReference()) baseTy = baseTy->elementType;
-        if (baseTy && baseTy->isRecord()) {
-            auto f = baseTy->findField(fe.fieldName);
-            if (f && f->isConst && (!f->type || !f->type->isArrayView())) {
-                diag_.report(expr.loc, Severity::Error,
-                             "cannot assign to const struct field '" + fe.fieldName + "'");
-            }
+        } else {
+            validateMutationAccess(expr.target.get(), "assign to field", expr.loc);
         }
     } else if (expr.target->kind == ExprKind::Index) {
         auto& idx = static_cast<IndexExpr&>(*expr.target);
         if (expr.op == AssignOp::Assign) {
             const ast::Expr* rootArr = idx.array.get();
-            while (rootArr && rootArr->kind == ExprKind::Index) {
-                rootArr = static_cast<const IndexExpr*>(rootArr)->array.get();
+            const ast::Expr* outerIdxAboveRoot = &idx;
+            while (rootArr && (rootArr->kind == ExprKind::Index || rootArr->kind == ExprKind::Field)) {
+                if (rootArr->kind == ExprKind::Index) {
+                    outerIdxAboveRoot = rootArr;
+                    rootArr = static_cast<const IndexExpr*>(rootArr)->array.get();
+                } else {
+                    outerIdxAboveRoot = rootArr;
+                    rootArr = static_cast<const FieldExpr*>(rootArr)->object.get();
+                }
             }
             if (rootArr && rootArr->kind == ExprKind::Identifier) {
                 auto& id = static_cast<const IdentifierExpr&>(*rootArr);
-                if (idx.array.get() == rootArr && idx.index->kind == ExprKind::IntLiteral) {
-                    markArrayElementAssigned(id.name, static_cast<const IntLiteralExpr&>(*idx.index).value);
-                } else {
-                    markAllArrayElementsAssigned(id.name);
+                if (outerIdxAboveRoot->kind == ExprKind::Index) {
+                    const auto& rIdx = static_cast<const IndexExpr&>(*outerIdxAboveRoot);
+                    if (rIdx.index && rIdx.index->kind == ExprKind::IntLiteral) {
+                        markArrayElementAssigned(id.name, static_cast<const IntLiteralExpr&>(*rIdx.index).value);
+                    } else {
+                        markAllArrayElementsAssigned(id.name);
+                    }
+                } else if (outerIdxAboveRoot->kind == ExprKind::Field) {
+                    markFieldAssigned(id.name, static_cast<const FieldExpr*>(outerIdxAboveRoot)->fieldName);
                 }
             }
         }
@@ -2516,59 +4301,19 @@ const Type* TypeChecker::checkAssign(AssignExpr& expr) {
         }
         targetTy = checkIndex(idx);
         setExprType(expr.target.get(), targetTy);
-
-        if (parallelLoopScopeDepth_ > 0 && idx.array->kind == ExprKind::Identifier) {
-            auto arrName = static_cast<IdentifierExpr&>(*idx.array).name;
-            size_t arrDepth = syms_.lookupScopeDepth(arrName);
-            if (arrDepth > 0 && arrDepth < parallelLoopScopeDepth_) {
-                parallelLoopWrittenArrays_.insert(arrName);
-
-                bool isDisjoint = false;
-                for (const auto& indVar : parallelLoopInductionVars_) {
-                    if (idx.index->kind == ExprKind::Identifier) {
-                        if (static_cast<IdentifierExpr&>(*idx.index).name == indVar) {
-                            isDisjoint = true;
-                            break;
-                        }
-                    } else if (idx.index->kind == ExprKind::Binary) {
-                        auto& bin = static_cast<BinaryExpr&>(*idx.index);
-                        if (bin.op == BinaryOp::Add || bin.op == BinaryOp::Sub) {
-                            if (bin.lhs->kind == ExprKind::Identifier &&
-                                static_cast<IdentifierExpr&>(*bin.lhs).name == indVar &&
-                                bin.rhs->kind == ExprKind::IntLiteral) {
-                                isDisjoint = true;
-                                break;
-                            } else if (bin.rhs->kind == ExprKind::Identifier &&
-                                       static_cast<IdentifierExpr&>(*bin.rhs).name == indVar &&
-                                       bin.lhs->kind == ExprKind::IntLiteral &&
-                                       bin.op == BinaryOp::Add) {
-                                isDisjoint = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if (!isDisjoint) {
-                    diag_.report(expr.loc, Severity::Error,
-                                 "data-race safety violation: array write index in parallel loop is non-disjoint and may cause concurrent writes to the same element");
-                }
-            }
-        }
+        validateMutationAccess(expr.target.get(), "assign to array element", expr.loc);
     } else if (expr.target->kind == ExprKind::Unary) {
         auto& un = static_cast<UnaryExpr&>(*expr.target);
         if (un.op == UnaryOp::Deref) {
-            if (parallelLoopScopeDepth_ > 0) {
-                diag_.report(expr.loc, Severity::Error,
-                             "data-race safety violation: mutation through pointer dereference inside parallel loop is disallowed");
-            }
             auto ptrTy = checkExpr(*un.operand);
+            validateMutationAccess(expr.target.get(), "assign through dereference", expr.loc);
             if (ptrTy && ptrTy->isReference()) {
-                if (ptrTy->isConstRef) {
-                    diag_.report(expr.loc, Severity::Error,
-                                 "cannot assign through pointer/reference to const");
+                if (!ptrTy->elementType || ptrTy->elementType->isVoid()) {
+                    diag_.report(expr.loc, Severity::Error, "cannot dereference 'void*' pointer in assignment");
                 }
                 targetTy = ptrTy->elementType;
             } else {
+                diag_.report(expr.loc, Severity::Error, "cannot dereference non-pointer type");
                 targetTy = ptrTy;
             }
             setExprType(expr.target.get(), targetTy);
@@ -2578,19 +4323,9 @@ const Type* TypeChecker::checkAssign(AssignExpr& expr) {
         }
     } else if (expr.target->kind == ExprKind::TupleIndex) {
         auto& ti = static_cast<TupleIndexExpr&>(*expr.target);
-        auto tupTy = checkExpr(*ti.tuple);
-        if (tupTy && tupTy->isConst) {
-            diag_.report(expr.loc, Severity::Error, "cannot modify element of const tuple");
-        }
-        if (ti.tuple->kind == ExprKind::Identifier) {
-            auto& id = static_cast<IdentifierExpr&>(*ti.tuple);
-            auto sym = syms_.lookup(id.name);
-            if (sym && sym->isConst) {
-                diag_.report(expr.loc, Severity::Error, "cannot modify element of const tuple '" + id.name + "'");
-            }
-        }
         targetTy = checkTupleIndex(ti);
         setExprType(expr.target.get(), targetTy);
+        validateMutationAccess(expr.target.get(), "assign to tuple element", expr.loc);
     } else {
         targetTy = checkExpr(*expr.target);
         if (targetTy && targetTy->isReference()) {
@@ -2607,12 +4342,25 @@ const Type* TypeChecker::checkAssign(AssignExpr& expr) {
     auto valueTy = checkExpr(*expr.value);
     if (!targetTy || !valueTy) return tc_.getI32();
 
-    if (targetTy->isEnum() && targetTy->enumName.rfind("Result<", 0) == 0 && valueTy->isEnum() && valueTy->enumName.rfind("Result<", 0) == 0) {
-        setExprType(expr.value.get(), targetTy);
-        valueTy = targetTy;
-    } else if (targetTy->isEnum() && targetTy->enumName.rfind("Option<", 0) == 0 && valueTy->isEnum() && valueTy->enumName.rfind("Option<", 0) == 0) {
-        setExprType(expr.value.get(), targetTy);
-        valueTy = targetTy;
+    adaptOptionOrResultExpr(expr.value.get(), valueTy, targetTy);
+
+    // Reject copying a struct variable that has all fields uninitialized
+    if (targetTy->isRecord() && !targetTy->structFields.empty() && expr.value->kind == ExprKind::Identifier && expr.op == AssignOp::Assign) {
+        const auto& valName = static_cast<const IdentifierExpr&>(*expr.value).name;
+        for (auto it = uninitFieldsStack_.rbegin(); it != uninitFieldsStack_.rend(); ++it) {
+            auto found = it->find(valName);
+            if (found != it->end()) {
+                if (found->second.size() >= targetTy->structFields.size()) {
+                    diag_.report(expr.value->loc, Severity::Error,
+                                 "cannot copy struct '" + valName + "' with uninitialized field '" +
+                                 *found->second.begin() + "'");
+                }
+                if (expr.target->kind == ExprKind::Identifier && !uninitFieldsStack_.empty()) {
+                    uninitFieldsStack_.back()[static_cast<const IdentifierExpr&>(*expr.target).name] = found->second;
+                }
+                break;
+            }
+        }
     }
 
     if (targetTy->hasNonTrivialDestructor() && !isRValue(expr.value.get())) {
@@ -2624,14 +4372,24 @@ const Type* TypeChecker::checkAssign(AssignExpr& expr) {
 
     bool canAssign = false;
     if (expr.op == AssignOp::Assign) {
-        canAssign = (*targetTy == *valueTy || valueTy->isImplicitlyConvertibleTo(*targetTy));
-        if (!canAssign && targetTy->isPointer() && expr.value->kind == ExprKind::IntLiteral &&
-            static_cast<IntLiteralExpr&>(*expr.value).value == 0) {
-            canAssign = true;
+        if (targetTy->isArray()) {
+            // Fixed-size array assignment requires matching element type and exact size (or <= array? forbid mismatched sizes)
+            canAssign = (valueTy->isArray() && targetTy->arraySize == valueTy->arraySize &&
+                         targetTy->elementType && valueTy->elementType &&
+                         *targetTy->elementType == *valueTy->elementType);
+        } else {
+            canAssign = (*targetTy == *valueTy || valueTy->isImplicitlyConvertibleTo(*targetTy));
+            if (!canAssign && targetTy->isPointer() && expr.value->kind == ExprKind::IntLiteral &&
+                static_cast<IntLiteralExpr&>(*expr.value).value == 0) {
+                canAssign = true;
+            }
         }
     } else if (expr.op == AssignOp::AddAssign || expr.op == AssignOp::SubAssign) {
         if (targetTy->isPointer()) {
-            if (valueTy->isInteger()) {
+            if (!targetTy->elementType || targetTy->elementType->isVoid()) {
+                diag_.report(expr.loc, Severity::Error, "pointer arithmetic on 'void*' is not allowed");
+                canAssign = false;
+            } else if (valueTy->isInteger()) {
                 canAssign = true;
             }
         } else if (targetTy->isNumeric() && valueTy->isNumeric()) {
@@ -2640,8 +4398,12 @@ const Type* TypeChecker::checkAssign(AssignExpr& expr) {
             std::string opMethod = (expr.op == AssignOp::AddAssign) ? "operator+=" : "operator-=";
             auto m = targetTy->findMethod(opMethod);
             if (!m) m = targetTy->findMethod(expr.op == AssignOp::AddAssign ? "operator+" : "operator-");
-            if (m && m->paramTypes.size() == 1) {
-                canAssign = true;
+            if (m && m->paramTypes.size() == 1 && m->paramTypes[0]) {
+                const Type* pT = m->paramTypes[0]->isReference() ? m->paramTypes[0]->elementType : m->paramTypes[0];
+                const Type* vT = valueTy->isReference() ? valueTy->elementType : valueTy;
+                if (pT && vT && (*pT == *vT || vT->isImplicitlyConvertibleTo(*pT))) {
+                    canAssign = true;
+                }
             }
         }
     } else if (expr.op == AssignOp::MulAssign || expr.op == AssignOp::DivAssign) {
@@ -2651,8 +4413,12 @@ const Type* TypeChecker::checkAssign(AssignExpr& expr) {
             std::string opMethod = (expr.op == AssignOp::MulAssign) ? "operator*=" : "operator/=";
             auto m = targetTy->findMethod(opMethod);
             if (!m) m = targetTy->findMethod(expr.op == AssignOp::MulAssign ? "operator*" : "operator/");
-            if (m && m->paramTypes.size() == 1) {
-                canAssign = true;
+            if (m && m->paramTypes.size() == 1 && m->paramTypes[0]) {
+                const Type* pT = m->paramTypes[0]->isReference() ? m->paramTypes[0]->elementType : m->paramTypes[0];
+                const Type* vT = valueTy->isReference() ? valueTy->elementType : valueTy;
+                if (pT && vT && (*pT == *vT || vT->isImplicitlyConvertibleTo(*pT))) {
+                    canAssign = true;
+                }
             }
         }
     } else if (expr.op == AssignOp::ModAssign) {
@@ -2661,8 +4427,12 @@ const Type* TypeChecker::checkAssign(AssignExpr& expr) {
         } else if (targetTy->isRecord()) {
             auto m = targetTy->findMethod("operator%=");
             if (!m) m = targetTy->findMethod("operator%");
-            if (m && m->paramTypes.size() == 1) {
-                canAssign = true;
+            if (m && m->paramTypes.size() == 1 && m->paramTypes[0]) {
+                const Type* pT = m->paramTypes[0]->isReference() ? m->paramTypes[0]->elementType : m->paramTypes[0];
+                const Type* vT = valueTy->isReference() ? valueTy->elementType : valueTy;
+                if (pT && vT && (*pT == *vT || vT->isImplicitlyConvertibleTo(*pT))) {
+                    canAssign = true;
+                }
             }
         }
     } else if (expr.op == AssignOp::ShlAssign || expr.op == AssignOp::ShrAssign) {
@@ -2680,25 +4450,17 @@ const Type* TypeChecker::checkAssign(AssignExpr& expr) {
                      "cannot apply assignment operator to " + targetTy->toString() + " and " + valueTy->toString());
     }
 
-    std::string rootTarget;
-    std::string targetStr;
-    if (expr.target->kind == ExprKind::Identifier) {
-        rootTarget = static_cast<IdentifierExpr&>(*expr.target).name;
-        targetStr = rootTarget;
-    } else if (expr.target->kind == ExprKind::Index || expr.target->kind == ExprKind::Field) {
-        auto [t, r] = extractBorrowTarget(expr.target.get());
-        targetStr = t;
-        rootTarget = r;
-    }
-    if (!rootTarget.empty()) {
-        checkBorrowMutation(rootTarget, targetStr, expr.loc);
+    std::string exemptBorrower = findActiveBorrowerRoot(expr.target.get(), activeBorrowsStack_);
+    auto [tStrMut, rootTargetMut] = extractBorrowTargetImpl(expr.target.get(), syms_, &activeBorrowsStack_);
+    if (!rootTargetMut.empty()) {
+        checkBorrowMutation(rootTargetMut, tStrMut, expr.loc, exemptBorrower);
         if (!activeLambdaStack_.empty()) {
-            size_t symDepth = syms_.lookupScopeDepth(rootTarget);
-            auto sym = syms_.lookup(rootTarget);
+            size_t symDepth = syms_.lookupScopeDepth(rootTargetMut);
+            auto sym = syms_.lookup(rootTargetMut);
             if (sym && !sym->isFunction && !sym->isGlobal) {
                 for (auto& lctx : activeLambdaStack_) {
                     if (symDepth > 1 && symDepth < lctx.scopeDepth) {
-                        lctx.captures[rootTarget] = LambdaCapture{rootTarget, sym->type, true, symDepth, expr.loc};
+                        lctx.captures[rootTargetMut] = LambdaCapture{rootTargetMut, sym->type, true, symDepth, expr.loc};
                     }
                 }
             }
@@ -2763,11 +4525,86 @@ const Type* TypeChecker::checkAssign(AssignExpr& expr) {
             if (targetProv.hasStaticStorage()) isGlobal = true;
         }
 
+        // Determine if target writes through an alias to an outer/parameter/unknown storage
+        size_t targetDepth = SIZE_MAX;
+        bool isOutStorage = false;
+        const ast::Expr* derefOrPtrBase = nullptr;
+        if (expr.target->kind == ExprKind::Unary &&
+            static_cast<const UnaryExpr*>(expr.target.get())->op == UnaryOp::Deref) {
+            derefOrPtrBase = static_cast<const UnaryExpr&>(*expr.target).operand.get();
+        } else if (expr.target->kind == ExprKind::Field) {
+            const auto& fe = static_cast<const FieldExpr&>(*expr.target);
+            const Type* objTy = getExprType(fe.object.get());
+            if (fe.isArrow || (objTy && objTy->isReference())) {
+                derefOrPtrBase = fe.object.get();
+            }
+        }
+
+        if (derefOrPtrBase) {
+            isOutStorage = true;
+            ProvenanceSet baseProv = getExprProvenance(derefOrPtrBase);
+            if (baseProv.hasParamBorrow() || baseProv.hasThisBorrow() || baseProv.hasStaticStorage()) {
+                targetDepth = 0;
+                if (baseProv.hasStaticStorage()) isGlobal = true;
+            } else {
+                auto [bt, br] = extractBorrowTargetImpl(derefOrPtrBase, syms_, &activeBorrowsStack_);
+                if (!br.empty()) {
+                    auto bsym = syms_.lookup(br);
+                    if (bsym && bsym->isParameter) {
+                        targetDepth = 0;
+                    } else if (bsym && bsym->provenance.hasParamBorrow()) {
+                        targetDepth = 0;
+                    } else {
+                        // Look up active borrow for br to see if br is itself a pointer variable aliasing an outer/param
+                        bool foundOuter = false;
+                        for (const auto& frame : activeBorrowsStack_) {
+                            for (const auto& b : frame) {
+                                if (b.borrower == br && !b.rootTarget.empty()) {
+                                    auto tsym = syms_.lookup(b.rootTarget);
+                                    targetDepth = (tsym && tsym->isParameter) ? 0 : syms_.lookupScopeDepth(b.rootTarget);
+                                    foundOuter = true;
+                                    break;
+                                }
+                            }
+                            if (foundOuter) break;
+                        }
+                        if (!foundOuter) {
+                            // Dereferencing a pointer whose provenance was ParameterBorrow or Unknown
+                            targetDepth = (bsym && bsym->type && bsym->type->isPointer()) ? 0 : syms_.lookupScopeDepth(br);
+                        }
+                    }
+                } else {
+                    targetDepth = 0;
+                }
+            }
+            if (assignProv.hasRegion()) {
+                targetRid = baseProv.primaryRegionId();
+            }
+        } else if (expr.target->kind == ExprKind::Identifier) {
+            auto& id = static_cast<IdentifierExpr&>(*expr.target);
+            targetDepth = syms_.lookupScopeDepth(id.name);
+            auto sym = syms_.lookup(id.name);
+            if (sym && sym->isParameter) {
+                targetDepth = 0;
+                isOutStorage = true;
+            }
+        } else if (expr.target->kind == ExprKind::Index || expr.target->kind == ExprKind::Field || expr.target->kind == ExprKind::TupleIndex) {
+            auto [tStr, rTarget] = extractBorrowTargetImpl(expr.target.get(), syms_, &activeBorrowsStack_);
+            if (!rTarget.empty()) {
+                targetDepth = syms_.lookupScopeDepth(rTarget);
+                auto sym = syms_.lookup(rTarget);
+                if (sym && (sym->isParameter || (sym->type && sym->type->isReference()))) {
+                    targetDepth = 0;
+                    isOutStorage = true;
+                }
+            }
+        }
+
         std::string reason;
         if (!canAssignProvenance(assignProv, targetRid, isGlobal, reason)) {
             diag_.report(expr.loc, Severity::Error, reason);
         } else {
-            if (path.isValid && path.bindingId > 0) {
+            if (path.isValid && path.bindingId > 0 && !derefOrPtrBase) {
                 if (path.path.empty()) {
                     setVarProvenance(path.bindingId, assignProv);
                 } else {
@@ -2778,45 +4615,6 @@ const Type* TypeChecker::checkAssign(AssignExpr& expr) {
                 setVarProvenance(id.name, assignProv);
             }
 
-            // Check if assigning a local stack address to an outer scope variable, parameter, or dereference
-            size_t targetDepth = SIZE_MAX;
-            bool isOutStorage = false;
-            if (expr.target->kind == ExprKind::Identifier) {
-                auto& id = static_cast<IdentifierExpr&>(*expr.target);
-                targetDepth = syms_.lookupScopeDepth(id.name);
-                auto sym = syms_.lookup(id.name);
-                if (sym && sym->isParameter) {
-                    targetDepth = 0;
-                    isOutStorage = true;
-                }
-            } else if (expr.target->kind == ExprKind::Index || expr.target->kind == ExprKind::Field) {
-                auto [tStr, rTarget] = extractBorrowTarget(expr.target.get());
-                if (!rTarget.empty()) {
-                    targetDepth = syms_.lookupScopeDepth(rTarget);
-                    auto sym = syms_.lookup(rTarget);
-                    if (sym && sym->isParameter) {
-                        targetDepth = 0;
-                        isOutStorage = true;
-                    }
-                }
-            } else if (expr.target->kind == ExprKind::Unary &&
-                       static_cast<UnaryExpr*>(expr.target.get())->op == UnaryOp::Deref) {
-                auto& un = static_cast<UnaryExpr&>(*expr.target);
-                auto [tStr, rTarget] = extractBorrowTarget(un.operand.get());
-                if (!rTarget.empty()) {
-                    targetDepth = syms_.lookupScopeDepth(rTarget);
-                    auto sym = syms_.lookup(rTarget);
-                    if (sym && sym->isParameter) {
-                        targetDepth = 0;
-                        isOutStorage = true;
-                    }
-                } else {
-                    targetDepth = 0;
-                    isOutStorage = true;
-                }
-                isOutStorage = true;
-            }
-
             if (targetDepth != SIZE_MAX) {
                 for (const auto& o : assignProv.origins) {
                     if (o.kind == ProvenanceKind::LocalStack && (o.identity > targetDepth || (isOutStorage && targetDepth == 0))) {
@@ -2824,6 +4622,10 @@ const Type* TypeChecker::checkAssign(AssignExpr& expr) {
                             diag_.report(expr.loc, Severity::Error,
                                          "cannot assign pointer or reference to local stack variable '" + o.detail +
                                          "' to outer storage through dereference");
+                        } else if (derefOrPtrBase) {
+                            diag_.report(expr.loc, Severity::Error,
+                                         "cannot assign pointer or reference to local stack variable '" + o.detail +
+                                         "' into outer object through pointer");
                         } else {
                             diag_.report(expr.loc, Severity::Error,
                                          "cannot assign pointer or reference to variable '" + o.detail +
@@ -2835,12 +4637,24 @@ const Type* TypeChecker::checkAssign(AssignExpr& expr) {
         }
     }
 
+    // Build canonical borrower identity (so h.p and a[0] are tracked and updated cleanly)
+    auto pathForBorrower = resolveLValuePath(expr.target.get());
+    std::string borrower;
+    if (pathForBorrower.isValid && pathForBorrower.rootSymbol) {
+        borrower = pathForBorrower.rootSymbol->name;
+        if (!pathForBorrower.path.empty()) borrower += "." + pathForBorrower.path;
+    } else if (expr.target->kind == ExprKind::Identifier) {
+        borrower = static_cast<IdentifierExpr&>(*expr.target).name;
+    } else {
+        borrower = tStrMut;
+    }
+
     if (targetIsReference && expr.value) {
         std::string tStr, rTarget;
         if (expr.value->kind == ExprKind::Unary &&
             static_cast<UnaryExpr&>(*expr.value).op == UnaryOp::AddrOf) {
             auto& un = static_cast<UnaryExpr&>(*expr.value);
-            std::tie(tStr, rTarget) = extractBorrowTarget(un.operand.get());
+            std::tie(tStr, rTarget) = extractBorrowTargetImpl(un.operand.get(), syms_, &activeBorrowsStack_);
         } else if (expr.value->kind == ExprKind::Identifier) {
             auto srcName = static_cast<IdentifierExpr&>(*expr.value).name;
             for (const auto& frame : activeBorrowsStack_) {
@@ -2854,7 +4668,7 @@ const Type* TypeChecker::checkAssign(AssignExpr& expr) {
                 if (!tStr.empty()) break;
             }
         }
-        if (tStr.empty() && expr.value) {
+        if (tStr.empty()) {
             ProvenanceSet rhsValProv = getExprProvenance(expr.value.get());
             for (const auto& o : rhsValProv.origins) {
                 if ((o.kind == ProvenanceKind::LocalStack || o.kind == ProvenanceKind::ParameterBorrow) &&
@@ -2865,12 +4679,14 @@ const Type* TypeChecker::checkAssign(AssignExpr& expr) {
                 }
             }
         }
-        std::string borrower;
-        if (expr.target->kind == ExprKind::Identifier) {
-            borrower = static_cast<IdentifierExpr&>(*expr.target).name;
-        }
         if (!tStr.empty()) {
             registerBorrow(borrower, tStr, rTarget, !targetTy->isConstRef, syms_.depth(), expr.loc);
+        } else if (!borrower.empty() && expr.op == AssignOp::Assign) {
+            // Reassigned to null or static storage: release prior borrow held by this borrower slot
+            for (auto& frame : activeBorrowsStack_) {
+                frame.erase(std::remove_if(frame.begin(), frame.end(),
+                    [&](const ActiveBorrow& b) { return b.borrower == borrower; }), frame.end());
+            }
         }
     }
 
@@ -2881,22 +4697,22 @@ const Type* TypeChecker::checkAssign(AssignExpr& expr) {
         markAllArrayElementsAssigned(id.name);
     }
 
-    if (targetTy && targetTy->isFunction() && !rootTarget.empty()) {
+    if (targetTy && targetTy->isFunction() && !rootTargetMut.empty()) {
         if (expr.value && expr.value->kind == ExprKind::Lambda) {
             auto* caps = getLambdaCaptures(static_cast<const LambdaExpr*>(expr.value.get()));
             if (caps) {
                 for (const auto& cap : *caps) {
-                    registerBorrow(rootTarget, cap.name, cap.name, cap.isMutable, syms_.depth(), expr.loc);
+                    registerBorrow(rootTargetMut, cap.name, cap.name, cap.isMutable, syms_.depth(), expr.loc);
                 }
             }
         } else if (!valProv.empty()) {
             for (const auto& o : valProv.origins) {
                 if (o.kind == ProvenanceKind::LocalStack && !o.detail.empty()) {
-                    registerBorrow(rootTarget, o.detail, o.detail, true, syms_.depth(), expr.loc);
+                    registerBorrow(rootTargetMut, o.detail, o.detail, true, syms_.depth(), expr.loc);
                 }
             }
         }
-        setVarProvenance(rootTarget, valProv);
+        setVarProvenance(rootTargetMut, valProv);
     }
 
     return targetTy;
@@ -2987,23 +4803,7 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
         }
         const Type* varTy = sym->type->isReference() ? sym->type->elementType : sym->type;
         setExprType(&id, varTy);
-
-        // Check if actively borrowed
-        checkBorrowMove(id.name, expr.loc);
-
-        // Check if already moved or uninitialized
-        if (isMoved(id.name)) {
-            diag_.report(expr.loc, Severity::Error, "use of moved variable '" + id.name + "'");
-        } else if (!isAssigned(id.name)) {
-            diag_.report(expr.loc, Severity::Error, "variable '" + id.name + "' is used before being initialized");
-        } else if (!loopEntryDepths_.empty()) {
-            size_t declDepth = syms_.lookupScopeDepth(id.name);
-            if (declDepth > 0 && declDepth < loopEntryDepths_.back()) {
-                diag_.report(expr.loc, Severity::Error, "use of moved variable '" + id.name + "'");
-            }
-        }
-
-        markMoved(id.name);
+        validateMoveVar(id.name, varTy ? varTy->toString() : "unknown", expr.loc);
         setExprType(&expr, varTy);
         return varTy;
     }
@@ -3026,11 +4826,18 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
             bool isNiche = valTy && valTy->isHandle();
             std::string optName = "Option<" + (valTy ? valTy->toString() : "int") + ">";
             auto existing = tc_.findEnum(optName);
-            if (existing) return existing;
-            std::vector<EnumVariantType> variants;
-            variants.push_back(EnumVariantType{"Some", 0, {valTy}});
-            variants.push_back(EnumVariantType{"None", 1, {}});
-            return tc_.getEnum(optName, std::move(variants), isNiche);
+            if (!existing) {
+                std::vector<EnumVariantType> variants;
+                variants.push_back(EnumVariantType{"Some", 0, {valTy}});
+                variants.push_back(EnumVariantType{"None", 1, {}});
+                existing = tc_.getEnum(optName, std::move(variants), isNiche);
+            }
+            ProvenanceSet p = getExprProvenance(expr.args[0].get());
+            if (!p.empty()) {
+                setExprProvenance(&expr, p);
+                if (p.hasRegion()) setExprRegionProvenance(&expr, p.primaryRegionId());
+            }
+            return existing;
         }
         if (eName == "Result" && vName == "Ok" && expr.args.size() == 1) {
             auto valTy = checkExpr(*expr.args[0]);
@@ -3044,11 +4851,18 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
             }
             std::string resName = "Result<" + (valTy ? valTy->toString() : "int") + ", int>";
             auto existing = tc_.findEnum(resName);
-            if (existing) return existing;
-            std::vector<EnumVariantType> variants;
-            variants.push_back(EnumVariantType{"Ok", 0, {valTy}});
-            variants.push_back(EnumVariantType{"Err", 1, {tc_.getI32()}});
-            return tc_.getEnum(resName, std::move(variants), false);
+            if (!existing) {
+                std::vector<EnumVariantType> variants;
+                variants.push_back(EnumVariantType{"Ok", 0, {valTy}});
+                variants.push_back(EnumVariantType{"Err", 1, {tc_.getI32()}});
+                existing = tc_.getEnum(resName, std::move(variants), false);
+            }
+            ProvenanceSet p = getExprProvenance(expr.args[0].get());
+            if (!p.empty()) {
+                setExprProvenance(&expr, p);
+                if (p.hasRegion()) setExprRegionProvenance(&expr, p.primaryRegionId());
+            }
+            return existing;
         }
         if (eName == "Result" && vName == "Err" && expr.args.size() == 1) {
             auto errTy = checkExpr(*expr.args[0]);
@@ -3062,14 +4876,72 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
             }
             std::string resName = "Result<int, " + (errTy ? errTy->toString() : "int") + ">";
             auto existing = tc_.findEnum(resName);
-            if (existing) return existing;
-            std::vector<EnumVariantType> variants;
-            variants.push_back(EnumVariantType{"Ok", 0, {tc_.getI32()}});
-            variants.push_back(EnumVariantType{"Err", 1, {errTy}});
-            return tc_.getEnum(resName, std::move(variants), false);
+            if (!existing) {
+                std::vector<EnumVariantType> variants;
+                variants.push_back(EnumVariantType{"Ok", 0, {tc_.getI32()}});
+                variants.push_back(EnumVariantType{"Err", 1, {errTy}});
+                existing = tc_.getEnum(resName, std::move(variants), false);
+            }
+            ProvenanceSet p = getExprProvenance(expr.args[0].get());
+            if (!p.empty()) {
+                setExprProvenance(&expr, p);
+                if (p.hasRegion()) setExprRegionProvenance(&expr, p.primaryRegionId());
+            }
+            return existing;
         }
 
         const Type* eTy = tc_.findEnum(eName);
+        if (!eTy && currentModuleScope_) {
+            auto tit = currentModuleScope_->types.find(eName);
+            if (tit != currentModuleScope_->types.end() && tit->second && tit->second->isEnum()) {
+                eTy = tit->second;
+                expr.callee = eTy->enumName + "::" + vName;
+            }
+        }
+        if (!eTy) {
+            if (auto* tmplEnum = findGenericEnum(eName)) {
+                std::vector<const Type*> typeArgs;
+                if (!expr.typeArgs.empty()) {
+                    for (const auto& ta : expr.typeArgs) typeArgs.push_back(resolveType(*ta));
+                    eTy = instantiateGenericEnum(*tmplEnum, typeArgs, expr.loc);
+                    expr.callee = eTy->enumName + "::" + vName;
+                    expr.typeArgs.clear();
+                } else {
+                    const EnumVariant* tmplVar = nullptr;
+                    for (const auto& v : tmplEnum->variants) {
+                        if (v.name == vName) { tmplVar = &v; break; }
+                    }
+                    if (tmplVar) {
+                        std::vector<const Type*> deduced(tmplEnum->typeParams.size(), nullptr);
+                        for (size_t i = 0; i < std::min(expr.args.size(), tmplVar->payloadTypes.size()); ++i) {
+                            auto argTy = checkExpr(*expr.args[i]);
+                            if (argTy && argTy->isReference()) argTy = argTy->elementType;
+                            if (tmplVar->payloadTypes[i] && tmplVar->payloadTypes[i]->kind == TypeNodeKind::Named) {
+                                auto& pNt = static_cast<const NamedTypeNode&>(*tmplVar->payloadTypes[i]);
+                                for (size_t j = 0; j < tmplEnum->typeParams.size(); ++j) {
+                                    if (tmplEnum->typeParams[j] == pNt.name) {
+                                        if (!deduced[j]) deduced[j] = argTy;
+                                    }
+                                }
+                            }
+                        }
+                        bool allDeduced = !deduced.empty();
+                        for (const auto* d : deduced) {
+                            if (!d) { allDeduced = false; break; }
+                        }
+                        if (allDeduced) {
+                            eTy = instantiateGenericEnum(*tmplEnum, deduced, expr.loc);
+                            expr.callee = eTy->enumName + "::" + vName;
+                        } else {
+                            diag_.report(expr.loc, Severity::Error,
+                                         "cannot deduce type arguments for generic enum '" + eName +
+                                         "' in variant constructor '" + vName + "'");
+                            return tc_.getI32();
+                        }
+                    }
+                }
+            }
+        }
         if (eTy) {
             auto v = eTy->findVariant(vName);
             if (v) {
@@ -3078,8 +4950,10 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
                         "variant '" + vName + "' expects " + std::to_string(v->payloadTypes.size()) +
                         " arguments, but " + std::to_string(expr.args.size()) + " were provided");
                 }
+                ProvenanceSet mergedProv;
                 for (size_t i = 0; i < expr.args.size(); ++i) {
                     auto aTy = checkExpr(*expr.args[i]);
+                    mergedProv.merge(getExprProvenance(expr.args[i].get()));
                     if (i < v->payloadTypes.size() && v->payloadTypes[i] && aTy) {
                         if (v->payloadTypes[i]->hasNonTrivialDestructor() && !isRValue(expr.args[i].get())) {
                             std::string typeName = v->payloadTypes[i]->isEnum() ? v->payloadTypes[i]->enumName : v->payloadTypes[i]->structName;
@@ -3096,10 +4970,18 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
                         }
                     }
                 }
+                if (!mergedProv.empty()) {
+                    setExprProvenance(&expr, mergedProv);
+                    if (mergedProv.hasRegion()) setExprRegionProvenance(&expr, mergedProv.primaryRegionId());
+                }
                 return eTy;
             }
         }
     }
+
+    // Track argument types already checked during generic deduction to avoid re-running checkExpr on move(x)
+    std::vector<const Type*> precheckedArgTypes;
+    bool hasPrecheckedArgs = false;
 
     // Check if callee is a generic function template
     auto tmplFn = findGenericFunction(expr.callee);
@@ -3112,32 +4994,36 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
         } else {
             // Type argument deduction from actual arguments
             std::vector<const Type*> deduced(tmplFn->typeParams.size(), nullptr);
-            for (size_t i = 0; i < std::min(expr.args.size(), tmplFn->params.size()); ++i) {
+            precheckedArgTypes.resize(expr.args.size(), nullptr);
+            hasPrecheckedArgs = true;
+            for (size_t i = 0; i < expr.args.size(); ++i) {
                 auto argTy = checkExpr(*expr.args[i]);
-                if (argTy && argTy->isReference()) argTy = argTy->elementType;
+                precheckedArgTypes[i] = argTy;
+                if (i >= tmplFn->params.size()) continue;
+                const Type* matchArgTy = (argTy && argTy->isReference()) ? argTy->elementType : argTy;
                 if (tmplFn->params[i].type->kind == TypeNodeKind::Named) {
                     auto& pNt = static_cast<const NamedTypeNode&>(*tmplFn->params[i].type);
                     for (size_t j = 0; j < tmplFn->typeParams.size(); ++j) {
                         if (tmplFn->typeParams[j] == pNt.name) {
                             if (!deduced[j]) {
-                                deduced[j] = argTy;
-                            } else if (argTy && *deduced[j] != *argTy) {
+                                deduced[j] = matchArgTy;
+                            } else if (matchArgTy && *deduced[j] != *matchArgTy) {
                                 diag_.report(expr.args[i]->loc, Severity::Error,
                                     "conflicting deduced types for type parameter '" + tmplFn->typeParams[j] +
-                                    "': deduced both '" + deduced[j]->toString() + "' and '" + argTy->toString() + "'");
+                                    "': deduced both '" + deduced[j]->toString() + "' and '" + matchArgTy->toString() + "'");
                             }
                         }
                     }
-                    if (!pNt.typeArgs.empty() && argTy && argTy->isRecord()) {
+                    if (!pNt.typeArgs.empty() && matchArgTy && matchArgTy->isRecord()) {
                         auto structTmpl = findGenericStruct(pNt.name);
                         if (structTmpl) {
-                            for (size_t k = 0; k < structTmpl->fields.size() && k < argTy->structFields.size(); ++k) {
+                            for (size_t k = 0; k < structTmpl->fields.size() && k < matchArgTy->structFields.size(); ++k) {
                                 if (structTmpl->fields[k].type->kind == TypeNodeKind::Named) {
                                     auto& fNt = static_cast<const NamedTypeNode&>(*structTmpl->fields[k].type);
                                     for (size_t j = 0; j < tmplFn->typeParams.size(); ++j) {
                                         if (tmplFn->typeParams[j] == fNt.name) {
                                             if (!deduced[j]) {
-                                                deduced[j] = argTy->structFields[k].type;
+                                                deduced[j] = matchArgTy->structFields[k].type;
                                             }
                                         }
                                     }
@@ -3159,24 +5045,10 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
         }
 
         std::string specializedName;
-        auto specializedFnTy = instantiateGenericFunction(*tmplFn, typeArgs, expr.loc, specializedName);
+        instantiateGenericFunction(*tmplFn, typeArgs, expr.loc, specializedName);
         expr.callee = specializedName;
         expr.typeArgs.clear();
-
-        if (specializedFnTy && specializedFnTy->kind == TypeKind::Function) {
-            for (size_t i = 0; i < expr.args.size(); ++i) {
-                auto argTy = checkExpr(*expr.args[i]);
-                if (i < specializedFnTy->paramTypes.size() && specializedFnTy->paramTypes[i]) {
-                    if (argTy && !argTy->isImplicitlyConvertibleTo(*specializedFnTy->paramTypes[i])) {
-                        diag_.report(expr.args[i]->loc, Severity::Error,
-                            "type mismatch in argument " + std::to_string(i + 1) +
-                            " to generic function '" + tmplFn->name + "': expected " +
-                            specializedFnTy->paramTypes[i]->toString() + ", got " + argTy->toString());
-                    }
-                }
-            }
-            return specializedFnTy->returnType ? specializedFnTy->returnType : tc_.getVoid();
-        }
+        // Fall through to full call validation (arity, defaults, moves, borrows, provenance, async Task<T>)
     }
 
     // Benchmark timing intrinsics (test/benchmark only)
@@ -3373,7 +5245,8 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
                 diag_.report(expr.args[0]->loc, Severity::Error,
                              "getInput() buffer must be a character array or view, got " + bTy->toString());
             }
-            if (bTy->isConst) {
+            if (bTy->isConst || bTy->isConstRef || (bTy->elementType && bTy->elementType->isConst) ||
+                isExprConstLValue(expr.args[0].get())) {
                 diag_.report(expr.args[0]->loc, Severity::Error, "getInput() buffer cannot be const");
             }
             if (expr.args[0]->kind == ExprKind::StringLiteral) {
@@ -3381,6 +5254,10 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
                              "cannot pass string literal as writable input buffer to getInput()");
             }
         }
+        if (expr.args[0]->kind == ExprKind::Identifier) {
+            markAllArrayElementsAssigned(static_cast<const IdentifierExpr&>(*expr.args[0]).name);
+        }
+        validateMutationAccess(expr.args[0].get(), "write into", expr.args[0]->loc);
         if (expr.args.size() == 2) {
             auto capTy = checkExpr(*expr.args[1]);
             if (capTy && !capTy->isInteger()) {
@@ -3403,7 +5280,8 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
                 diag_.report(expr.args[0]->loc, Severity::Error,
                              "readLine() buffer must be a character array or view, got " + bTy->toString());
             }
-            if (bTy->isConst) {
+            if (bTy->isConst || bTy->isConstRef || (bTy->elementType && bTy->elementType->isConst) ||
+                isExprConstLValue(expr.args[0].get())) {
                 diag_.report(expr.args[0]->loc, Severity::Error, "readLine() buffer cannot be const");
             }
             if (expr.args[0]->kind == ExprKind::StringLiteral) {
@@ -3411,6 +5289,10 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
                              "cannot pass string literal as writable input buffer to readLine()");
             }
         }
+        if (expr.args[0]->kind == ExprKind::Identifier) {
+            markAllArrayElementsAssigned(static_cast<const IdentifierExpr&>(*expr.args[0]).name);
+        }
+        validateMutationAccess(expr.args[0].get(), "write into", expr.args[0]->loc);
         if (expr.args.size() == 2) {
             auto capTy = checkExpr(*expr.args[1]);
             if (capTy && !capTy->isInteger()) {
@@ -3477,6 +5359,9 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
         }
         if (mTy && !mTy->isInteger()) {
             diag_.report(expr.args[2]->loc, Severity::Error, "readFile() maxBytes must be an integer, got " + mTy->toString());
+        }
+        if (expr.args[1]->kind == ExprKind::Identifier) {
+            markAllArrayElementsAssigned(static_cast<const IdentifierExpr&>(*expr.args[1]).name);
         }
         return tc_.getI32();
     }
@@ -3562,6 +5447,9 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
         if (mTy && !mTy->isInteger()) {
             diag_.report(expr.args[2]->loc, Severity::Error, "fileRead() maxBytes must be an integer, got " + mTy->toString());
         }
+        if (expr.args[1]->kind == ExprKind::Identifier) {
+            markAllArrayElementsAssigned(static_cast<const IdentifierExpr&>(*expr.args[1]).name);
+        }
         return tc_.getI32();
     }
     if (expr.callee == "fileWrite" || expr.callee == "__builtin_file_write") {
@@ -3602,6 +5490,9 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
             return tc_.getArrayView(tc_.getI32(), false);
         }
         auto elemTy = resolveType(*expr.typeArgs[0]);
+        if (elemTy && elemTy->isVoid()) {
+            diag_.report(expr.loc, Severity::Error, "__builtin_alloc element type cannot be 'void'");
+        }
         auto cntTy = checkExpr(*expr.args[0]);
         if (cntTy && !cntTy->isInteger()) {
             diag_.report(expr.args[0]->loc, Severity::Error, "__builtin_alloc count must be an integer, got " + cntTy->toString());
@@ -3620,11 +5511,20 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
         auto elemTy = resolveType(*expr.typeArgs[0]);
         auto sliceTy = checkExpr(*expr.args[0]);
         auto cntTy = checkExpr(*expr.args[1]);
-        if (sliceTy && !sliceTy->isArrayView() && !sliceTy->isArray()) {
-            diag_.report(expr.args[0]->loc, Severity::Error, "__builtin_realloc first argument must be an array view");
+        if (expr.args[0]->kind == ExprKind::StringLiteral || (sliceTy && (sliceTy->isConst || (sliceTy->elementType && sliceTy->elementType->isConst)))) {
+            diag_.report(expr.args[0]->loc, Severity::Error, "__builtin_realloc cannot reallocate const slice or string literal");
+        } else if (!sliceTy || !sliceTy->isArrayView()) {
+            diag_.report(expr.args[0]->loc, Severity::Error, "__builtin_realloc requires a heap-allocated slice (cannot reallocate fixed stack array)");
+        } else if (elemTy && sliceTy->elementType && *elemTy != *sliceTy->elementType) {
+            diag_.report(expr.loc, Severity::Error,
+                         "__builtin_realloc type argument '" + elemTy->toString() +
+                         "' does not match slice element type '" + sliceTy->elementType->toString() + "'");
         }
         if (cntTy && !cntTy->isInteger()) {
             diag_.report(expr.args[1]->loc, Severity::Error, "__builtin_realloc new count must be an integer");
+        }
+        if (parallelLoopScopeDepth_ > 0) {
+            diag_.report(expr.loc, Severity::Error, "data-race safety violation: __builtin_realloc is disallowed inside parallel loop");
         }
         return tc_.getArrayView(elemTy, false);
     }
@@ -3634,33 +5534,74 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
             return tc_.getVoid();
         }
         auto sliceTy = checkExpr(*expr.args[0]);
-        if (sliceTy && !sliceTy->isArrayView() && !sliceTy->isArray()) {
-            diag_.report(expr.args[0]->loc, Severity::Error, "__builtin_free argument must be an array view");
+        if (expr.args[0]->kind == ExprKind::StringLiteral || (sliceTy && (sliceTy->isConst || (sliceTy->elementType && sliceTy->elementType->isConst)))) {
+            diag_.report(expr.args[0]->loc, Severity::Error, "__builtin_free cannot free const slice or string literal");
+        } else if (!sliceTy || !sliceTy->isArrayView()) {
+            diag_.report(expr.args[0]->loc, Severity::Error, "__builtin_free requires a heap-allocated slice (cannot free stack array)");
+        }
+        if (parallelLoopScopeDepth_ > 0) {
+            diag_.report(expr.loc, Severity::Error, "data-race safety violation: __builtin_free is disallowed inside parallel loop");
+        }
+        if (expr.args[0]->kind == ExprKind::Identifier) {
+            const std::string& fName = static_cast<const IdentifierExpr&>(*expr.args[0]).name;
+            checkBorrowMove(fName, expr.loc);
+            markMoved(fName);
         }
         return tc_.getVoid();
     }
-    if (expr.callee == "__builtin_memcpy" || expr.callee == "mem::copy") {
+    if (expr.callee == "__builtin_memcpy" || expr.callee == "mem::copy" ||
+        expr.callee == "__builtin_memmove" || expr.callee == "mem::move") {
+        bool isMove = (expr.callee == "__builtin_memmove" || expr.callee == "mem::move");
+        const char* fnName = isMove ? "__builtin_memmove" : "__builtin_memcpy";
         if (expr.args.size() != 5) {
-            diag_.report(expr.loc, Severity::Error, "__builtin_memcpy takes 5 arguments (dst, dstOffset, src, srcOffset, count)");
+            diag_.report(expr.loc, Severity::Error, std::string(fnName) + " takes 5 arguments (dst, dstOffset, src, srcOffset, count)");
             return tc_.getVoid();
         }
-        checkExpr(*expr.args[0]);
-        checkExpr(*expr.args[1]);
-        checkExpr(*expr.args[2]);
-        checkExpr(*expr.args[3]);
-        checkExpr(*expr.args[4]);
-        return tc_.getVoid();
-    }
-    if (expr.callee == "__builtin_memmove" || expr.callee == "mem::move") {
-        if (expr.args.size() != 5) {
-            diag_.report(expr.loc, Severity::Error, "__builtin_memmove takes 5 arguments (dst, dstOffset, src, srcOffset, count)");
-            return tc_.getVoid();
+        auto dstTy = checkExpr(*expr.args[0]);
+        auto dstOffTy = checkExpr(*expr.args[1]);
+        auto srcTy = checkExpr(*expr.args[2]);
+        auto srcOffTy = checkExpr(*expr.args[3]);
+        auto cntTy = checkExpr(*expr.args[4]);
+        const Type* dstUnwrapped = (dstTy && dstTy->isReference()) ? dstTy->elementType : dstTy;
+        const Type* srcUnwrapped = (srcTy && srcTy->isReference()) ? srcTy->elementType : srcTy;
+        if (!dstUnwrapped || (!dstUnwrapped->isArrayView() && !dstUnwrapped->isArray())) {
+            diag_.report(expr.args[0]->loc, Severity::Error, std::string(fnName) + " dst must be an array or slice");
+        } else if (expr.args[0]->kind == ExprKind::StringLiteral || dstUnwrapped->isConst || isExprConstLValue(expr.args[0].get())) {
+            diag_.report(expr.args[0]->loc, Severity::Error, std::string(fnName) + " cannot write to const destination or string literal");
         }
-        checkExpr(*expr.args[0]);
-        checkExpr(*expr.args[1]);
-        checkExpr(*expr.args[2]);
-        checkExpr(*expr.args[3]);
-        checkExpr(*expr.args[4]);
+        if (!srcUnwrapped || (!srcUnwrapped->isArrayView() && !srcUnwrapped->isArray())) {
+            diag_.report(expr.args[2]->loc, Severity::Error, std::string(fnName) + " src must be an array or slice");
+        }
+        if (dstUnwrapped && srcUnwrapped && (dstUnwrapped->isArrayView() || dstUnwrapped->isArray()) &&
+            (srcUnwrapped->isArrayView() || srcUnwrapped->isArray()) &&
+            dstUnwrapped->elementType && srcUnwrapped->elementType) {
+            if (*dstUnwrapped->elementType != *srcUnwrapped->elementType) {
+                diag_.report(expr.loc, Severity::Error,
+                             std::string(fnName) + " element type mismatch: " +
+                             dstUnwrapped->elementType->toString() + " vs " + srcUnwrapped->elementType->toString());
+            }
+            if (dstUnwrapped->elementType->hasNonTrivialDestructor()) {
+                diag_.report(expr.loc, Severity::Error,
+                             std::string(fnName) + " cannot perform bitwise copy on resource-owning type '" +
+                             dstUnwrapped->elementType->toString() + "'");
+            }
+        }
+        if (!expr.typeArgs.empty()) {
+            auto explicitTy = resolveType(*expr.typeArgs[0]);
+            if (dstUnwrapped && dstUnwrapped->elementType && explicitTy && *explicitTy != *dstUnwrapped->elementType) {
+                diag_.report(expr.loc, Severity::Error,
+                             std::string(fnName) + " type argument does not match destination element type");
+            }
+        }
+        if (dstOffTy && !dstOffTy->isInteger()) diag_.report(expr.args[1]->loc, Severity::Error, std::string(fnName) + " dstOffset must be an integer");
+        if (srcOffTy && !srcOffTy->isInteger()) diag_.report(expr.args[3]->loc, Severity::Error, std::string(fnName) + " srcOffset must be an integer");
+        if (cntTy && !cntTy->isInteger()) diag_.report(expr.args[4]->loc, Severity::Error, std::string(fnName) + " count must be an integer");
+        if (parallelLoopScopeDepth_ > 0) {
+            diag_.report(expr.loc, Severity::Error, "data-race safety violation: " + std::string(fnName) + " is disallowed inside parallel loop");
+        }
+        if (expr.args[0]->kind == ExprKind::Identifier) {
+            markAllArrayElementsAssigned(static_cast<const IdentifierExpr&>(*expr.args[0]).name);
+        }
         return tc_.getVoid();
     }
     if (expr.callee == "__builtin_memset" || expr.callee == "mem::set") {
@@ -3668,10 +5609,27 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
             diag_.report(expr.loc, Severity::Error, "__builtin_memset takes 4 arguments (dst, dstOffset, byteVal, count)");
             return tc_.getVoid();
         }
-        checkExpr(*expr.args[0]);
-        checkExpr(*expr.args[1]);
-        checkExpr(*expr.args[2]);
-        checkExpr(*expr.args[3]);
+        auto dstTy = checkExpr(*expr.args[0]);
+        auto offTy = checkExpr(*expr.args[1]);
+        auto valTy = checkExpr(*expr.args[2]);
+        auto cntTy = checkExpr(*expr.args[3]);
+        const Type* dstUnwrapped = (dstTy && dstTy->isReference()) ? dstTy->elementType : dstTy;
+        if (!dstUnwrapped || (!dstUnwrapped->isArrayView() && !dstUnwrapped->isArray())) {
+            diag_.report(expr.args[0]->loc, Severity::Error, "__builtin_memset dst must be an array or slice");
+        } else if (expr.args[0]->kind == ExprKind::StringLiteral || dstUnwrapped->isConst || isExprConstLValue(expr.args[0].get())) {
+            diag_.report(expr.args[0]->loc, Severity::Error, "__builtin_memset cannot write to const buffer or string literal");
+        } else if (dstUnwrapped->elementType && dstUnwrapped->elementType->hasNonTrivialDestructor()) {
+            diag_.report(expr.loc, Severity::Error, "__builtin_memset cannot overwrite resource-owning elements");
+        }
+        if (offTy && !offTy->isInteger()) diag_.report(expr.args[1]->loc, Severity::Error, "__builtin_memset offset must be an integer");
+        if (valTy && !valTy->isInteger()) diag_.report(expr.args[2]->loc, Severity::Error, "__builtin_memset byteVal must be an integer");
+        if (cntTy && !cntTy->isInteger()) diag_.report(expr.args[3]->loc, Severity::Error, "__builtin_memset count must be an integer");
+        if (parallelLoopScopeDepth_ > 0) {
+            diag_.report(expr.loc, Severity::Error, "data-race safety violation: __builtin_memset is disallowed inside parallel loop");
+        }
+        if (expr.args[0]->kind == ExprKind::Identifier) {
+            markAllArrayElementsAssigned(static_cast<const IdentifierExpr&>(*expr.args[0]).name);
+        }
         return tc_.getVoid();
     }
     if (expr.callee == "__builtin_get_unchecked" || expr.callee == "mem::get_unchecked") {
@@ -3684,8 +5642,15 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
             return tc_.getI32();
         }
         auto elemTy = resolveType(*expr.typeArgs[0]);
-        checkExpr(*expr.args[0]);
+        auto sliceTy = checkExpr(*expr.args[0]);
         auto iTy = checkExpr(*expr.args[1]);
+        if (!sliceTy || (!sliceTy->isArrayView() && !sliceTy->isArray())) {
+            diag_.report(expr.args[0]->loc, Severity::Error, "__builtin_get_unchecked first argument must be an array or slice");
+        } else if (elemTy && sliceTy->elementType && *elemTy != *sliceTy->elementType) {
+            diag_.report(expr.loc, Severity::Error,
+                         "__builtin_get_unchecked type argument '" + elemTy->toString() +
+                         "' does not match element type '" + sliceTy->elementType->toString() + "'");
+        }
         if (iTy && !iTy->isInteger()) {
             diag_.report(expr.args[1]->loc, Severity::Error, "index must be an integer, got " + iTy->toString());
         }
@@ -3700,12 +5665,28 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
             diag_.report(expr.loc, Severity::Error, "__builtin_set_unchecked takes exactly 3 arguments (slice, idx, val)");
             return tc_.getVoid();
         }
-        resolveType(*expr.typeArgs[0]);
-        checkExpr(*expr.args[0]);
+        auto elemTy = resolveType(*expr.typeArgs[0]);
+        auto sliceTy = checkExpr(*expr.args[0]);
         auto iTy = checkExpr(*expr.args[1]);
-        checkExpr(*expr.args[2]);
+        auto vTy = checkExpr(*expr.args[2]);
+        if (!sliceTy || (!sliceTy->isArrayView() && !sliceTy->isArray())) {
+            diag_.report(expr.args[0]->loc, Severity::Error, "__builtin_set_unchecked first argument must be an array or slice");
+        } else if (expr.args[0]->kind == ExprKind::StringLiteral || sliceTy->isConst || isExprConstLValue(expr.args[0].get())) {
+            diag_.report(expr.args[0]->loc, Severity::Error, "__builtin_set_unchecked cannot write to const slice or string literal");
+        } else if (elemTy && sliceTy->elementType && *elemTy != *sliceTy->elementType) {
+            diag_.report(expr.loc, Severity::Error,
+                         "__builtin_set_unchecked type argument '" + elemTy->toString() +
+                         "' does not match element type '" + sliceTy->elementType->toString() + "'");
+        }
         if (iTy && !iTy->isInteger()) {
             diag_.report(expr.args[1]->loc, Severity::Error, "index must be an integer, got " + iTy->toString());
+        }
+        if (elemTy && vTy && !vTy->isImplicitlyConvertibleTo(*elemTy)) {
+            diag_.report(expr.args[2]->loc, Severity::Error,
+                         "__builtin_set_unchecked value type mismatch: expected " + elemTy->toString() + ", got " + vTy->toString());
+        }
+        if (parallelLoopScopeDepth_ > 0) {
+            diag_.report(expr.loc, Severity::Error, "data-race safety violation: __builtin_set_unchecked is disallowed inside parallel loop");
         }
         return tc_.getVoid();
     }
@@ -3716,13 +5697,14 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
                 e.kind == ExprKind::Index || (e.kind == ExprKind::Unary && static_cast<const UnaryExpr&>(e).op == UnaryOp::Deref));
     };
 
+    auto isAtomicScalarType = [](const Type* valTy) {
+        if (!valTy) return false;
+        return valTy->isInteger() || valTy->isBool() || valTy->isPointer();
+    };
+
     auto isTargetConst = [&](const ast::Expr& e, const Type* ty) {
-        if (ty && ty->isConstRef) return true;
-        if (e.kind == ExprKind::Identifier) {
-            auto sym = findSymbol(static_cast<const IdentifierExpr&>(e).name, e.loc);
-            if (sym && (sym->isConst || (sym->type && sym->type->isConstRef))) return true;
-        }
-        return false;
+        if (ty && ty->isReference() && ty->isConstRef) return true;
+        return isExprConstLValue(&e);
     };
 
     auto getTargetValueType = [](const Type* ty) -> const Type* {
@@ -3737,11 +5719,15 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
             return tc_.getI32();
         }
         auto targetTy = checkExpr(*expr.args[0]);
+        auto valTy = getTargetValueType(targetTy);
         if (!isAtomicTarget(*expr.args[0], targetTy)) {
             diag_.report(expr.args[0]->loc, Severity::Error, "__builtin_atomic_load target must be an lvalue, pointer, or reference");
             return tc_.getI32();
+        } else if (!isAtomicScalarType(valTy)) {
+            diag_.report(expr.args[0]->loc, Severity::Error,
+                         "__builtin_atomic_load requires atomic integer, bool, or pointer target, got '" +
+                         (valTy ? valTy->toString() : "unknown") + "'");
         }
-        auto valTy = getTargetValueType(targetTy);
         if (!expr.typeArgs.empty()) {
             auto explicitTy = resolveType(*expr.typeArgs[0]);
             if (valTy && explicitTy && *explicitTy != *valTy) {
@@ -3760,17 +5746,19 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
         }
         auto targetTy = checkExpr(*expr.args[0]);
         auto valTy = checkExpr(*expr.args[1]);
+        auto targetValTy = getTargetValueType(targetTy);
         if (!isAtomicTarget(*expr.args[0], targetTy)) {
             diag_.report(expr.args[0]->loc, Severity::Error, "__builtin_atomic_store target must be an lvalue, pointer, or reference");
+        } else if (!isAtomicScalarType(targetValTy)) {
+            diag_.report(expr.args[0]->loc, Severity::Error,
+                         "__builtin_atomic_store requires atomic integer, bool, or pointer target, got '" +
+                         (targetValTy ? targetValTy->toString() : "unknown") + "'");
         } else if (isTargetConst(*expr.args[0], targetTy)) {
             diag_.report(expr.args[0]->loc, Severity::Error, "cannot atomically store to a const target");
-        } else {
-            auto targetValTy = getTargetValueType(targetTy);
-            if (valTy && targetValTy && *valTy != *targetValTy) {
-                diag_.report(expr.args[1]->loc, Severity::Error,
-                             "cannot store value of type '" + valTy->toString() + "' to atomic target of type '" +
-                             targetValTy->toString() + "'");
-            }
+        } else if (valTy && targetValTy && *valTy != *targetValTy) {
+            diag_.report(expr.args[1]->loc, Severity::Error,
+                         "cannot store value of type '" + valTy->toString() + "' to atomic target of type '" +
+                         targetValTy->toString() + "'");
         }
         return tc_.getVoid();
     }
@@ -3781,21 +5769,28 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
         }
         auto targetTy = checkExpr(*expr.args[0]);
         auto deltaTy = checkExpr(*expr.args[1]);
+        auto targetValTy = getTargetValueType(targetTy);
         if (!isAtomicTarget(*expr.args[0], targetTy)) {
             diag_.report(expr.args[0]->loc, Severity::Error, expr.callee + " target must be an lvalue, pointer, or reference");
+        } else if (!targetValTy || !targetValTy->isInteger()) {
+            diag_.report(expr.args[0]->loc, Severity::Error,
+                         expr.callee + " requires integer atomic target, got '" +
+                         (targetValTy ? targetValTy->toString() : "unknown") + "'");
         } else if (isTargetConst(*expr.args[0], targetTy)) {
             diag_.report(expr.args[0]->loc, Severity::Error, "cannot atomically modify a const target");
-        } else {
-            auto targetValTy = getTargetValueType(targetTy);
-            if (deltaTy && targetValTy && *deltaTy != *targetValTy) {
-                diag_.report(expr.args[1]->loc, Severity::Error,
-                             "cannot modify atomic target of type '" + targetValTy->toString() +
-                             "' with delta of type '" + deltaTy->toString() + "'");
-            }
+        } else if (deltaTy && targetValTy && *deltaTy != *targetValTy) {
+            diag_.report(expr.args[1]->loc, Severity::Error,
+                         "cannot modify atomic target of type '" + targetValTy->toString() +
+                         "' with delta of type '" + deltaTy->toString() + "'");
         }
-        auto targetValTy = getTargetValueType(targetTy);
         if (!expr.typeArgs.empty()) {
-            return resolveType(*expr.typeArgs[0]);
+            auto explicitTy = resolveType(*expr.typeArgs[0]);
+            if (targetValTy && explicitTy && *explicitTy != *targetValTy) {
+                diag_.report(expr.loc, Severity::Error,
+                             "explicit type argument '" + explicitTy->toString() + "' does not match atomic target type '" +
+                             targetValTy->toString() + "'");
+            }
+            return explicitTy;
         }
         return targetValTy ? targetValTy : tc_.getI32();
     }
@@ -3807,12 +5802,15 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
         auto targetTy = checkExpr(*expr.args[0]);
         auto expTy = checkExpr(*expr.args[1]);
         auto desTy = checkExpr(*expr.args[2]);
+        auto targetValTy = getTargetValueType(targetTy);
         if (!isAtomicTarget(*expr.args[0], targetTy)) {
             diag_.report(expr.args[0]->loc, Severity::Error, "__builtin_atomic_cmpxchg target must be an lvalue, pointer, or reference");
+        } else if (!isAtomicScalarType(targetValTy)) {
+            diag_.report(expr.args[0]->loc, Severity::Error,
+                         "__builtin_atomic_cmpxchg requires atomic integer, bool, or pointer target");
         } else if (isTargetConst(*expr.args[0], targetTy)) {
             diag_.report(expr.args[0]->loc, Severity::Error, "cannot atomically modify a const target");
         } else {
-            auto targetValTy = getTargetValueType(targetTy);
             if (expTy && targetValTy && *expTy != *targetValTy) {
                 diag_.report(expr.args[1]->loc, Severity::Error,
                              "expected value of type '" + expTy->toString() + "' does not match atomic target of type '" +
@@ -3827,10 +5825,30 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
         return tc_.getBool();
     }
 
-    auto sym = findSymbol(expr.callee, expr.loc);
+    // Check cross-module record constructor calls (e.g. mf::Pt(10)) before findSymbol emits error
+    const Type* crossModRecTy = nullptr;
+    if (expr.callee.find("::") != std::string::npos && currentModuleScope_) {
+        size_t colonPos = expr.callee.find("::");
+        std::string prefix = expr.callee.substr(0, colonPos);
+        std::string member = expr.callee.substr(colonPos + 2);
+        auto mit = currentModuleScope_->aliasToModule.find(prefix);
+        if (mit != currentModuleScope_->aliasToModule.end()) {
+            const ModuleScope* targetMod = mit->second;
+            auto tit = targetMod->exportedTypes.find(member);
+            if (tit != targetMod->exportedTypes.end() && tit->second && tit->second->isRecord()) {
+                crossModRecTy = tit->second;
+            }
+        }
+    }
+
+    auto sym = crossModRecTy ? nullptr : findSymbol(expr.callee, expr.loc);
     if (!sym && currentRecord_) {
         auto m = currentRecord_->findMethod(expr.callee);
         if (m) {
+            if (!activeLambdaStack_.empty()) {
+                diag_.report(expr.loc, Severity::Error,
+                             "cannot implicitly capture 'this' inside lambda expression when calling method '" + expr.callee + "'");
+            }
             if (isCurrentMethodConst_ && !m->isConst) {
                 diag_.report(expr.loc, Severity::Error,
                              "cannot call non-const method '" + expr.callee +
@@ -3869,14 +5887,24 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
                 }
             }
             ProvenanceSet retProv(ProvenanceKind::ThisBorrow, 0, "this");
+            if (m->isAsync) {
+                for (auto& arg : expr.args) {
+                    retProv.merge(getExprProvenance(arg.get()));
+                }
+            }
             setExprProvenance(&expr, retProv);
-            return m->returnType ? m->returnType : tc_.getVoid();
+            const Type* resRetTy = m->returnType ? m->returnType : tc_.getVoid();
+            if (m->isAsync) {
+                return tc_.getTask(resRetTy);
+            }
+            return resRetTy;
         }
     }
 
     if (!sym) {
-        auto recTy = tc_.findRecord(expr.callee);
+        const Type* recTy = crossModRecTy ? crossModRecTy : tc_.findRecord(expr.callee);
         if (recTy && recTy->isRecord()) {
+            expr.callee = recTy->structName;
             if (recTy->isAbstract) {
                 diag_.report(expr.loc, Severity::Error,
                              "cannot instantiate abstract class '" + recTy->structName +
@@ -3884,19 +5912,54 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
                 return recTy;
             }
             bool foundCtor = false;
+            std::vector<const Type*> argTys(expr.args.size(), nullptr);
+            for (size_t i = 0; i < expr.args.size(); ++i) {
+                argTys[i] = (hasPrecheckedArgs && i < precheckedArgTypes.size() && precheckedArgTypes[i])
+                                ? precheckedArgTypes[i]
+                                : checkExpr(*expr.args[i]);
+            }
             for (const auto& ctor : recTy->constructors) {
                 if (ctor.paramTypes.size() == expr.args.size()) {
-                    foundCtor = true;
+                    bool exactOrConv = true;
                     for (size_t i = 0; i < expr.args.size(); ++i) {
-                        auto argTy = checkExpr(*expr.args[i]);
                         auto paramTy = ctor.paramTypes[i];
-                        if (argTy && paramTy && !argTy->isImplicitlyConvertibleTo(*paramTy)) {
-                            diag_.report(expr.args[i]->loc, Severity::Error,
-                                         "argument " + std::to_string(i + 1) + " type mismatch in constructor call to '" +
-                                         recTy->structName + "': expected " + paramTy->toString() + ", got " + argTy->toString());
+                        bool isNullToPtr = paramTy && paramTy->isPointer() &&
+                                           expr.args[i]->kind == ExprKind::IntLiteral &&
+                                           static_cast<const IntLiteralExpr*>(expr.args[i].get())->value == 0;
+                        if (argTys[i] && paramTy && !isNullToPtr && !argTys[i]->isImplicitlyConvertibleTo(*paramTy)) {
+                            exactOrConv = false;
+                            break;
                         }
                     }
-                    break;
+                    if (exactOrConv || recTy->constructors.size() == 1) {
+                        foundCtor = true;
+                        if (!canAccessMember(recTy->structName, ctor.access)) {
+                            diag_.report(expr.loc, Severity::Error,
+                                         "cannot call " + std::string(ctor.access == 1 ? "private" : "protected") +
+                                         " constructor of class '" + recTy->structName + "'");
+                        }
+                        for (size_t i = 0; i < expr.args.size(); ++i) {
+                            auto argTy = argTys[i];
+                            auto paramTy = ctor.paramTypes[i];
+                            if (paramTy && paramTy->hasNonTrivialDestructor() && !paramTy->isReference() && !isRValue(expr.args[i].get())) {
+                                std::string typeName = paramTy->isEnum() ? paramTy->enumName : paramTy->structName;
+                                std::string srcName = (expr.args[i]->kind == ExprKind::Identifier) ? static_cast<IdentifierExpr&>(*expr.args[i]).name : "argument";
+                                diag_.report(expr.args[i]->loc, Severity::Error,
+                                             "cannot pass resource-owning " +
+                                             std::string(paramTy->isClass() ? "class '" : "type '") +
+                                             typeName + "' by value; use 'move(" + srcName + ")' or pass by reference");
+                            }
+                            bool isNullToPtr = paramTy && paramTy->isPointer() &&
+                                               expr.args[i]->kind == ExprKind::IntLiteral &&
+                                               static_cast<const IntLiteralExpr*>(expr.args[i].get())->value == 0;
+                            if (argTy && paramTy && !isNullToPtr && !argTy->isImplicitlyConvertibleTo(*paramTy)) {
+                                diag_.report(expr.args[i]->loc, Severity::Error,
+                                             "argument " + std::to_string(i + 1) + " type mismatch in constructor call to '" +
+                                             recTy->structName + "': expected " + paramTy->toString() + ", got " + argTy->toString());
+                            }
+                        }
+                        break;
+                    }
                 }
             }
             if (!foundCtor && !(recTy->constructors.empty() && expr.args.empty())) {
@@ -3979,13 +6042,23 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
 
     for (size_t i = 0; i < expr.args.size(); ++i) {
         auto paramTy = fnTy->paramTypes[i];
-        auto argTy = checkExpr(*expr.args[i]);
-        if (paramTy && paramTy->isEnum() && paramTy->enumName.rfind("Result<", 0) == 0 && argTy && argTy->isEnum() && argTy->enumName.rfind("Result<", 0) == 0) {
-            setExprType(expr.args[i].get(), paramTy);
-            argTy = paramTy;
-        } else if (paramTy && paramTy->isEnum() && paramTy->enumName.rfind("Option<", 0) == 0 && argTy && argTy->isEnum() && argTy->enumName.rfind("Option<", 0) == 0) {
-            setExprType(expr.args[i].get(), paramTy);
-            argTy = paramTy;
+        const Type* argTy = (hasPrecheckedArgs && i < precheckedArgTypes.size() && precheckedArgTypes[i])
+                                ? precheckedArgTypes[i]
+                                : checkExpr(*expr.args[i]);
+        adaptOptionOrResultExpr(expr.args[i].get(), argTy, paramTy);
+        if (paramTy && paramTy->isRef() && !paramTy->isConstRef && argTy && !argTy->isReference()) {
+            bool isLVal = (expr.args[i]->kind == ExprKind::Identifier ||
+                           expr.args[i]->kind == ExprKind::Field ||
+                           expr.args[i]->kind == ExprKind::Index ||
+                           expr.args[i]->kind == ExprKind::TupleIndex ||
+                           (expr.args[i]->kind == ExprKind::Unary && static_cast<const UnaryExpr&>(*expr.args[i]).op == UnaryOp::Deref));
+            if (!isLVal) {
+                diag_.report(expr.args[i]->loc, Severity::Error,
+                             "cannot bind non-const reference parameter to an rvalue/temporary");
+            } else if (isExprConstLValue(expr.args[i].get())) {
+                diag_.report(expr.args[i]->loc, Severity::Error,
+                             "cannot bind non-const reference parameter to const value");
+            }
         }
         if (paramTy && paramTy->hasNonTrivialDestructor() && !paramTy->isReference() && !isRValue(expr.args[i].get())) {
             std::string typeName = paramTy->isEnum() ? paramTy->enumName : paramTy->structName;
@@ -3994,6 +6067,18 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
                          "cannot pass resource-owning " +
                          std::string(paramTy->isClass() ? "class '" : "type '") +
                          typeName + "' by value; use 'move(" + srcName + ")' or pass by reference");
+        }
+        if (paramTy && paramTy->isRecord() && !paramTy->structFields.empty() && expr.args[i]->kind == ExprKind::Identifier) {
+            const auto& argName = static_cast<const IdentifierExpr&>(*expr.args[i]).name;
+            for (auto it = uninitFieldsStack_.rbegin(); it != uninitFieldsStack_.rend(); ++it) {
+                auto found = it->find(argName);
+                if (found != it->end() && found->second.size() >= paramTy->structFields.size()) {
+                    diag_.report(expr.args[i]->loc, Severity::Error,
+                                 "cannot pass struct '" + argName + "' with uninitialized field '" +
+                                 *found->second.begin() + "'");
+                    break;
+                }
+            }
         }
         bool isNullToPtr = (paramTy && paramTy->isPointer() && expr.args[i]->kind == ExprKind::IntLiteral &&
                             static_cast<const IntLiteralExpr*>(expr.args[i].get())->value == 0);
@@ -4013,8 +6098,7 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
 
     bool isExternal = (summary && summary->isExternal);
     if (!summary && sym) {
-        // If symbol exists but no summary, check if it has a body
-        isExternal = false; // by default defined in same translation unit or module
+        isExternal = false;
     }
 
     for (size_t i = 0; i < expr.args.size(); ++i) {
@@ -4065,13 +6149,22 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
     }
 
     ProvenanceSet retProv;
-    if (summary && !summary->returnBorrowsFromParam.empty()) {
+    if (sym->isAsync) {
+        // Async functions suspend and retain all borrowed/pointer/view/closure arguments inside Task<T>
+        for (size_t i = 0; i < expr.args.size(); ++i) {
+            retProv.merge(getExprProvenance(expr.args[i].get()));
+            uint64_t aRid = getExprRegionProvenance(expr.args[i].get());
+            if (aRid > 0) retProv.merge(ProvenanceSet(ProvenanceKind::LocalRegion, aRid));
+        }
+    } else if (summary && !summary->returnBorrowsFromParam.empty()) {
         for (int pIdx : summary->returnBorrowsFromParam) {
             if (pIdx >= 0 && pIdx < static_cast<int>(expr.args.size())) {
                 retProv.merge(getExprProvenance(expr.args[pIdx].get()));
             }
         }
-    } else if (!isExternal && fnTy->returnType && (fnTy->returnType->isReference() || fnTy->returnType->isArrayView() || fnTy->returnType->isRecord())) {
+    } else if (!isExternal && fnTy->returnType &&
+               (fnTy->returnType->isReference() || fnTy->returnType->isArrayView() ||
+                fnTy->returnType->isFunction() || fnTy->returnType->canContainBorrow())) {
         for (size_t i = 0; i < expr.args.size(); ++i) {
             retProv.merge(getExprProvenance(expr.args[i].get()));
         }
@@ -4101,7 +6194,15 @@ const Type* TypeChecker::checkIndex(IndexExpr& expr) {
             diag_.report(expr.index->loc, Severity::Error,
                          "pointer subscript index must be an integer, got " + (idxTy ? idxTy->toString() : "unknown"));
         }
-        return arrTy->elementType ? arrTy->elementType : tc_.getI32();
+        const Type* elTy = arrTy->elementType ? arrTy->elementType : tc_.getI32();
+        if (elTy->isReference() || elTy->isArrayView() || elTy->isFunction() || elTy->canContainBorrow()) {
+            ProvenanceSet arrProv = getExprProvenance(expr.array.get());
+            if (!arrProv.empty()) {
+                setExprProvenance(&expr, arrProv);
+                if (arrProv.hasRegion()) setExprRegionProvenance(&expr, arrProv.primaryRegionId());
+            }
+        }
+        return elTy;
     }
     if (arrTy->isReference()) arrTy = arrTy->elementType;
 
@@ -4221,30 +6322,7 @@ const Type* TypeChecker::checkIndex(IndexExpr& expr) {
                      "array index must be an integer, got " + idxTy->toString());
     }
 
-    if (parallelLoopScopeDepth_ > 0 && expr.array->kind == ExprKind::Identifier) {
-        auto arrName = static_cast<IdentifierExpr&>(*expr.array).name;
-        size_t arrDepth = syms_.lookupScopeDepth(arrName);
-        if (arrDepth > 0 && arrDepth < parallelLoopScopeDepth_) {
-            if (parallelLoopWrittenArrays_.count(arrName)) {
-                if (expr.index->kind == ExprKind::Binary) {
-                    auto& bin = static_cast<BinaryExpr&>(*expr.index);
-                    if (bin.op == BinaryOp::Add || bin.op == BinaryOp::Sub) {
-                        for (const auto& indVar : parallelLoopInductionVars_) {
-                            if ((bin.lhs->kind == ExprKind::Identifier &&
-                                 static_cast<IdentifierExpr&>(*bin.lhs).name == indVar) ||
-                                (bin.rhs->kind == ExprKind::Identifier &&
-                                 static_cast<IdentifierExpr&>(*bin.rhs).name == indVar)) {
-                                diag_.report(expr.loc, Severity::Error,
-                                             "data-race safety violation: loop-carried dependency on array '" + arrName +
-                                             "' in parallel loop; iterations read and write across iteration boundaries");
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    recordParallelRead(&expr);
 
     // Compile-time bounds checking for fixed arrays with constant indices
     if (arrTy->isArray() && arrTy->arraySize >= 0 && expr.index->kind == ExprKind::IntLiteral) {
@@ -4334,17 +6412,7 @@ const Type* TypeChecker::checkField(FieldExpr& expr) {
     }
 
     // Access control check
-    bool isAccessible = true;
-    if (f->access == 1 /* Private */) {
-        if (!currentRecord_ || (currentRecord_ != baseTy && currentRecord_->structName != baseTy->structName)) {
-            isAccessible = false;
-        }
-    } else if (f->access == 2 /* Protected */) {
-        if (!currentRecord_ || (!currentRecord_->inheritsFrom(baseTy) && currentRecord_ != baseTy && currentRecord_->structName != baseTy->structName)) {
-            isAccessible = false;
-        }
-    }
-    if (!isAccessible) {
+    if (!canAccessMember(f->definingClass, f->access)) {
         diag_.report(expr.loc, Severity::Error,
                      "cannot access " + std::string(f->access == 1 ? "private" : "protected") +
                      " member '" + expr.fieldName + "' of class '" + baseTy->structName + "'");
@@ -4374,7 +6442,7 @@ const Type* TypeChecker::checkField(FieldExpr& expr) {
     if (expr.object->kind == ExprKind::This && fieldProv.empty()) {
         fieldProv = ProvenanceSet(ProvenanceKind::ThisBorrow, 0, "this");
     }
-    if (f->type && (f->type->isArray() || f->type->isReference() || f->type->isArrayView() || f->type->canContainBorrow())) {
+    if (f->type && (f->type->isArray() || f->type->isReference() || f->type->isArrayView() || f->type->isFunction() || f->type->canContainBorrow())) {
         if (!fieldProv.empty()) {
             setExprProvenance(&expr, fieldProv);
             if (fieldProv.hasRegion()) {
@@ -4404,24 +6472,69 @@ const Type* TypeChecker::checkCast(CastExpr& expr) {
         return targetTy;
     }
 
-    // Reject integer-to-pointer cast laundering (prevents bypassing borrow checker & lifetime escape)
-    if (!opTy->isReference() && targetTy->isReference()) {
+    if (opTy->isVoid() || targetTy->isVoid()) {
+        diag_.report(expr.loc, Severity::Error,
+                     "cannot cast between '" + opTy->toString() + "' and '" + targetTy->toString() + "'");
+        return targetTy;
+    }
+
+    auto enumHasPayloads = [](const Type* et) {
+        if (!et || !et->isEnum()) return false;
+        for (const auto& v : et->enumVariants) {
+            if (!v.payloadTypes.empty()) return true;
+        }
+        return false;
+    };
+
+    if (!targetTy->isReference()) {
+        if (*opTy == *targetTy) {
+            // Identity cast ok
+        } else if ((opTy->isNumeric() || opTy->isBool()) && (targetTy->isNumeric() || targetTy->isBool())) {
+            // Valid scalar numeric/bool conversion
+        } else if (opTy->isEnum() && !enumHasPayloads(opTy) && (targetTy->isInteger() || targetTy->isBool())) {
+            // Unit enum to integer/bool
+        } else if ((opTy->isInteger() || opTy->isBool()) && targetTy->isEnum() && !enumHasPayloads(targetTy)) {
+            // Integer/bool to unit enum
+        } else if (opTy->isPointer() && (targetTy->isInteger() || targetTy->isBool())) {
+            // Pointer-to-int (ptrtoint) or null check
+        } else if (targetTy->isSIMDVector() && (opTy->isNumeric() || opTy->isBool())) {
+            // Valid scalar-to-SIMD splat cast (e.g. (float4)1.5f, (int8)7)
+        } else {
+            diag_.report(expr.loc, Severity::Error,
+                         "cannot cast value of type '" + opTy->toString() +
+                         "' to incompatible type '" + targetTy->toString() + "'");
+            return targetTy;
+        }
+    } else if (!targetTy->isPointer()) {
+        diag_.report(expr.loc, Severity::Error,
+                     "cannot cast expression to reference type '" + targetTy->toString() + "'");
+        return targetTy;
+    } else if (!opTy->isReference()) {
+        // Reject non-pointer-to-pointer cast laundering (prevents bypassing borrow checker & lifetime escape)
         diag_.report(expr.loc, Severity::Error,
                      "cannot cast integer of type '" + opTy->toString() +
                      "' to pointer or reference type '" + targetTy->toString() +
                      "'; integer-to-pointer provenance laundering is disallowed");
         return targetTy;
-    }
-
-    // Reject pointer/reference type punning (prevents arbitrary memory reinterpretation and pointer forging)
-    if (opTy->isReference() && targetTy->isReference()) {
+    } else {
+        // Pointer-to-pointer cast checks: const correctness + type safety
+        if (opTy->isConstRef && !targetTy->isConstRef) {
+            diag_.report(expr.loc, Severity::Error,
+                         "cannot cast away constness from '" + opTy->toString() +
+                         "' to '" + targetTy->toString() + "'");
+            return targetTy;
+        }
         const Type* opElem = opTy->elementType;
         const Type* targetElem = targetTy->elementType;
         bool isCompatible = false;
         if (opElem && targetElem) {
             if (*opElem == *targetElem) {
                 isCompatible = true;
-            } else if (opElem->isVoid() || targetElem->isVoid()) {
+            } else if (opElem->isVoid()) {
+                // Disallow *void -> *T pointer forging ((T*)((void*)expr))
+                isCompatible = false;
+            } else if (targetElem->isVoid()) {
+                // Single-step *T -> *void is allowed (const already checked above)
                 isCompatible = true;
             } else if (opElem->isRecord() && targetElem->isRecord() &&
                        (opElem->inheritsFrom(targetElem) || targetElem->inheritsFrom(opElem))) {
@@ -4486,12 +6599,16 @@ const Type* TypeChecker::checkCompoundInit(CompoundInitExpr& expr) {
     }
 
     if (!structTy || !structTy->isStruct()) {
-        if (expr.type) {
-            diag_.report(expr.loc, Severity::Error,
-                         "compound literal type must be a struct, got " +
-                         (structTy ? structTy->toString() : "unknown"));
-        }
+        diag_.report(expr.loc, Severity::Error,
+                     "compound literal type must be a struct, got " +
+                     (structTy ? structTy->toString() : "unknown"));
         return tc_.getI32();
+    }
+
+    if (structTy->isPolymorphic) {
+        diag_.report(expr.loc, Severity::Error,
+                     "cannot initialize polymorphic type '" + structTy->structName + "' with aggregate compound literal");
+        return structTy;
     }
 
     ProvenanceSet aggregateProv;
@@ -4499,6 +6616,10 @@ const Type* TypeChecker::checkCompoundInit(CompoundInitExpr& expr) {
         auto& f = expr.fields[i];
         const StructFieldType* sft = nullptr;
         if (!f.fieldName.empty()) {
+            if (f.fieldName == "_vptr") {
+                diag_.report(f.loc, Severity::Error, "cannot initialize internal '_vptr' field");
+                continue;
+            }
             sft = structTy->findField(f.fieldName);
             if (!sft) {
                 diag_.report(f.loc, Severity::Error,
@@ -4509,11 +6630,22 @@ const Type* TypeChecker::checkCompoundInit(CompoundInitExpr& expr) {
         } else {
             if (i < structTy->structFields.size()) {
                 sft = &structTy->structFields[i];
+                if (sft->name == "_vptr") {
+                    diag_.report(f.loc, Severity::Error, "cannot initialize internal '_vptr' field");
+                    continue;
+                }
             } else {
                 diag_.report(f.loc, Severity::Error,
                              "too many initializers for struct '" + structTy->structName + "'");
                 continue;
             }
+        }
+
+        if (sft && !canAccessMember(sft->definingClass, sft->access)) {
+            diag_.report(f.loc, Severity::Error,
+                         "cannot initialize " + std::string(sft->access == 1 ? "private" : "protected") +
+                         " field '" + sft->name + "' of '" + structTy->structName + "' in compound literal");
+            continue;
         }
 
         if (sft && sft->type) {
@@ -4542,6 +6674,9 @@ const Type* TypeChecker::checkCompoundInit(CompoundInitExpr& expr) {
                 }
             }
             auto valTy = checkExpr(*f.value);
+            if (sft->type->isEnum() && valTy) {
+                adaptOptionOrResultExpr(f.value.get(), valTy, sft->type);
+            }
             ProvenanceSet fProv = getExprProvenance(f.value.get());
             if (!fProv.empty()) {
                 aggregateProv.merge(fProv);
@@ -4572,6 +6707,11 @@ const Type* TypeChecker::checkThis(ThisExpr& expr) {
                      "'this' is only available inside member methods or constructors");
         return tc_.getI32();
     }
+    if (!activeLambdaStack_.empty()) {
+        diag_.report(expr.loc, Severity::Error,
+                     "cannot capture 'this' inside lambda expression");
+        return tc_.getReference(currentRecord_, isCurrentMethodConst_);
+    }
     setExprProvenance(&expr, ProvenanceSet(ProvenanceKind::ThisBorrow, 0, "this"));
     return tc_.getReference(currentRecord_, isCurrentMethodConst_);
 }
@@ -4590,7 +6730,30 @@ const Type* TypeChecker::checkMethodCall(MethodCallExpr& expr) {
 
     if (baseTy->isSlab()) {
         const std::string& method = expr.methodName;
+        ProvenanceSet slabProv = getExprProvenance(expr.object.get());
+        if (slabProv.empty()) {
+            uint64_t sRid = getExprRegionProvenance(expr.object.get());
+            if (sRid > 0) {
+                slabProv = ProvenanceSet(ProvenanceKind::LocalRegion, sRid);
+            } else if (expr.object->kind == ExprKind::Identifier) {
+                const std::string& sName = static_cast<const IdentifierExpr&>(*expr.object).name;
+                size_t sDepth = syms_.lookupScopeDepth(sName);
+                auto sym = syms_.lookup(sName);
+                if (sym && !sym->isGlobal && sDepth > 1) {
+                    slabProv = ProvenanceSet(ProvenanceKind::LocalStack, sDepth, sName);
+                } else {
+                    slabProv = ProvenanceSet(ProvenanceKind::StaticStorage, 0, sName);
+                }
+            } else {
+                slabProv = ProvenanceSet(ProvenanceKind::LocalStack, syms_.depth(), "slab");
+            }
+        }
+        bool isSlabConst = isExprConstLValue(expr.object.get());
         if (method == "insert") {
+            if (isSlabConst) {
+                diag_.report(expr.loc, Severity::Error, "cannot insert into const Slab");
+            }
+            validateMutationAccess(expr.object.get(), "mutate slab", expr.loc);
             if (expr.args.size() != 1) {
                 diag_.report(expr.loc, Severity::Error,
                              "slab.insert expects exactly 1 argument, got " + std::to_string(expr.args.size()));
@@ -4619,7 +6782,11 @@ const Type* TypeChecker::checkMethodCall(MethodCallExpr& expr) {
                                  "handle type mismatch: cannot retrieve from " + baseTy->toString() + " using " + argTy->toString());
                 }
             }
-            return tc_.getReference(baseTy->elementType, false);
+            setExprProvenance(&expr, slabProv);
+            if (slabProv.hasRegion()) {
+                setExprRegionProvenance(&expr, slabProv.primaryRegionId());
+            }
+            return tc_.getReference(baseTy->elementType, isSlabConst);
         }
         if (method == "is_valid") {
             if (expr.args.size() != 1) {
@@ -4630,6 +6797,9 @@ const Type* TypeChecker::checkMethodCall(MethodCallExpr& expr) {
                 if (!argTy || !argTy->isHandle()) {
                     diag_.report(expr.args[0]->loc, Severity::Error,
                                  "slab.is_valid argument must be a Handle, got " + (argTy ? argTy->toString() : "unknown"));
+                } else if (baseTy->elementType && argTy->elementType && *baseTy->elementType != *argTy->elementType) {
+                    diag_.report(expr.args[0]->loc, Severity::Error,
+                                 "handle type mismatch: cannot check validity in " + baseTy->toString() + " using " + argTy->toString());
                 }
             }
             return tc_.getBool();
@@ -4644,6 +6814,23 @@ const Type* TypeChecker::checkMethodCall(MethodCallExpr& expr) {
                 if (!arg0Ty || !arg0Ty->isHandle()) {
                     diag_.report(expr.args[0]->loc, Severity::Error,
                                  "slab.try_get first argument must be a Handle, got " + (arg0Ty ? arg0Ty->toString() : "unknown"));
+                } else if (baseTy->elementType && arg0Ty->elementType && *baseTy->elementType != *arg0Ty->elementType) {
+                    diag_.report(expr.args[0]->loc, Severity::Error,
+                                 "handle type mismatch: cannot try_get from " + baseTy->toString() + " using " + arg0Ty->toString());
+                }
+                bool isOutLValue = (expr.args[1]->kind == ExprKind::Identifier ||
+                                    expr.args[1]->kind == ExprKind::Field ||
+                                    expr.args[1]->kind == ExprKind::Index ||
+                                    expr.args[1]->kind == ExprKind::TupleIndex ||
+                                    (expr.args[1]->kind == ExprKind::Unary && static_cast<const UnaryExpr&>(*expr.args[1]).op == UnaryOp::Deref));
+                if (!isOutLValue) {
+                    diag_.report(expr.args[1]->loc, Severity::Error,
+                                 "slab.try_get out-parameter must be a mutable lvalue");
+                } else if (isExprConstLValue(expr.args[1].get())) {
+                    diag_.report(expr.args[1]->loc, Severity::Error,
+                                 "slab.try_get out-parameter cannot be const");
+                } else if (expr.args[1]->kind == ExprKind::Identifier) {
+                    markAssigned(static_cast<const IdentifierExpr&>(*expr.args[1]).name);
                 }
                 const Type* targetElem = arg1Ty;
                 if (targetElem && targetElem->isReference()) targetElem = targetElem->elementType;
@@ -4655,6 +6842,10 @@ const Type* TypeChecker::checkMethodCall(MethodCallExpr& expr) {
             return tc_.getBool();
         }
         if (method == "remove") {
+            if (isSlabConst) {
+                diag_.report(expr.loc, Severity::Error, "cannot remove from const Slab");
+            }
+            validateMutationAccess(expr.object.get(), "mutate slab", expr.loc);
             if (expr.args.size() != 1) {
                 diag_.report(expr.loc, Severity::Error,
                              "slab.remove expects exactly 1 argument (Handle<T>), got " + std::to_string(expr.args.size()));
@@ -4663,6 +6854,9 @@ const Type* TypeChecker::checkMethodCall(MethodCallExpr& expr) {
                 if (!argTy || !argTy->isHandle()) {
                     diag_.report(expr.args[0]->loc, Severity::Error,
                                  "slab.remove argument must be a Handle, got " + (argTy ? argTy->toString() : "unknown"));
+                } else if (baseTy->elementType && argTy->elementType && *baseTy->elementType != *argTy->elementType) {
+                    diag_.report(expr.args[0]->loc, Severity::Error,
+                                 "handle type mismatch: cannot remove from " + baseTy->toString() + " using " + argTy->toString());
                 }
             }
             return tc_.getBool();
@@ -4680,6 +6874,10 @@ const Type* TypeChecker::checkMethodCall(MethodCallExpr& expr) {
             return tc_.getI64();
         }
         if (method == "clear") {
+            if (isSlabConst) {
+                diag_.report(expr.loc, Severity::Error, "cannot clear const Slab");
+            }
+            validateMutationAccess(expr.object.get(), "mutate slab", expr.loc);
             if (!expr.args.empty()) {
                 diag_.report(expr.loc, Severity::Error, "slab.clear takes no arguments");
             }
@@ -4731,17 +6929,7 @@ const Type* TypeChecker::checkMethodCall(MethodCallExpr& expr) {
     }
 
     // Access control
-    bool isAccessible = true;
-    if (m->access == 1 /* Private */) {
-        if (!currentRecord_ || (currentRecord_ != baseTy && currentRecord_->structName != baseTy->structName)) {
-            isAccessible = false;
-        }
-    } else if (m->access == 2 /* Protected */) {
-        if (!currentRecord_ || (!currentRecord_->inheritsFrom(baseTy) && currentRecord_ != baseTy && currentRecord_->structName != baseTy->structName)) {
-            isAccessible = false;
-        }
-    }
-    if (!isAccessible) {
+    if (!canAccessMember(m->definingClass, m->access)) {
         diag_.report(expr.loc, Severity::Error,
                      "cannot call " + std::string(m->access == 1 ? "private" : "protected") +
                      " method '" + expr.methodName + "' of class '" + baseTy->structName + "'");
@@ -4749,22 +6937,18 @@ const Type* TypeChecker::checkMethodCall(MethodCallExpr& expr) {
     }
 
     // Const checking
-    bool isObjectConst = false;
+    bool isObjectConst = isExprConstLValue(expr.object.get());
     auto objType = getExprType(expr.object.get());
     if (objType && objType->isReference() && objType->isConstRef) isObjectConst = true;
-    if (expr.object->kind == ExprKind::Identifier) {
-        auto sym = syms_.lookup(static_cast<IdentifierExpr*>(expr.object.get())->name);
-        if (sym && (sym->isConst || (sym->type->isReference() && sym->type->isConstRef))) {
-            isObjectConst = true;
-        }
-    } else if (expr.object->kind == ExprKind::This && isCurrentMethodConst_) {
-        isObjectConst = true;
-    }
 
     if (isObjectConst && !m->isConst) {
         diag_.report(expr.loc, Severity::Error,
                      "cannot call non-const method '" + expr.methodName +
                      "' on const instance of '" + baseTy->structName + "'");
+    }
+
+    if (!m->isConst && !isThreadSafeConcurrentType(baseTy)) {
+        validateMutationAccess(expr.object.get(), "call mutating method '" + expr.methodName + "' on", expr.loc);
     }
 
     if (!m->isConst && !activeLambdaStack_.empty() && expr.object->kind == ExprKind::Identifier) {
@@ -4796,20 +6980,43 @@ const Type* TypeChecker::checkMethodCall(MethodCallExpr& expr) {
     }
 
     for (size_t i = 0; i < expr.args.size(); ++i) {
-        auto paramTy = m->paramTypes[i];
-        if (paramTy && paramTy->isEnum() && expr.args[i]->kind == ExprKind::Identifier) {
-            auto& id = static_cast<IdentifierExpr&>(*expr.args[i]);
-            if (id.name == "Option::None" && paramTy->enumName.rfind("Option<", 0) == 0) {
-                setExprType(&id, paramTy);
-            }
-        }
-        auto argTy = checkExpr(*expr.args[i]);
         auto expectedTy = m->paramTypes[i];
-        if (expectedTy && expectedTy->hasNonTrivialDestructor() && !expectedTy->isReference()) {
+        auto argTy = checkExpr(*expr.args[i]);
+        if (expectedTy && expectedTy->isEnum() && argTy) {
+            adaptOptionOrResultExpr(expr.args[i].get(), argTy, expectedTy);
+        }
+        if (expectedTy && expectedTy->hasNonTrivialDestructor() && !expectedTy->isReference() &&
+            !isRValue(expr.args[i].get())) {
             diag_.report(expr.args[i]->loc, Severity::Error,
                          "cannot pass resource-owning " +
                          std::string(expectedTy->isClass() ? "class '" : "type '") +
                          expectedTy->structName + "' by value; pass by reference instead");
+        }
+        if (expectedTy && expectedTy->isRecord() && !expectedTy->structFields.empty() && expr.args[i]->kind == ExprKind::Identifier) {
+            const auto& argName = static_cast<const IdentifierExpr&>(*expr.args[i]).name;
+            for (auto it = uninitFieldsStack_.rbegin(); it != uninitFieldsStack_.rend(); ++it) {
+                auto found = it->find(argName);
+                if (found != it->end() && found->second.size() >= expectedTy->structFields.size()) {
+                    diag_.report(expr.args[i]->loc, Severity::Error,
+                                 "cannot pass struct '" + argName + "' with uninitialized field '" +
+                                 *found->second.begin() + "'");
+                    break;
+                }
+            }
+        }
+        if (expectedTy && expectedTy->isRef() && !expectedTy->isConstRef) {
+            bool isLVal = (expr.args[i]->kind == ExprKind::Identifier ||
+                           expr.args[i]->kind == ExprKind::Field ||
+                           expr.args[i]->kind == ExprKind::Index ||
+                           expr.args[i]->kind == ExprKind::TupleIndex ||
+                           (expr.args[i]->kind == ExprKind::Unary && static_cast<const UnaryExpr&>(*expr.args[i]).op == UnaryOp::Deref));
+            if (!isLVal) {
+                diag_.report(expr.args[i]->loc, Severity::Error,
+                             "cannot bind non-const reference parameter to an rvalue/temporary");
+            } else if (isExprConstLValue(expr.args[i].get())) {
+                diag_.report(expr.args[i]->loc, Severity::Error,
+                             "cannot pass const value to mutable reference parameter");
+            }
         }
         if (argTy && expectedTy && !argTy->isImplicitlyConvertibleTo(*expectedTy)) {
             diag_.report(expr.args[i]->loc, Severity::Error,
@@ -4871,7 +7078,12 @@ const Type* TypeChecker::checkMethodCall(MethodCallExpr& expr) {
         }
     }
 
-    if (summary) {
+    if (m->isAsync) {
+        retProv.merge(objProv);
+        for (auto& arg : expr.args) {
+            retProv.merge(getExprProvenance(arg.get()));
+        }
+    } else if (summary) {
         if (summary->returnBorrowsFromThis) {
             retProv.merge(objProv);
         }
@@ -4881,7 +7093,7 @@ const Type* TypeChecker::checkMethodCall(MethodCallExpr& expr) {
             }
         }
     } else {
-        if (m->returnType && (m->returnType->isReference() || m->returnType->isArrayView() || m->returnType->isRecord())) {
+        if (m->returnType && (m->returnType->isReference() || m->returnType->isArrayView() || m->returnType->isFunction() || m->returnType->canContainBorrow())) {
             retProv.merge(objProv);
             for (auto& arg : expr.args) {
                 retProv.merge(getExprProvenance(arg.get()));
@@ -4889,7 +7101,7 @@ const Type* TypeChecker::checkMethodCall(MethodCallExpr& expr) {
         }
     }
 
-    if (!retProv.empty() && m->returnType && (m->returnType->isReference() || m->returnType->isArrayView() || m->returnType->isRecord())) {
+    if (!retProv.empty() && (m->isAsync || (m->returnType && (m->returnType->isReference() || m->returnType->isArrayView() || m->returnType->isFunction() || m->returnType->canContainBorrow())))) {
         setExprProvenance(&expr, retProv);
         if (retProv.hasRegion()) {
             setExprRegionProvenance(&expr, retProv.primaryRegionId());
@@ -4996,11 +7208,15 @@ const Type* TypeChecker::checkConstruct(ConstructExpr& expr) {
     }
 
     bool matched = false;
+    ProvenanceSet ctorProv;
     for (const auto& ctor : recTy->constructors) {
         if (ctor.paramTypes.size() == expr.args.size()) {
             bool typesMatch = true;
             for (size_t i = 0; i < expr.args.size(); ++i) {
                 auto argTy = checkExpr(*expr.args[i]);
+                if (ctor.paramTypes[i]->isEnum() && argTy) {
+                    adaptOptionOrResultExpr(expr.args[i].get(), argTy, ctor.paramTypes[i]);
+                }
                 bool isNullToPtr = ctor.paramTypes[i]->isPointer() &&
                                    expr.args[i]->kind == ExprKind::IntLiteral &&
                                    static_cast<const IntLiteralExpr*>(expr.args[i].get())->value == 0;
@@ -5011,16 +7227,23 @@ const Type* TypeChecker::checkConstruct(ConstructExpr& expr) {
             }
             if (typesMatch) {
                 matched = true;
-                if (ctor.access == 1 /* Private */) {
-                    if (!currentRecord_ || (currentRecord_ != recTy && currentRecord_->structName != recTy->structName)) {
-                        diag_.report(expr.loc, Severity::Error,
-                                     "cannot call private constructor of class '" + recTy->structName + "'");
+                for (size_t i = 0; i < expr.args.size(); ++i) {
+                    if (ctor.paramTypes[i]->hasNonTrivialDestructor() && !ctor.paramTypes[i]->isReference() &&
+                        !isRValue(expr.args[i].get())) {
+                        diag_.report(expr.args[i]->loc, Severity::Error,
+                                     "cannot copy resource-owning value into constructor parameter; use 'move(...)'");
                     }
-                } else if (ctor.access == 2 /* Protected */) {
-                    if (!currentRecord_ || (!currentRecord_->inheritsFrom(recTy) && currentRecord_ != recTy && currentRecord_->structName != recTy->structName)) {
-                        diag_.report(expr.loc, Severity::Error,
-                                     "cannot call protected constructor of class '" + recTy->structName + "'");
+                    if (ctor.paramTypes[i]->isRef() && !ctor.paramTypes[i]->isConstRef &&
+                        isExprConstLValue(expr.args[i].get())) {
+                        diag_.report(expr.args[i]->loc, Severity::Error,
+                                     "cannot pass const value to mutable reference constructor parameter");
                     }
+                    ctorProv.merge(getExprProvenance(expr.args[i].get()));
+                }
+                if (!canAccessMember(recTy->structName, ctor.access)) {
+                    diag_.report(expr.loc, Severity::Error,
+                                 "cannot call " + std::string(ctor.access == 1 ? "private" : "protected") +
+                                 " constructor of class '" + recTy->structName + "'");
                 }
                 break;
             }
@@ -5031,9 +7254,48 @@ const Type* TypeChecker::checkConstruct(ConstructExpr& expr) {
         diag_.report(expr.loc, Severity::Error,
                      "no matching constructor for '" + recTy->structName +
                      "' taking " + std::to_string(expr.args.size()) + " arguments");
+    } else if (!ctorProv.empty() && recTy->canContainBorrow()) {
+        setExprProvenance(&expr, ctorProv);
+        if (ctorProv.hasRegion()) {
+            setExprRegionProvenance(&expr, ctorProv.primaryRegionId());
+        }
     }
 
     return recTy;
+}
+
+static bool stmtAlwaysReturns(const ast::Stmt* stmt) {
+    if (!stmt) return false;
+    switch (stmt->kind) {
+        case ast::StmtKind::Return:
+            return true;
+        case ast::StmtKind::Block: {
+            for (const auto& s : static_cast<const ast::BlockStmt&>(*stmt).stmts) {
+                if (stmtAlwaysReturns(s.get())) return true;
+            }
+            return false;
+        }
+        case ast::StmtKind::If: {
+            auto& i = static_cast<const ast::IfStmt&>(*stmt);
+            return stmtAlwaysReturns(i.thenBlock.get()) && stmtAlwaysReturns(i.elseBlock.get());
+        }
+        case ast::StmtKind::TaskScope: {
+            return stmtAlwaysReturns(static_cast<const ast::TaskScopeStmt&>(*stmt).body.get());
+        }
+        case ast::StmtKind::Region: {
+            return stmtAlwaysReturns(static_cast<const ast::RegionStmt&>(*stmt).body.get());
+        }
+        case ast::StmtKind::Match: {
+            auto& m = static_cast<const ast::MatchStmt&>(*stmt);
+            if (m.cases.empty()) return false;
+            for (const auto& c : m.cases) {
+                if (!stmtAlwaysReturns(c.body.get())) return false;
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
 }
 
 const Type* TypeChecker::checkMatchExpr(ast::MatchExpr& expr) {
@@ -5041,48 +7303,92 @@ const Type* TypeChecker::checkMatchExpr(ast::MatchExpr& expr) {
     auto targetTy = checkExpr(*expr.expr);
     if (!targetTy) return tc_.getI32();
 
-    if (expr.expr->kind == ExprKind::Identifier && targetTy && targetTy->hasNonTrivialDestructor()) {
-        auto& id = static_cast<IdentifierExpr&>(*expr.expr);
-        checkBorrowMove(id.name, expr.loc);
-        markMoved(id.name);
+    ProvenanceSet targetProv = getExprProvenance(expr.expr.get());
+    if (expr.expr->kind == ExprKind::Identifier) {
+        targetProv.merge(getVarProvenance(static_cast<const IdentifierExpr&>(*expr.expr).name));
+    }
+
+    if (targetTy->hasNonTrivialDestructor()) {
+        if (expr.expr->kind == ExprKind::Identifier) {
+            auto& id = static_cast<IdentifierExpr&>(*expr.expr);
+            validateMoveVar(id.name, targetTy->isEnum() ? targetTy->enumName : targetTy->structName, expr.loc);
+        } else if (!isRValue(expr.expr.get())) {
+            diag_.report(expr.loc, Severity::Error,
+                         "cannot match resource-owning field or non-rvalue expression by value; move to a local variable first");
+        }
+    }
+
+    if (!targetTy->isEnum() && !targetTy->isInteger()) {
+        diag_.report(expr.loc, Severity::Error,
+                     "cannot match on non-enum, non-integer type '" + targetTy->toString() + "'");
+        return tc_.getI32();
     }
 
     const Type* commonResultTy = nullptr;
+    ProvenanceSet matchResultProv;
 
+    auto savedAssigned = assignedStack_;
+    auto savedMoved = movedStack_;
+    auto savedUninitFields = uninitFieldsStack_;
+    auto savedUninitArray = uninitArrayElementsStack_;
+
+    struct ArmState {
+        bool returns = false;
+        decltype(assignedStack_) assigned;
+        decltype(movedStack_) moved;
+        decltype(uninitFieldsStack_) uninitFields;
+        decltype(uninitArrayElementsStack_) uninitArray;
+    };
+    std::vector<ArmState> armStates;
+
+    std::vector<bool> matchedVariants;
     if (targetTy->isEnum()) {
-        std::vector<bool> matchedVariants(targetTy->enumVariants.size(), false);
-        bool hasCatchAll = false;
+        matchedVariants.assign(targetTy->enumVariants.size(), false);
+    }
+    bool hasCatchAll = false;
 
-        for (auto& c : expr.cases) {
-            if (hasCatchAll) {
-                diag_.report(c.loc, Severity::Warning, "unreachable pattern in match expression");
+    for (auto& c : expr.cases) {
+        if (hasCatchAll) {
+            diag_.report(c.loc, Severity::Warning, "unreachable pattern in match expression");
+        }
+
+        assignedStack_ = savedAssigned;
+        movedStack_ = savedMoved;
+        uninitFieldsStack_ = savedUninitFields;
+        uninitArrayElementsStack_ = savedUninitArray;
+
+        pushScope();
+        syms_.pushScope();
+
+        if (c.pattern.kind == MatchPatternKind::Wildcard) {
+            if (!c.guard) hasCatchAll = true;
+        } else if (c.pattern.kind == MatchPatternKind::Binding) {
+            if (!c.guard) hasCatchAll = true;
+            if (!c.pattern.bindings.empty()) {
+                Symbol sym;
+                sym.name = c.pattern.bindings[0];
+                sym.type = targetTy;
+                sym.isConst = false;
+                sym.provenance = targetProv;
+                sym.regionId = targetProv.primaryRegionId();
+                sym.loc = c.pattern.loc;
+                syms_.declare(c.pattern.bindings[0], std::move(sym));
+                setVarProvenance(c.pattern.bindings[0], targetProv);
+                markAssigned(c.pattern.bindings[0]);
             }
-
-            pushScope();
-            syms_.pushScope();
-
-            if (c.pattern.kind == MatchPatternKind::Wildcard) {
-                hasCatchAll = true;
-            } else if (c.pattern.kind == MatchPatternKind::Binding) {
-                hasCatchAll = true;
-                if (!c.pattern.bindings.empty()) {
-                    Symbol sym;
-                    sym.name = c.pattern.bindings[0];
-                    sym.type = targetTy;
-                    sym.isConst = true;
-                    sym.loc = c.pattern.loc;
-                    syms_.declare(c.pattern.bindings[0], std::move(sym));
-                    markAssigned(c.pattern.bindings[0]);
-                }
-            } else if (c.pattern.kind == MatchPatternKind::Variant) {
+        } else if (c.pattern.kind == MatchPatternKind::Variant) {
+            if (!targetTy->isEnum()) {
+                diag_.report(c.pattern.loc, Severity::Error,
+                             "variant pattern '" + c.pattern.variantName + "' cannot match integer type '" + targetTy->toString() + "'");
+            } else {
                 int varIdx = targetTy->getVariantIndex(c.pattern.variantName);
                 if (varIdx < 0) {
                     diag_.report(c.pattern.loc, Severity::Error,
-                        "variant '" + c.pattern.variantName + "' is not a member of enum '" + targetTy->enumName + "'");
+                                 "variant '" + c.pattern.variantName + "' is not a member of enum '" + targetTy->enumName + "'");
                 } else {
                     if (matchedVariants[varIdx] && !c.guard) {
                         diag_.report(c.pattern.loc, Severity::Warning,
-                            "unreachable pattern: variant '" + c.pattern.variantName + "' has already been matched");
+                                     "unreachable pattern: variant '" + c.pattern.variantName + "' has already been matched");
                     }
                     if (!c.guard) {
                         matchedVariants[varIdx] = true;
@@ -5090,71 +7396,169 @@ const Type* TypeChecker::checkMatchExpr(ast::MatchExpr& expr) {
                     const auto& v = targetTy->enumVariants[varIdx];
                     if (c.pattern.bindings.size() != v.payloadTypes.size()) {
                         diag_.report(c.pattern.loc, Severity::Error,
-                            "variant pattern '" + c.pattern.variantName + "' binds " +
-                            std::to_string(c.pattern.bindings.size()) + " variables, but variant has " +
-                            std::to_string(v.payloadTypes.size()) + " payload fields");
+                                     "variant pattern '" + c.pattern.variantName + "' binds " +
+                                     std::to_string(c.pattern.bindings.size()) + " variables, but variant has " +
+                                     std::to_string(v.payloadTypes.size()) + " payload fields");
                     } else {
                         for (size_t i = 0; i < c.pattern.bindings.size(); ++i) {
                             Symbol sym;
                             sym.name = c.pattern.bindings[i];
                             sym.type = v.payloadTypes[i];
-                            sym.isConst = true;
                             sym.isConst = false;
+                            sym.provenance = targetProv;
+                            sym.regionId = targetProv.primaryRegionId();
                             sym.loc = c.pattern.loc;
                             syms_.declare(c.pattern.bindings[i], std::move(sym));
+                            setVarProvenance(c.pattern.bindings[i], targetProv);
                             markAssigned(c.pattern.bindings[i]);
                         }
                     }
                 }
             }
-
-            if (c.guard) {
-                auto gTy = checkExpr(*c.guard);
-                if (gTy && !gTy->isBool()) {
-                    diag_.report(c.guard->loc, Severity::Error,
-                        "match guard condition must be of type 'bool', got " + gTy->toString());
+        } else if (c.pattern.kind == MatchPatternKind::Literal) {
+            if (targetTy->isEnum()) {
+                diag_.report(c.pattern.loc, Severity::Error,
+                             "literal pattern cannot match enum type '" + targetTy->enumName + "'");
+            } else if (c.pattern.literalExpr) {
+                auto lTy = checkExpr(*c.pattern.literalExpr);
+                if (lTy && !lTy->isInteger()) {
+                    diag_.report(c.pattern.loc, Severity::Error, "literal pattern type mismatch with match target");
                 }
             }
-
-            const Type* armTy = nullptr;
-            if (c.body) {
-                if (c.body->kind == StmtKind::Expr) {
-                    auto& es = static_cast<ExprStmt&>(*c.body);
-                    if (es.expr) {
-                        armTy = checkExpr(*es.expr);
-                    }
-                } else {
-                    checkStmt(*c.body, currentFuncReturnType_);
-                }
-            }
-
-            if (armTy) {
-                if (!commonResultTy) {
-                    commonResultTy = armTy;
-                } else if (*armTy != *commonResultTy) {
-                    if (armTy->isImplicitlyConvertibleTo(*commonResultTy)) {
-                        // fine
-                    } else if (commonResultTy->isImplicitlyConvertibleTo(*armTy)) {
-                        commonResultTy = armTy;
-                    } else {
-                        diag_.report(c.loc, Severity::Error,
-                            "match arms have incompatible types: " + armTy->toString() + " vs " + commonResultTy->toString());
-                    }
-                }
-            }
-
-            syms_.popScope();
-            popScope();
         }
 
-        if (!hasCatchAll) {
+        if (c.guard) {
+            auto gTy = checkExpr(*c.guard);
+            if (gTy && !gTy->isBool()) {
+                diag_.report(c.guard->loc, Severity::Error,
+                             "match guard condition must be of type 'bool', got " + gTy->toString());
+            }
+        }
+
+        const Type* armTy = nullptr;
+        bool armReturns = false;
+        if (c.body) {
+            if (c.body->kind == StmtKind::Expr) {
+                auto& es = static_cast<ExprStmt&>(*c.body);
+                if (es.expr) {
+                    armTy = checkExpr(*es.expr);
+                    matchResultProv.merge(getExprProvenance(es.expr.get()));
+                }
+            } else {
+                checkStmt(*c.body, currentFuncReturnType_);
+                armReturns = stmtAlwaysReturns(c.body.get());
+                if (!armReturns) {
+                    diag_.report(c.loc, Severity::Error,
+                                 "match expression arm must yield a value or return on all paths");
+                }
+            }
+        }
+
+        if (armTy) {
+            if (!commonResultTy) {
+                commonResultTy = armTy;
+            } else if (*armTy != *commonResultTy) {
+                if (armTy->isEnum() && commonResultTy->isEnum()) {
+                    bool okAdapt = false;
+                    if (c.body && c.body->kind == StmtKind::Expr && static_cast<ExprStmt&>(*c.body).expr) {
+                        okAdapt = adaptOptionOrResultExpr(static_cast<ExprStmt&>(*c.body).expr.get(), armTy, commonResultTy);
+                    }
+                    if (!okAdapt || *armTy != *commonResultTy) {
+                        diag_.report(c.loc, Severity::Error,
+                                     "match arms have incompatible types: " + armTy->toString() + " vs " + commonResultTy->toString());
+                    }
+                } else if (armTy->isImplicitlyConvertibleTo(*commonResultTy)) {
+                    // fine
+                } else if (commonResultTy->isImplicitlyConvertibleTo(*armTy)) {
+                    commonResultTy = armTy;
+                } else {
+                    diag_.report(c.loc, Severity::Error,
+                                 "match arms have incompatible types: " + armTy->toString() + " vs " + commonResultTy->toString());
+                }
+            }
+        }
+
+        syms_.popScope();
+        popScope();
+
+        ArmState st;
+        st.returns = armReturns;
+        st.assigned = assignedStack_;
+        st.moved = movedStack_;
+        st.uninitFields = uninitFieldsStack_;
+        st.uninitArray = uninitArrayElementsStack_;
+        armStates.push_back(std::move(st));
+    }
+
+    // Merge post-match state across non-returning arms
+    assignedStack_ = savedAssigned;
+    movedStack_ = savedMoved;
+    uninitFieldsStack_ = savedUninitFields;
+    uninitArrayElementsStack_ = savedUninitArray;
+
+    bool anyFallthrough = false;
+    for (const auto& arm : armStates) {
+        if (!arm.returns) { anyFallthrough = true; break; }
+    }
+    if (anyFallthrough) {
+        for (size_t d = 0; d < assignedStack_.size(); ++d) {
+            for (auto& [var, assigned] : assignedStack_[d]) {
+                bool allAssigned = true;
+                for (const auto& arm : armStates) {
+                    if (arm.returns) continue;
+                    bool inArm = (d < arm.assigned.size() && arm.assigned[d].count(var) && arm.assigned[d].at(var));
+                    if (!inArm) { allAssigned = false; break; }
+                }
+                assigned = allAssigned;
+            }
+        }
+        for (size_t d = 0; d < movedStack_.size(); ++d) {
+            for (const auto& arm : armStates) {
+                if (arm.returns || d >= arm.moved.size()) continue;
+                for (const auto& [var, wasMoved] : arm.moved[d]) {
+                    if (wasMoved) movedStack_[d][var] = true;
+                }
+            }
+        }
+        for (size_t d = 0; d < uninitFieldsStack_.size(); ++d) {
+            std::unordered_map<std::string, std::unordered_set<std::string>> merged;
+            for (const auto& arm : armStates) {
+                if (arm.returns || d >= arm.uninitFields.size()) continue;
+                for (const auto& [vn, fset] : arm.uninitFields[d]) {
+                    merged[vn].insert(fset.begin(), fset.end());
+                }
+            }
+            uninitFieldsStack_[d] = std::move(merged);
+        }
+        for (size_t d = 0; d < uninitArrayElementsStack_.size(); ++d) {
+            std::unordered_map<std::string, std::unordered_set<int64_t>> merged;
+            for (const auto& arm : armStates) {
+                if (arm.returns || d >= arm.uninitArray.size()) continue;
+                for (const auto& [vn, iset] : arm.uninitArray[d]) {
+                    merged[vn].insert(iset.begin(), iset.end());
+                }
+            }
+            uninitArrayElementsStack_[d] = std::move(merged);
+        }
+    }
+
+    if (!hasCatchAll) {
+        if (targetTy->isEnum()) {
             for (size_t i = 0; i < matchedVariants.size(); ++i) {
                 if (!matchedVariants[i]) {
                     diag_.report(expr.loc, Severity::Error,
-                        "non-exhaustive patterns in match: missing variant '" + targetTy->enumVariants[i].name + "'");
+                                 "non-exhaustive patterns in match: missing variant '" + targetTy->enumVariants[i].name + "'");
                 }
             }
+        } else {
+            diag_.report(expr.loc, Severity::Error,
+                         "non-exhaustive patterns in match: integer match requires a wildcard '_' or binding arm");
         }
+    }
+
+    if (!matchResultProv.empty()) {
+        setExprProvenance(&expr, matchResultProv);
+        if (matchResultProv.hasRegion()) setExprRegionProvenance(&expr, matchResultProv.primaryRegionId());
     }
 
     return commonResultTy ? commonResultTy : tc_.getI32();
@@ -5167,28 +7571,66 @@ const Type* TypeChecker::checkTryExpr(ast::TryExpr& expr) {
 
     if (!operandTy->isEnum()) {
         diag_.report(expr.loc, Severity::Error,
-            "the '?' operator can only be applied to 'Option' or 'Result' types, got " + operandTy->toString());
+                     "the '?' operator can only be applied to 'Option' or 'Result' types, got " + operandTy->toString());
         return tc_.getI32();
     }
 
+    ProvenanceSet opProv = getExprProvenance(expr.operand.get());
+    if (opProv.empty()) {
+        uint64_t opRid = getExprRegionProvenance(expr.operand.get());
+        if (opRid > 0) opProv = ProvenanceSet(ProvenanceKind::LocalRegion, opRid);
+    }
+
     if (operandTy->enumName.rfind("Option", 0) == 0) {
+        if (!currentFuncReturnType_ || !currentFuncReturnType_->isEnum() ||
+            currentFuncReturnType_->enumName.rfind("Option<", 0) != 0) {
+            diag_.report(expr.loc, Severity::Error,
+                         "the '?' operator on 'Option' requires enclosing function to return 'Option', got '" +
+                         (currentFuncReturnType_ ? currentFuncReturnType_->toString() : "void") + "'");
+        }
         auto someVar = operandTy->findVariant("Some");
         if (!someVar || someVar->payloadTypes.empty()) {
             return tc_.getI32();
+        }
+        if (!opProv.empty()) {
+            setExprProvenance(&expr, opProv);
+            if (opProv.hasRegion()) setExprRegionProvenance(&expr, opProv.primaryRegionId());
         }
         return someVar->payloadTypes[0];
     }
 
     if (operandTy->enumName.rfind("Result", 0) == 0) {
         auto okVar = operandTy->findVariant("Ok");
+        auto errVar = operandTy->findVariant("Err");
+        const Type* opErrTy = (errVar && !errVar->payloadTypes.empty()) ? errVar->payloadTypes[0] : nullptr;
+        const Type* fnErrTy = nullptr;
+        bool validFnRet = currentFuncReturnType_ && currentFuncReturnType_->isEnum() &&
+                          currentFuncReturnType_->enumName.rfind("Result<", 0) == 0;
+        if (validFnRet) {
+            auto fnErrVar = currentFuncReturnType_->findVariant("Err");
+            if (fnErrVar && !fnErrVar->payloadTypes.empty()) fnErrTy = fnErrVar->payloadTypes[0];
+        }
+        if (!validFnRet) {
+            diag_.report(expr.loc, Severity::Error,
+                         "the '?' operator on 'Result' requires enclosing function to return 'Result', got '" +
+                         (currentFuncReturnType_ ? currentFuncReturnType_->toString() : "void") + "'");
+        } else if (opErrTy && fnErrTy && *opErrTy != *fnErrTy && !opErrTy->isImplicitlyConvertibleTo(*fnErrTy)) {
+            diag_.report(expr.loc, Severity::Error,
+                         "error type '" + opErrTy->toString() + "' in '?' operator is incompatible with enclosing Result error type '" +
+                         fnErrTy->toString() + "'");
+        }
         if (!okVar || okVar->payloadTypes.empty()) {
             return tc_.getI32();
+        }
+        if (!opProv.empty()) {
+            setExprProvenance(&expr, opProv);
+            if (opProv.hasRegion()) setExprRegionProvenance(&expr, opProv.primaryRegionId());
         }
         return okVar->payloadTypes[0];
     }
 
     diag_.report(expr.loc, Severity::Error,
-        "the '?' operator can only be applied to 'Option' or 'Result' types, got " + operandTy->toString());
+                 "the '?' operator can only be applied to 'Option' or 'Result' types, got " + operandTy->toString());
     return tc_.getI32();
 }
 
@@ -5205,6 +7647,12 @@ const Type* TypeChecker::checkTernary(ast::TernaryExpr& expr) {
     }
 
     if (!thenTy || !elseTy) return tc_.getI32();
+
+    if (thenTy->isEnum() && elseTy->isEnum() && *thenTy != *elseTy) {
+        if (!adaptOptionOrResultExpr(expr.elseExpr.get(), elseTy, thenTy) || *elseTy != *thenTy) {
+            adaptOptionOrResultExpr(expr.thenExpr.get(), thenTy, elseTy);
+        }
+    }
 
     const Type* resultTy = nullptr;
     bool thenIsNull = thenTy->isInteger() && expr.thenExpr->kind == ExprKind::IntLiteral &&
@@ -5294,6 +7742,11 @@ const Type* TypeChecker::checkLambda(ast::LambdaExpr& expr) {
         } else {
             pTy = tc_.getI32();
         }
+        if (pTy && pTy->isVoid()) {
+            diag_.report(param.loc, Severity::Error,
+                         "lambda parameter '" + param.name + "' cannot have type 'void'");
+            pTy = tc_.getI32();
+        }
         if (param.isArray) {
             pTy = tc_.getArrayView(pTy, param.isConst);
         }
@@ -5318,10 +7771,13 @@ const Type* TypeChecker::checkLambda(ast::LambdaExpr& expr) {
         auto bodyTy = checkExpr(*expr.exprBody);
         if (!retTy) {
             retTy = bodyTy ? bodyTy : tc_.getI32();
-        } else if (bodyTy && !bodyTy->isImplicitlyConvertibleTo(*retTy)) {
-            diag_.report(expr.exprBody->loc, Severity::Error,
-                         "lambda return type mismatch: expected " + retTy->toString() +
-                         ", got " + bodyTy->toString());
+        } else if (bodyTy) {
+            if (retTy->isEnum()) adaptOptionOrResultExpr(expr.exprBody.get(), bodyTy, retTy);
+            if (!bodyTy->isImplicitlyConvertibleTo(*retTy)) {
+                diag_.report(expr.exprBody->loc, Severity::Error,
+                             "lambda return type mismatch: expected " + retTy->toString() +
+                             ", got " + bodyTy->toString());
+            }
         }
     } else if (expr.blockBody) {
         const Type* savedFuncRet = currentFuncReturnType_;
@@ -5338,6 +7794,10 @@ const Type* TypeChecker::checkLambda(ast::LambdaExpr& expr) {
         }
         currentFuncReturnType_ = savedFuncRet;
         if (!retTy) retTy = tc_.getVoid();
+        if (!retTy->isVoid() && !stmtAlwaysReturns(expr.blockBody.get())) {
+            diag_.report(expr.loc, Severity::Error,
+                         "non-void lambda must return a value on all control paths");
+        }
     } else {
         if (!retTy) retTy = tc_.getVoid();
     }
@@ -5405,9 +7865,24 @@ const Type* TypeChecker::checkAwait(ast::AwaitExpr& expr) {
                      "cannot await non-task type '" + opTy->toString() + "'");
         return tc_.getI32();
     }
+    if (expr.operand->kind == ExprKind::Identifier) {
+        auto& id = static_cast<IdentifierExpr&>(*expr.operand);
+        validateMoveVar(id.name, opTy->toString(), expr.loc);
+    }
+    ProvenanceSet opProv = getExprProvenance(expr.operand.get());
+    if (opProv.empty()) {
+        uint64_t opRid = getExprRegionProvenance(expr.operand.get());
+        if (opRid > 0) opProv = ProvenanceSet(ProvenanceKind::LocalRegion, opRid);
+    }
     const Type* unwrapped = opTy->elementType;
     if (!unwrapped || unwrapped->isVoid()) {
         return tc_.getVoid();
+    }
+    if (!opProv.empty()) {
+        setExprProvenance(&expr, opProv);
+        if (opProv.hasRegion()) {
+            setExprRegionProvenance(&expr, opProv.primaryRegionId());
+        }
     }
     return unwrapped;
 }
@@ -5417,46 +7892,89 @@ void TypeChecker::checkMatchStmt(ast::MatchStmt& stmt, const Type* currentFuncRe
     auto targetTy = checkExpr(*stmt.expr);
     if (!targetTy) return;
 
-    if (stmt.expr->kind == ExprKind::Identifier && targetTy && targetTy->hasNonTrivialDestructor()) {
-        auto& id = static_cast<IdentifierExpr&>(*stmt.expr);
-        checkBorrowMove(id.name, stmt.loc);
-        markMoved(id.name);
+    ProvenanceSet targetProv = getExprProvenance(stmt.expr.get());
+    if (stmt.expr->kind == ExprKind::Identifier) {
+        targetProv.merge(getVarProvenance(static_cast<const IdentifierExpr&>(*stmt.expr).name));
     }
 
+    if (targetTy->hasNonTrivialDestructor()) {
+        if (stmt.expr->kind == ExprKind::Identifier) {
+            auto& id = static_cast<IdentifierExpr&>(*stmt.expr);
+            validateMoveVar(id.name, targetTy->isEnum() ? targetTy->enumName : targetTy->structName, stmt.loc);
+        } else if (!isRValue(stmt.expr.get())) {
+            diag_.report(stmt.loc, Severity::Error,
+                         "cannot match resource-owning field or non-rvalue expression by value; move to a local variable first");
+        }
+    }
+
+    if (!targetTy->isEnum() && !targetTy->isInteger()) {
+        diag_.report(stmt.loc, Severity::Error,
+                     "cannot match on non-enum, non-integer type '" + targetTy->toString() + "'");
+        return;
+    }
+
+    auto savedAssigned = assignedStack_;
+    auto savedMoved = movedStack_;
+    auto savedUninitFields = uninitFieldsStack_;
+    auto savedUninitArray = uninitArrayElementsStack_;
+
+    struct ArmState {
+        bool returns = false;
+        decltype(assignedStack_) assigned;
+        decltype(movedStack_) moved;
+        decltype(uninitFieldsStack_) uninitFields;
+        decltype(uninitArrayElementsStack_) uninitArray;
+    };
+    std::vector<ArmState> armStates;
+
+    std::vector<bool> matchedVariants;
     if (targetTy->isEnum()) {
-        std::vector<bool> matchedVariants(targetTy->enumVariants.size(), false);
-        bool hasCatchAll = false;
+        matchedVariants.assign(targetTy->enumVariants.size(), false);
+    }
+    bool hasCatchAll = false;
 
-        for (auto& c : stmt.cases) {
-            if (hasCatchAll) {
-                diag_.report(c.loc, Severity::Warning, "unreachable pattern in match: pattern appears after a wildcard or catch-all arm");
+    for (auto& c : stmt.cases) {
+        if (hasCatchAll) {
+            diag_.report(c.loc, Severity::Warning, "unreachable pattern in match: pattern appears after a wildcard or catch-all arm");
+        }
+
+        assignedStack_ = savedAssigned;
+        movedStack_ = savedMoved;
+        uninitFieldsStack_ = savedUninitFields;
+        uninitArrayElementsStack_ = savedUninitArray;
+
+        pushScope();
+        syms_.pushScope();
+
+        if (c.pattern.kind == MatchPatternKind::Wildcard) {
+            if (!c.guard) hasCatchAll = true;
+        } else if (c.pattern.kind == MatchPatternKind::Binding) {
+            if (!c.guard) hasCatchAll = true;
+            if (!c.pattern.bindings.empty()) {
+                Symbol sym;
+                sym.name = c.pattern.bindings[0];
+                sym.type = targetTy;
+                sym.isConst = false;
+                sym.provenance = targetProv;
+                sym.regionId = targetProv.primaryRegionId();
+                sym.loc = c.pattern.loc;
+                syms_.declare(c.pattern.bindings[0], std::move(sym));
+                setVarProvenance(c.pattern.bindings[0], targetProv);
+                markAssigned(c.pattern.bindings[0]);
             }
-
-            pushScope();
-            syms_.pushScope();
-
-            if (c.pattern.kind == MatchPatternKind::Wildcard) {
-                hasCatchAll = true;
-            } else if (c.pattern.kind == MatchPatternKind::Binding) {
-                hasCatchAll = true;
-                if (!c.pattern.bindings.empty()) {
-                    Symbol sym;
-                    sym.name = c.pattern.bindings[0];
-                    sym.type = targetTy;
-                    sym.isConst = true;
-                    sym.loc = c.pattern.loc;
-                    syms_.declare(c.pattern.bindings[0], std::move(sym));
-                    markAssigned(c.pattern.bindings[0]);
-                }
-            } else if (c.pattern.kind == MatchPatternKind::Variant) {
+        } else if (c.pattern.kind == MatchPatternKind::Variant) {
+            if (!targetTy->isEnum()) {
+                diag_.report(c.pattern.loc, Severity::Error,
+                             "variant pattern '" + c.pattern.variantName + "' cannot match integer type '" + targetTy->toString() + "'");
+            } else {
                 int varIdx = targetTy->getVariantIndex(c.pattern.variantName);
                 if (varIdx < 0) {
                     diag_.report(c.pattern.loc, Severity::Error,
-                        "variant '" + c.pattern.variantName + "' is not a member of enum '" + targetTy->enumName + "'");
+                                 "variant '" + c.pattern.variantName + "' is not a member of enum '" + targetTy->enumName + "'");
                 } else {
                     if (matchedVariants[varIdx] && !c.guard) {
                         diag_.report(c.pattern.loc, Severity::Warning,
-                            "unreachable pattern: variant '" + c.pattern.variantName + "' has already been matched");
+                                     "unreachable pattern: variant '" + c.pattern.variantName + "' has already been matched");
                     }
                     if (!c.guard) {
                         matchedVariants[varIdx] = true;
@@ -5464,86 +7982,125 @@ void TypeChecker::checkMatchStmt(ast::MatchStmt& stmt, const Type* currentFuncRe
                     const auto& v = targetTy->enumVariants[varIdx];
                     if (c.pattern.bindings.size() != v.payloadTypes.size()) {
                         diag_.report(c.pattern.loc, Severity::Error,
-                            "variant pattern '" + c.pattern.variantName + "' binds " +
-                            std::to_string(c.pattern.bindings.size()) + " variables, but variant has " +
-                            std::to_string(v.payloadTypes.size()) + " payload fields");
+                                     "variant pattern '" + c.pattern.variantName + "' binds " +
+                                     std::to_string(c.pattern.bindings.size()) + " variables, but variant has " +
+                                     std::to_string(v.payloadTypes.size()) + " payload fields");
                     } else {
                         for (size_t i = 0; i < c.pattern.bindings.size(); ++i) {
                             Symbol sym;
                             sym.name = c.pattern.bindings[i];
                             sym.type = v.payloadTypes[i];
-                            sym.isConst = true;
                             sym.isConst = false;
+                            sym.provenance = targetProv;
+                            sym.regionId = targetProv.primaryRegionId();
                             sym.loc = c.pattern.loc;
                             syms_.declare(c.pattern.bindings[i], std::move(sym));
+                            setVarProvenance(c.pattern.bindings[i], targetProv);
                             markAssigned(c.pattern.bindings[i]);
                         }
                     }
                 }
             }
-
-            if (c.guard) {
-                auto gTy = checkExpr(*c.guard);
-                if (gTy && !gTy->isBool()) {
-                    diag_.report(c.guard->loc, Severity::Error,
-                        "match guard condition must be of type 'bool', got " + gTy->toString());
+        } else if (c.pattern.kind == MatchPatternKind::Literal) {
+            if (targetTy->isEnum()) {
+                diag_.report(c.pattern.loc, Severity::Error,
+                             "literal pattern cannot match enum type '" + targetTy->enumName + "'");
+            } else if (c.pattern.literalExpr) {
+                auto lTy = checkExpr(*c.pattern.literalExpr);
+                if (lTy && !lTy->isInteger()) {
+                    diag_.report(c.pattern.loc, Severity::Error, "literal pattern type mismatch with match target");
                 }
             }
-
-            if (c.body) {
-                checkStmt(*c.body, currentFuncReturnType);
-            }
-
-            syms_.popScope();
-            popScope();
         }
 
-        if (!hasCatchAll) {
+        if (c.guard) {
+            auto gTy = checkExpr(*c.guard);
+            if (gTy && !gTy->isBool()) {
+                diag_.report(c.guard->loc, Severity::Error,
+                             "match guard condition must be of type 'bool', got " + gTy->toString());
+            }
+        }
+
+        bool armReturns = false;
+        if (c.body) {
+            checkStmt(*c.body, currentFuncReturnType);
+            armReturns = stmtAlwaysReturns(c.body.get());
+        }
+
+        syms_.popScope();
+        popScope();
+
+        ArmState st;
+        st.returns = armReturns;
+        st.assigned = assignedStack_;
+        st.moved = movedStack_;
+        st.uninitFields = uninitFieldsStack_;
+        st.uninitArray = uninitArrayElementsStack_;
+        armStates.push_back(std::move(st));
+    }
+
+    assignedStack_ = savedAssigned;
+    movedStack_ = savedMoved;
+    uninitFieldsStack_ = savedUninitFields;
+    uninitArrayElementsStack_ = savedUninitArray;
+
+    bool anyFallthrough = false;
+    for (const auto& arm : armStates) {
+        if (!arm.returns) { anyFallthrough = true; break; }
+    }
+    if (anyFallthrough) {
+        for (size_t d = 0; d < assignedStack_.size(); ++d) {
+            for (auto& [var, assigned] : assignedStack_[d]) {
+                bool allAssigned = true;
+                for (const auto& arm : armStates) {
+                    if (arm.returns) continue;
+                    bool inArm = (d < arm.assigned.size() && arm.assigned[d].count(var) && arm.assigned[d].at(var));
+                    if (!inArm) { allAssigned = false; break; }
+                }
+                assigned = allAssigned;
+            }
+        }
+        for (size_t d = 0; d < movedStack_.size(); ++d) {
+            for (const auto& arm : armStates) {
+                if (arm.returns || d >= arm.moved.size()) continue;
+                for (const auto& [var, wasMoved] : arm.moved[d]) {
+                    if (wasMoved) movedStack_[d][var] = true;
+                }
+            }
+        }
+        for (size_t d = 0; d < uninitFieldsStack_.size(); ++d) {
+            std::unordered_map<std::string, std::unordered_set<std::string>> merged;
+            for (const auto& arm : armStates) {
+                if (arm.returns || d >= arm.uninitFields.size()) continue;
+                for (const auto& [vn, fset] : arm.uninitFields[d]) {
+                    merged[vn].insert(fset.begin(), fset.end());
+                }
+            }
+            uninitFieldsStack_[d] = std::move(merged);
+        }
+        for (size_t d = 0; d < uninitArrayElementsStack_.size(); ++d) {
+            std::unordered_map<std::string, std::unordered_set<int64_t>> merged;
+            for (const auto& arm : armStates) {
+                if (arm.returns || d >= arm.uninitArray.size()) continue;
+                for (const auto& [vn, iset] : arm.uninitArray[d]) {
+                    merged[vn].insert(iset.begin(), iset.end());
+                }
+            }
+            uninitArrayElementsStack_[d] = std::move(merged);
+        }
+    }
+
+    if (!hasCatchAll) {
+        if (targetTy->isEnum()) {
             for (size_t i = 0; i < matchedVariants.size(); ++i) {
                 if (!matchedVariants[i]) {
                     diag_.report(stmt.loc, Severity::Error,
-                        "non-exhaustive patterns in match: missing variant '" + targetTy->enumVariants[i].name + "'");
+                                 "non-exhaustive patterns in match: missing variant '" + targetTy->enumVariants[i].name + "'");
                 }
             }
-        }
-    } else if (targetTy->isInteger()) {
-        bool hasCatchAll = false;
-        for (auto& c : stmt.cases) {
-            pushScope();
-            syms_.pushScope();
-            if (c.pattern.kind == MatchPatternKind::Wildcard) {
-                hasCatchAll = true;
-            } else if (c.pattern.kind == MatchPatternKind::Binding) {
-                hasCatchAll = true;
-                if (!c.pattern.bindings.empty()) {
-                    Symbol sym;
-                    sym.name = c.pattern.bindings[0];
-                    sym.type = targetTy;
-                    sym.isConst = true;
-                    sym.loc = c.pattern.loc;
-                    syms_.declare(c.pattern.bindings[0], std::move(sym));
-                    markAssigned(c.pattern.bindings[0]);
-                }
-            } else if (c.pattern.kind == MatchPatternKind::Literal) {
-                if (c.pattern.literalExpr) {
-                    auto lTy = checkExpr(*c.pattern.literalExpr);
-                    if (lTy && !lTy->isInteger()) {
-                        diag_.report(c.pattern.loc, Severity::Error, "literal pattern type mismatch with match target");
-                    }
-                }
-            }
-            if (c.guard) {
-                checkExpr(*c.guard);
-            }
-            if (c.body) {
-                checkStmt(*c.body, currentFuncReturnType);
-            }
-            syms_.popScope();
-            popScope();
-        }
-        if (!hasCatchAll) {
+        } else {
             diag_.report(stmt.loc, Severity::Error,
-                "non-exhaustive patterns in match: integer match requires a wildcard '_' or binding arm");
+                         "non-exhaustive patterns in match: integer match requires a wildcard '_' or binding arm");
         }
     }
 }
@@ -5594,6 +8151,8 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
 
             const Type* varTy = nullptr;
             const Type* elemTy = nullptr;
+            bool preCheckedInit = false;
+            const Type* preCheckedInitTy = nullptr;
 
             if (isAuto || isAutoRef) {
                 if (!v.initializer) {
@@ -5602,17 +8161,19 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
                     return;
                 }
                 auto initTy = checkExpr(*v.initializer);
+                preCheckedInit = true;
+                preCheckedInitTy = initTy;
                 if (!initTy || initTy->isVoid()) {
                     diag_.report(v.initializer->loc, Severity::Error,
                                  "cannot infer 'auto' type from void or invalid initializer");
                     return;
                 }
                 if (isAutoRef) {
-                    elemTy = initTy->isReference() ? initTy->elementType : initTy;
+                    elemTy = initTy->isRef() ? initTy->elementType : initTy;
                     varTy = tc_.getReference(elemTy, isConstAutoRef);
                     if (isConstAutoRef) v.isConst = true;
                 } else {
-                    elemTy = initTy->isReference() ? initTy->elementType : initTy;
+                    elemTy = initTy->isRef() ? initTy->elementType : initTy;
                     varTy = elemTy;
                     if (isConstAuto) v.isConst = true;
                 }
@@ -5668,16 +8229,27 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
                 } else if (v.initializer) {
                     // Inferred array T[] = { ... } or T[] = arr
                     if (auto* aInit = dynamic_cast<ArrayInitExpr*>(v.initializer.get())) {
-                        checkExpr(*v.initializer);
+                        preCheckedInitTy = checkExpr(*v.initializer);
+                        preCheckedInit = true;
                         int64_t count = static_cast<int64_t>(aInit->elements.size());
                         v.evaluatedArraySize = count;
                         varTy = tc_.getArray(elemTy, count, v.isConst);
                     } else {
-                        auto initTy = checkExpr(*v.initializer);
-                        if (initTy && initTy->isArray()) {
-                            varTy = tc_.getArrayView(initTy->elementType, v.isConst || initTy->isConst);
-                        } else if (initTy && (initTy->isArrayView() || v.initializer->kind == ExprKind::StringLiteral)) {
-                            varTy = initTy;
+                        preCheckedInitTy = checkExpr(*v.initializer);
+                        preCheckedInit = true;
+                        if (preCheckedInitTy && (preCheckedInitTy->isArray() || preCheckedInitTy->isArrayView())) {
+                            if (elemTy && preCheckedInitTy->elementType && *elemTy != *preCheckedInitTy->elementType) {
+                                diag_.report(v.loc, Severity::Error,
+                                             "cannot initialize slice '" + elemTy->toString() + "[]' from '" +
+                                             preCheckedInitTy->toString() + "'");
+                            }
+                            varTy = tc_.getArrayView(elemTy ? elemTy : preCheckedInitTy->elementType, v.isConst || preCheckedInitTy->isConst);
+                        } else if (v.initializer->kind == ExprKind::StringLiteral) {
+                            if (elemTy && *elemTy != *tc_.getU8() && *elemTy != *tc_.getI8()) {
+                                diag_.report(v.loc, Severity::Error,
+                                             "cannot initialize slice '" + elemTy->toString() + "[]' with string literal");
+                            }
+                            varTy = tc_.getArrayView(elemTy ? elemTy : tc_.getU8(), true);
                         } else {
                             diag_.report(v.loc, Severity::Error,
                                          "unsized array declaration initializer must be an array initializer");
@@ -5704,12 +8276,28 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
 
             bool isInitialized = false;
             const Type* initTy = nullptr;
+            std::optional<std::unordered_set<std::string>> copiedUninitFields;
             if (v.initializer) {
-                if (varTy->hasNonTrivialDestructor() && !isRValue(v.initializer.get())) {
+                if (varTy->hasNonTrivialDestructor() && !varTy->isReference() && !isRValue(v.initializer.get())) {
                     std::string typeName = varTy->isEnum() ? varTy->enumName : varTy->structName;
                     std::string srcName = (v.initializer->kind == ExprKind::Identifier) ? static_cast<IdentifierExpr&>(*v.initializer).name : "value";
                     diag_.report(v.loc, Severity::Error,
                                  "cannot copy resource-owning class '" + typeName + "'; use 'move(" + srcName + ")' to transfer ownership");
+                }
+                if (varTy->isRecord() && !varTy->structFields.empty() && v.initializer->kind == ExprKind::Identifier) {
+                    const auto& srcName = static_cast<const IdentifierExpr&>(*v.initializer).name;
+                    for (auto it = uninitFieldsStack_.rbegin(); it != uninitFieldsStack_.rend(); ++it) {
+                        auto found = it->find(srcName);
+                        if (found != it->end() && !found->second.empty()) {
+                            if (found->second.size() >= varTy->structFields.size()) {
+                                diag_.report(v.initializer->loc, Severity::Error,
+                                             "cannot copy struct '" + srcName + "' with uninitialized field '" + *found->second.begin() + "'");
+                            } else {
+                                copiedUninitFields = found->second;
+                            }
+                            break;
+                        }
+                    }
                 }
                 if (varTy->isStruct() && v.initializer->kind == ExprKind::CompoundInit) {
                     auto& cie = static_cast<CompoundInitExpr&>(*v.initializer);
@@ -5717,13 +8305,9 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
                         setExprType(&cie, varTy);
                     }
                 }
-                initTy = checkExpr(*v.initializer);
-                if (varTy->isEnum() && varTy->enumName.rfind("Result<", 0) == 0 && initTy && initTy->isEnum() && initTy->enumName.rfind("Result<", 0) == 0) {
-                    setExprType(v.initializer.get(), varTy);
-                    initTy = varTy;
-                } else if (varTy->isEnum() && varTy->enumName.rfind("Option<", 0) == 0 && initTy && initTy->isEnum() && initTy->enumName.rfind("Option<", 0) == 0) {
-                    setExprType(v.initializer.get(), varTy);
-                    initTy = varTy;
+                initTy = preCheckedInit ? preCheckedInitTy : checkExpr(*v.initializer);
+                if (varTy->isEnum() && initTy) {
+                    adaptOptionOrResultExpr(v.initializer.get(), initTy, varTy);
                 }
                 bool canInit = initTy && initTy->isImplicitlyConvertibleTo(*varTy);
                 if (!canInit && varTy->isArray() && initTy && initTy->isArrayView() && *varTy->elementType == *initTy->elementType) {
@@ -5751,13 +8335,23 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
                         diag_.report(v.loc, Severity::Error,
                                      "reference variable '" + v.name + "' must be initialized");
                     }
-                } else if (varTy->isRef() && !varTy->isConstRef && (!initTy || !initTy->isReference())) {
-                    bool isLValue = (v.initializer->kind == ExprKind::Identifier ||
+                } else if (varTy->isRef() && !varTy->isConstRef) {
+                    bool isDirectRef = initTy && initTy->isReference();
+                    bool isLValue = isDirectRef ||
+                                     v.initializer->kind == ExprKind::Identifier ||
                                      v.initializer->kind == ExprKind::Field ||
-                                     v.initializer->kind == ExprKind::Index);
+                                     v.initializer->kind == ExprKind::Index ||
+                                     v.initializer->kind == ExprKind::TupleIndex ||
+                                     (v.initializer->kind == ExprKind::Unary && static_cast<const UnaryExpr&>(*v.initializer).op == UnaryOp::Deref);
                     if (!isLValue) {
                         diag_.report(v.initializer->loc, Severity::Error,
                                      "cannot bind non-const reference '" + v.name + "' to an rvalue/temporary");
+                    } else if (!isDirectRef && isExprConstLValue(v.initializer.get())) {
+                        diag_.report(v.initializer->loc, Severity::Error,
+                                     "cannot bind mutable reference '" + v.name + "' to const value");
+                    } else if (isDirectRef && initTy->isConstRef) {
+                        diag_.report(v.initializer->loc, Severity::Error,
+                                     "cannot bind mutable reference '" + v.name + "' to const value");
                     }
                 }
                 std::string tStr, rTarget;
@@ -5765,7 +8359,7 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
                     if (v.initializer->kind == ExprKind::Unary &&
                         static_cast<UnaryExpr&>(*v.initializer).op == UnaryOp::AddrOf) {
                         auto& un = static_cast<UnaryExpr&>(*v.initializer);
-                        std::tie(tStr, rTarget) = extractBorrowTarget(un.operand.get());
+                        std::tie(tStr, rTarget) = extractBorrowTargetImpl(un.operand.get(), syms_, &activeBorrowsStack_);
                     } else if (v.initializer->kind == ExprKind::Identifier) {
                         auto srcName = static_cast<IdentifierExpr&>(*v.initializer).name;
                         for (const auto& frame : activeBorrowsStack_) {
@@ -5784,7 +8378,7 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
                         }
                     }
                 }
-                if (tStr.empty() && v.initializer) {
+                if (tStr.empty() && v.initializer && !(varTy->isPointer() && v.initializer->kind == ExprKind::Binary)) {
                     ProvenanceSet initProv = getExprProvenance(v.initializer.get());
                     for (const auto& o : initProv.origins) {
                         if ((o.kind == ProvenanceKind::LocalStack || o.kind == ProvenanceKind::ParameterBorrow) &&
@@ -5821,11 +8415,10 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
                     for (const auto& ctor : varTy->constructors) {
                         if (ctor.paramTypes.empty()) {
                             hasDefaultCtor = true;
-                            if (ctor.access == 1 /* Private */) {
-                                if (!currentRecord_ || (currentRecord_ != varTy && currentRecord_->structName != varTy->structName)) {
-                                    diag_.report(v.loc, Severity::Error,
-                                                 "cannot call private default constructor of class '" + varTy->structName + "'");
-                                }
+                            if (!canAccessMember(varTy->structName, ctor.access)) {
+                                diag_.report(v.loc, Severity::Error,
+                                             "cannot call " + std::string(ctor.access == 1 ? "private" : "protected") +
+                                             " default constructor of class '" + varTy->structName + "'");
                             }
                             break;
                         }
@@ -5844,13 +8437,19 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
                         set.insert(f.name);
                     }
                 }
+            } else if (copiedUninitFields && !uninitFieldsStack_.empty()) {
+                uninitFieldsStack_.back()[v.name] = std::move(*copiedUninitFields);
             }
 
-            if (v.isArray && !v.initializer && varTy->arraySize > 0 && varTy->arraySize <= 256) {
+            if (v.isArray && !v.initializer && varTy->arraySize > 0 && currentRegionId() == 0) {
                 if (!uninitArrayElementsStack_.empty()) {
                     auto& set = uninitArrayElementsStack_.back()[v.name];
-                    for (int64_t i = 0; i < varTy->arraySize; ++i) {
-                        set.insert(i);
+                    if (varTy->arraySize <= 256) {
+                        for (int64_t i = 0; i < varTy->arraySize; ++i) {
+                            set.insert(i);
+                        }
+                    } else {
+                        set.insert(-1);
                     }
                 }
             }
@@ -5868,10 +8467,18 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
             if (!movedStack_.empty()) {
                 movedStack_.back()[v.name] = false;
             }
-            if (v.isConst && v.initializer) {
+
+            std::optional<int64_t> localConstVal;
+            if (v.isConst && v.initializer && varTy && varTy->isInteger()) {
                 auto eval = evalIntConstExpr(*v.initializer);
-                if (eval.isConst && !eval.overflow && !eval.divByZero) {
-                    setConstValue(v.name, eval.value);
+                if (eval.divByZero) {
+                    diag_.report(v.initializer->loc, Severity::Error,
+                                 "division or modulo by zero in constant expression");
+                } else if (eval.overflow) {
+                    diag_.report(v.initializer->loc, Severity::Error,
+                                 "integer overflow in constant expression");
+                } else if (eval.isConst) {
+                    localConstVal = eval.value;
                 }
             }
 
@@ -5890,13 +8497,16 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
             if (curRid > 0 && (v.isArray || varTy->isArray() || varTy->isRecord())) {
                 symRid = curRid;
                 symProv = ProvenanceSet(ProvenanceKind::LocalRegion, curRid);
-            } else if (varTy->isReference() || varTy->isArrayView() || varTy->isRecord() || varTy->isFunction()) {
-                if (v.initializer) {
-                    symProv = getExprProvenance(v.initializer.get());
-                    if (symProv.empty()) {
-                        uint64_t initRid = getExprRegionProvenance(v.initializer.get());
-                        if (initRid > 0) symProv = ProvenanceSet(ProvenanceKind::LocalRegion, initRid);
-                    }
+            } else {
+                if (curRid == 0 && (v.isArray || varTy->isArray()) && varTy->isArray()) {
+                    symProv.add(ProvenanceOrigin{ProvenanceKind::LocalStack, syms_.depth(), v.name});
+                }
+                if (v.initializer && (varTy->isReference() || varTy->isArrayView() || varTy->isArray() ||
+                                      varTy->isRecord() || varTy->isFunction() || varTy->isTuple() ||
+                                      varTy->isEnum() || varTy->isTask() || varTy->canContainBorrow())) {
+                    symProv.merge(getExprProvenance(v.initializer.get()));
+                    uint64_t initRid = getExprRegionProvenance(v.initializer.get());
+                    if (initRid > 0) symProv.add(ProvenanceOrigin{ProvenanceKind::LocalRegion, initRid, ""});
                     std::string reason;
                     if (!canAssignProvenance(symProv, curRid, /*isDestGlobal=*/false, reason)) {
                         diag_.report(v.loc, Severity::Error,
@@ -5916,6 +8526,7 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
                 .isParameter = false,
                 .regionId    = symRid,
                 .provenance  = symProv,
+                .constIntValue = localConstVal,
                 .loc         = v.loc,
             };
             if (!syms_.declare(v.name, std::move(sym))) {
@@ -5924,6 +8535,10 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
             }
 
             setVarProvenance(v.name, symProv);
+
+            if (v.initializer && !varTy->isReference()) {
+                registerBorrowsInInitializer(v.name, varTy, v.initializer.get(), syms_.depth(), v.loc);
+            }
 
             if (varTy && varTy->isFunction()) {
                 if (v.initializer && v.initializer->kind == ExprKind::Lambda) {
@@ -6004,6 +8619,14 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
                     "cannot destructure non-tuple type '" + (initTy ? initTy->toString() : "unknown") + "'");
                 break;
             }
+            if (initTy->hasNonTrivialDestructor()) {
+                if (ds.initializer->kind == ExprKind::Identifier) {
+                    validateMoveVar(static_cast<IdentifierExpr&>(*ds.initializer).name, initTy->toString(), ds.loc);
+                } else if (!isRValue(ds.initializer.get())) {
+                    diag_.report(ds.loc, Severity::Error,
+                                 "cannot destructure non-rvalue tuple containing resource-owning elements; use 'move(...)'");
+                }
+            }
             if (ds.names.size() != initTy->tupleElements.size()) {
                 diag_.report(ds.loc, Severity::Error,
                     "destructuring arity mismatch: tuple has " + std::to_string(initTy->tupleElements.size()) +
@@ -6039,6 +8662,9 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
                 }
                 setVarProvenance(ds.names[i], initProv);
                 markAssigned(ds.names[i]);
+                if (!movedStack_.empty()) {
+                    movedStack_.back()[ds.names[i]] = false;
+                }
             }
             break;
         }
@@ -6051,52 +8677,78 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
             auto& r = static_cast<ReturnStmt&>(stmt);
             if (r.value) {
                 auto valTy = checkExpr(*r.value);
-                if (!activeLambdaStack_.empty() && !activeLambdaStack_.back().inferredReturnType) {
-                    activeLambdaStack_.back().inferredReturnType = valTy;
+                if (!activeLambdaStack_.empty()) {
+                    auto& lctx = activeLambdaStack_.back();
+                    if (!currentFuncReturnType && !lctx.inferredReturnType) {
+                        lctx.inferredReturnType = valTy;
+                    } else if (!currentFuncReturnType && lctx.inferredReturnType && valTy) {
+                        if (*valTy != *lctx.inferredReturnType && !valTy->isImplicitlyConvertibleTo(*lctx.inferredReturnType)) {
+                            if (lctx.inferredReturnType->isNumeric() && valTy->isNumeric()) {
+                                lctx.inferredReturnType = tc_.getCommonArithmeticType(lctx.inferredReturnType, valTy);
+                            } else if (lctx.inferredReturnType->isImplicitlyConvertibleTo(*valTy)) {
+                                lctx.inferredReturnType = valTy;
+                            } else {
+                                diag_.report(r.loc, Severity::Error,
+                                             "lambda return type mismatch: expected " +
+                                             lctx.inferredReturnType->toString() + ", got " + valTy->toString());
+                            }
+                        }
+                    }
                 }
-                if (currentFuncReturnType && currentFuncReturnType->isEnum() && currentFuncReturnType->enumName.rfind("Result<", 0) == 0 &&
-                    valTy && valTy->isEnum() && valTy->enumName.rfind("Result<", 0) == 0) {
-                    setExprType(r.value.get(), currentFuncReturnType);
-                    valTy = currentFuncReturnType;
-                } else if (currentFuncReturnType && currentFuncReturnType->isEnum() && currentFuncReturnType->enumName.rfind("Option<", 0) == 0 &&
-                    valTy && valTy->isEnum() && valTy->enumName.rfind("Option<", 0) == 0) {
-                    setExprType(r.value.get(), currentFuncReturnType);
-                    valTy = currentFuncReturnType;
+                if (currentFuncReturnType && currentFuncReturnType->isEnum() && valTy) {
+                    adaptOptionOrResultExpr(r.value.get(), valTy, currentFuncReturnType);
                 }
                 if (valTy && valTy->hasNonTrivialDestructor() && (!currentFuncReturnType || !currentFuncReturnType->isReference())) {
                     if (r.value->kind == ExprKind::Identifier) {
                         auto& id = static_cast<IdentifierExpr&>(*r.value);
-                        checkBorrowMove(id.name, r.loc);
-                        markMoved(id.name);
+                        validateMoveVar(id.name, valTy->isEnum() ? valTy->enumName : valTy->structName, r.loc);
+                    } else if (!isRValue(r.value.get())) {
+                        diag_.report(r.loc, Severity::Error,
+                                     "cannot return non-owned resource expression by value; move to a local or return by reference");
+                    }
+                }
+                if (r.value->kind == ExprKind::Identifier && valTy && valTy->isRecord() && !valTy->structFields.empty() &&
+                    (!currentFuncReturnType || !currentFuncReturnType->isReference())) {
+                    const auto& idName = static_cast<IdentifierExpr&>(*r.value).name;
+                    for (auto it = uninitFieldsStack_.rbegin(); it != uninitFieldsStack_.rend(); ++it) {
+                        auto found = it->find(idName);
+                        if (found != it->end() && found->second.size() >= valTy->structFields.size()) {
+                            diag_.report(r.value->loc, Severity::Error,
+                                         "cannot return struct '" + idName + "' with uninitialized field '" + *found->second.begin() + "'");
+                            break;
+                        }
                     }
                 }
                 if (currentFuncReturnType && currentFuncReturnType->isReference()) {
+                    if (currentFuncReturnType->isRef() && !currentFuncReturnType->isConstRef &&
+                        isExprConstLValue(r.value.get())) {
+                        diag_.report(r.value->loc, Severity::Error,
+                                     "cannot return const value as mutable reference");
+                    }
                     std::string rootName;
                     if (r.value->kind == ExprKind::Identifier) {
                         rootName = static_cast<IdentifierExpr&>(*r.value).name;
-                    } else if (r.value->kind == ExprKind::Field) {
-                        auto cur = r.value.get();
-                        while (cur && cur->kind == ExprKind::Field) {
-                            cur = static_cast<FieldExpr*>(cur)->object.get();
+                    } else if (r.value->kind == ExprKind::Field || r.value->kind == ExprKind::Index ||
+                               r.value->kind == ExprKind::TupleIndex) {
+                        const ast::Expr* cur = r.value.get();
+                        while (cur) {
+                            if (cur->kind == ExprKind::Field) cur = static_cast<const FieldExpr*>(cur)->object.get();
+                            else if (cur->kind == ExprKind::Index) cur = static_cast<const IndexExpr*>(cur)->array.get();
+                            else if (cur->kind == ExprKind::TupleIndex) cur = static_cast<const TupleIndexExpr*>(cur)->tuple.get();
+                            else break;
                         }
                         if (cur && cur->kind == ExprKind::Identifier) {
-                            rootName = static_cast<IdentifierExpr*>(cur)->name;
-                        }
-                    } else if (r.value->kind == ExprKind::Index) {
-                        auto cur = r.value.get();
-                        while (cur && (cur->kind == ExprKind::Index || cur->kind == ExprKind::Field)) {
-                            if (cur->kind == ExprKind::Index) cur = static_cast<IndexExpr*>(cur)->array.get();
-                            else cur = static_cast<FieldExpr*>(cur)->object.get();
-                        }
-                        if (cur && cur->kind == ExprKind::Identifier) {
-                            rootName = static_cast<IdentifierExpr*>(cur)->name;
+                            rootName = static_cast<const IdentifierExpr*>(cur)->name;
                         }
                     }
                     if (!rootName.empty()) {
                         auto sym = syms_.lookup(rootName);
-                        if (sym && !sym->isParameter) {
+                        if (sym && !sym->isGlobal && !sym->isParameter) {
                             diag_.report(r.value->loc, Severity::Error,
                                          "cannot return reference to local variable '" + rootName + "'");
+                        } else if (sym && sym->isParameter && sym->type && !sym->type->isReference()) {
+                            diag_.report(r.value->loc, Severity::Error,
+                                         "cannot return reference to by-value parameter '" + rootName + "'");
                         }
                     }
                 }
@@ -6105,8 +8757,12 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
                     uint64_t oldRid = getExprRegionProvenance(r.value.get());
                     if (oldRid > 0) valProv = ProvenanceSet(ProvenanceKind::LocalRegion, oldRid);
                 }
-                bool retIsRefOrView = (currentFuncReturnType && (currentFuncReturnType->isReference() || currentFuncReturnType->isArrayView() || currentFuncReturnType->isFunction())) ||
-                                      (valTy && (valTy->isReference() || valTy->isArrayView() || valTy->isArray() || valTy->canContainBorrow() || valTy->isFunction()));
+                auto needsEscapeCheck = [](const Type* t) {
+                    return t && (t->isReference() || t->isArrayView() || t->isArray() ||
+                                 t->isFunction() || t->isTuple() || t->isEnum() ||
+                                 t->isTask() || t->canContainBorrow());
+                };
+                bool retIsRefOrView = needsEscapeCheck(currentFuncReturnType) || needsEscapeCheck(valTy);
                 if (retIsRefOrView) {
                     ProvenanceSet retProv = valProv;
                     if (r.value->kind == ExprKind::Identifier) {
@@ -6166,6 +8822,15 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
                     }
                 }
             } else {
+                if (!activeLambdaStack_.empty() && !currentFuncReturnType) {
+                    auto& lctx = activeLambdaStack_.back();
+                    if (!lctx.inferredReturnType) lctx.inferredReturnType = tc_.getVoid();
+                    else if (!lctx.inferredReturnType->isVoid()) {
+                        diag_.report(r.loc, Severity::Error,
+                                     "lambda return type mismatch: expected " +
+                                     lctx.inferredReturnType->toString() + ", got void");
+                    }
+                }
                 if (currentFuncReturnType && !currentFuncReturnType->isVoid()) {
                     diag_.report(r.loc, Severity::Error,
                                  "non-void function must return a value");
@@ -6183,73 +8848,116 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
 
             auto beforeStack = assignedStack_;
             auto beforeMoved = movedStack_;
+            auto beforeUninitFields = uninitFieldsStack_;
+            auto beforeUninitArray = uninitArrayElementsStack_;
+
             checkStmt(*i.thenBlock, currentFuncReturnType);
+            bool thenReturns = stmtAlwaysReturns(i.thenBlock.get());
             auto thenStack = assignedStack_;
             auto thenMoved = movedStack_;
+            auto thenUninitFields = uninitFieldsStack_;
+            auto thenUninitArray = uninitArrayElementsStack_;
 
             if (i.elseBlock) {
                 assignedStack_ = beforeStack;
                 movedStack_ = beforeMoved;
+                uninitFieldsStack_ = beforeUninitFields;
+                uninitArrayElementsStack_ = beforeUninitArray;
                 checkStmt(*i.elseBlock, currentFuncReturnType);
+                bool elseReturns = stmtAlwaysReturns(i.elseBlock.get());
                 auto elseStack = assignedStack_;
                 auto elseMoved = movedStack_;
+                auto elseUninitFields = uninitFieldsStack_;
+                auto elseUninitArray = uninitArrayElementsStack_;
 
                 assignedStack_ = beforeStack;
                 movedStack_ = beforeMoved;
-                for (size_t depth = 0; depth < assignedStack_.size(); ++depth) {
-                    for (auto& [var, assigned] : assignedStack_[depth]) {
-                        bool inThen = (depth < thenStack.size() && thenStack[depth].count(var) && thenStack[depth].at(var));
-                        bool inElse = (depth < elseStack.size() && elseStack[depth].count(var) && elseStack[depth].at(var));
-                        if (assigned) {
+                uninitFieldsStack_ = beforeUninitFields;
+                uninitArrayElementsStack_ = beforeUninitArray;
+
+                if (thenReturns && !elseReturns) {
+                    assignedStack_ = elseStack;
+                    movedStack_ = elseMoved;
+                    uninitFieldsStack_ = elseUninitFields;
+                    uninitArrayElementsStack_ = elseUninitArray;
+                } else if (!thenReturns && elseReturns) {
+                    assignedStack_ = thenStack;
+                    movedStack_ = thenMoved;
+                    uninitFieldsStack_ = thenUninitFields;
+                    uninitArrayElementsStack_ = thenUninitArray;
+                } else if (!thenReturns && !elseReturns) {
+                    for (size_t depth = 0; depth < assignedStack_.size(); ++depth) {
+                        for (auto& [var, assigned] : assignedStack_[depth]) {
+                            bool inThen = (depth < thenStack.size() && thenStack[depth].count(var) && thenStack[depth].at(var));
+                            bool inElse = (depth < elseStack.size() && elseStack[depth].count(var) && elseStack[depth].at(var));
                             assigned = inThen && inElse;
-                        } else {
-                            if (inThen && inElse) {
-                                assigned = true;
+                        }
+                    }
+                    for (size_t depth = 0; depth < movedStack_.size(); ++depth) {
+                        if (depth < thenMoved.size()) {
+                            for (const auto& [var, wasMoved] : thenMoved[depth]) {
+                                if (wasMoved) movedStack_[depth][var] = true;
+                            }
+                        }
+                        if (depth < elseMoved.size()) {
+                            for (const auto& [var, wasMoved] : elseMoved[depth]) {
+                                if (wasMoved) movedStack_[depth][var] = true;
                             }
                         }
                     }
-                }
-                for (size_t depth = 0; depth < movedStack_.size(); ++depth) {
-                    if (depth < thenMoved.size()) {
-                        for (const auto& [var, wasMoved] : thenMoved[depth]) {
-                            if (wasMoved) {
-                                bool inElseM = (depth < elseMoved.size() && elseMoved[depth].count(var) && elseMoved[depth].at(var));
-                                movedStack_[depth][var] = true;
-                                if (!inElseM) {
-                                    conditionallyMovedVars_.insert(var);
-                                }
-                            }
+                    for (size_t depth = 0; depth < uninitFieldsStack_.size(); ++depth) {
+                        std::unordered_map<std::string, std::unordered_set<std::string>> merged;
+                        if (depth < thenUninitFields.size()) {
+                            for (const auto& [vn, fset] : thenUninitFields[depth]) merged[vn].insert(fset.begin(), fset.end());
                         }
+                        if (depth < elseUninitFields.size()) {
+                            for (const auto& [vn, fset] : elseUninitFields[depth]) merged[vn].insert(fset.begin(), fset.end());
+                        }
+                        uninitFieldsStack_[depth] = std::move(merged);
                     }
-                    if (depth < elseMoved.size()) {
-                        for (const auto& [var, wasMoved] : elseMoved[depth]) {
-                            if (wasMoved) {
-                                bool inThenM = (depth < thenMoved.size() && thenMoved[depth].count(var) && thenMoved[depth].at(var));
-                                movedStack_[depth][var] = true;
-                                if (!inThenM) {
-                                    conditionallyMovedVars_.insert(var);
-                                }
-                            }
+                    for (size_t depth = 0; depth < uninitArrayElementsStack_.size(); ++depth) {
+                        std::unordered_map<std::string, std::unordered_set<int64_t>> merged;
+                        if (depth < thenUninitArray.size()) {
+                            for (const auto& [vn, iset] : thenUninitArray[depth]) merged[vn].insert(iset.begin(), iset.end());
                         }
+                        if (depth < elseUninitArray.size()) {
+                            for (const auto& [vn, iset] : elseUninitArray[depth]) merged[vn].insert(iset.begin(), iset.end());
+                        }
+                        uninitArrayElementsStack_[depth] = std::move(merged);
                     }
                 }
             } else {
                 assignedStack_ = beforeStack;
                 movedStack_ = beforeMoved;
-                for (size_t depth = 0; depth < assignedStack_.size(); ++depth) {
-                    for (auto& [var, assigned] : assignedStack_[depth]) {
-                        bool inThen = (depth < thenStack.size() && thenStack[depth].count(var) && thenStack[depth].at(var));
-                        if (assigned && !inThen) {
-                            assigned = false;
+                uninitFieldsStack_ = beforeUninitFields;
+                uninitArrayElementsStack_ = beforeUninitArray;
+                if (!thenReturns) {
+                    for (size_t depth = 0; depth < assignedStack_.size(); ++depth) {
+                        for (auto& [var, assigned] : assignedStack_[depth]) {
+                            bool inThen = (depth < thenStack.size() && thenStack[depth].count(var) && thenStack[depth].at(var));
+                            if (assigned && !inThen) {
+                                assigned = false;
+                            }
                         }
                     }
-                }
-                for (size_t depth = 0; depth < movedStack_.size(); ++depth) {
-                    if (depth < thenMoved.size()) {
-                        for (const auto& [var, wasMoved] : thenMoved[depth]) {
-                            if (wasMoved) {
-                                movedStack_[depth][var] = true;
-                                conditionallyMovedVars_.insert(var);
+                    for (size_t depth = 0; depth < movedStack_.size(); ++depth) {
+                        if (depth < thenMoved.size()) {
+                            for (const auto& [var, wasMoved] : thenMoved[depth]) {
+                                if (wasMoved) movedStack_[depth][var] = true;
+                            }
+                        }
+                    }
+                    for (size_t depth = 0; depth < uninitFieldsStack_.size(); ++depth) {
+                        if (depth < thenUninitFields.size()) {
+                            for (const auto& [vn, fset] : thenUninitFields[depth]) {
+                                uninitFieldsStack_[depth][vn].insert(fset.begin(), fset.end());
+                            }
+                        }
+                    }
+                    for (size_t depth = 0; depth < uninitArrayElementsStack_.size(); ++depth) {
+                        if (depth < thenUninitArray.size()) {
+                            for (const auto& [vn, iset] : thenUninitArray[depth]) {
+                                uninitArrayElementsStack_[depth][vn].insert(iset.begin(), iset.end());
                             }
                         }
                     }
@@ -6367,7 +9075,9 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
             size_t savedPforDepth = parallelLoopScopeDepth_;
             parallelLoopScopeDepth_ = syms_.depth();
             auto savedWrittenArrays = parallelLoopWrittenArrays_;
+            auto savedReadArrays = parallelLoopReadArrays_;
             parallelLoopWrittenArrays_.clear();
+            parallelLoopReadArrays_.clear();
 
             std::vector<std::string> registeredReductions;
             for (const auto& r : pf.reductions) {
@@ -6419,9 +9129,11 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
             }
 
             ++loopDepth_;
+            loopEntryDepths_.push_back(syms_.depth());
             if (pf.body) {
                 checkStmt(*pf.body, currentFuncReturnType);
             }
+            loopEntryDepths_.pop_back();
             --loopDepth_;
 
             if (!indVar.empty()) {
@@ -6432,6 +9144,7 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
             }
             parallelLoopScopeDepth_ = savedPforDepth;
             parallelLoopWrittenArrays_ = savedWrittenArrays;
+            parallelLoopReadArrays_ = savedReadArrays;
             popScope();
             syms_.popScope();
 
@@ -6446,11 +9159,49 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
         }
         case StmtKind::TaskScope: {
             auto& ts = static_cast<TaskScopeStmt&>(stmt);
+            TaskScopeTracker tracker;
+            tracker.scopeDepth = syms_.depth();
+            tracker.entryLoopDepth = static_cast<size_t>(loopDepth_);
+            taskScopeStack_.push_back(std::move(tracker));
             ++taskScopeDepth_;
             if (ts.body) {
                 checkStmt(*ts.body, currentFuncReturnType);
             }
             --taskScopeDepth_;
+            if (ts.body && !taskScopeStack_.back().spawns.empty()) {
+                std::function<void(const ast::Stmt*, bool&)> checkSeq = [&](const ast::Stmt* s, bool& afterSpawn) {
+                    if (!s) return;
+                    if (s->kind == StmtKind::Spawn) {
+                        afterSpawn = true;
+                        return;
+                    }
+                    if (s->kind == StmtKind::Block) {
+                        for (const auto& sub : static_cast<const BlockStmt&>(*s).stmts) {
+                            checkSeq(sub.get(), afterSpawn);
+                        }
+                        return;
+                    }
+                    if (afterSpawn) {
+                        SpawnEffects seqFx;
+                        std::unordered_set<std::string> locals;
+                        collectSpawnStmtEffects(s, seqFx, locals);
+                        checkSpawnConflict(seqFx, false, s->loc);
+                    } else if (s->kind == StmtKind::If) {
+                        auto& ifs = static_cast<const IfStmt&>(*s);
+                        bool b1 = afterSpawn, b2 = afterSpawn;
+                        checkSeq(ifs.thenBlock.get(), b1);
+                        checkSeq(ifs.elseBlock.get(), b2);
+                        afterSpawn = afterSpawn || b1 || b2;
+                    } else if (s->kind == StmtKind::While) {
+                        checkSeq(static_cast<const WhileStmt&>(*s).body.get(), afterSpawn);
+                    } else if (s->kind == StmtKind::For) {
+                        checkSeq(static_cast<const ForStmt&>(*s).body.get(), afterSpawn);
+                    }
+                };
+                bool afterSpawn = false;
+                checkSeq(ts.body.get(), afterSpawn);
+            }
+            taskScopeStack_.pop_back();
             break;
         }
         case StmtKind::Spawn: {
@@ -6461,11 +9212,33 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
             }
             if (sp.body) {
                 checkStmt(*sp.body, currentFuncReturnType);
+                if (!taskScopeStack_.empty()) {
+                    SpawnEffects fx;
+                    std::unordered_set<std::string> locals;
+                    collectSpawnStmtEffects(sp.body.get(), fx, locals);
+                    auto& tracker = taskScopeStack_.back();
+                    bool inLoop = (loopDepth_ > static_cast<int>(tracker.entryLoopDepth));
+                    checkSpawnConflict(fx, inLoop, stmt.loc);
+                    tracker.spawns.push_back(std::move(fx));
+                }
             }
             break;
         }
         case StmtKind::Select: {
             auto& sel = static_cast<SelectStmt&>(stmt);
+            auto savedAssigned = assignedStack_;
+            auto savedMoved = movedStack_;
+            auto savedUninitFields = uninitFieldsStack_;
+            auto savedUninitArray = uninitArrayElementsStack_;
+            struct BranchState {
+                bool returns = false;
+                decltype(assignedStack_) assigned;
+                decltype(movedStack_) moved;
+                decltype(uninitFieldsStack_) uninitFields;
+                decltype(uninitArrayElementsStack_) uninitArray;
+            };
+            std::vector<BranchState> branches;
+
             for (auto& sc : sel.cases) {
                 if (sc.condition) {
                     if (sc.condition->kind == ExprKind::MethodCall) {
@@ -6479,18 +9252,91 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
                                      "select case condition must evaluate to a boolean");
                     }
                 }
+                assignedStack_ = savedAssigned;
+                movedStack_ = savedMoved;
+                uninitFieldsStack_ = savedUninitFields;
+                uninitArrayElementsStack_ = savedUninitArray;
+
                 pushScope();
                 syms_.pushScope();
-                for (auto& s : sc.body) checkStmt(*s, currentFuncReturnType);
+                bool branchRet = false;
+                for (auto& s : sc.body) {
+                    checkStmt(*s, currentFuncReturnType);
+                    if (stmtAlwaysReturns(s.get())) branchRet = true;
+                }
                 syms_.popScope();
                 popScope();
+
+                branches.push_back(BranchState{
+                    branchRet, assignedStack_, movedStack_, uninitFieldsStack_, uninitArrayElementsStack_
+                });
             }
             if (sel.hasDefault) {
+                assignedStack_ = savedAssigned;
+                movedStack_ = savedMoved;
+                uninitFieldsStack_ = savedUninitFields;
+                uninitArrayElementsStack_ = savedUninitArray;
+
                 pushScope();
                 syms_.pushScope();
-                for (auto& s : sel.defaultBody) checkStmt(*s, currentFuncReturnType);
+                bool branchRet = false;
+                for (auto& s : sel.defaultBody) {
+                    checkStmt(*s, currentFuncReturnType);
+                    if (stmtAlwaysReturns(s.get())) branchRet = true;
+                }
                 syms_.popScope();
                 popScope();
+
+                branches.push_back(BranchState{
+                    branchRet, assignedStack_, movedStack_, uninitFieldsStack_, uninitArrayElementsStack_
+                });
+            }
+
+            assignedStack_ = savedAssigned;
+            movedStack_ = savedMoved;
+            uninitFieldsStack_ = savedUninitFields;
+            uninitArrayElementsStack_ = savedUninitArray;
+
+            bool anyFallthrough = false;
+            for (const auto& br : branches) {
+                if (!br.returns) { anyFallthrough = true; break; }
+            }
+            if (anyFallthrough && !branches.empty()) {
+                for (size_t d = 0; d < assignedStack_.size(); ++d) {
+                    for (auto& [var, assigned] : assignedStack_[d]) {
+                        bool allAssn = true;
+                        for (const auto& br : branches) {
+                            if (br.returns) continue;
+                            bool inBr = (d < br.assigned.size() && br.assigned[d].count(var) && br.assigned[d].at(var));
+                            if (!inBr) { allAssn = false; break; }
+                        }
+                        assigned = allAssn;
+                    }
+                }
+                for (size_t d = 0; d < movedStack_.size(); ++d) {
+                    for (const auto& br : branches) {
+                        if (br.returns || d >= br.moved.size()) continue;
+                        for (const auto& [var, wasMoved] : br.moved[d]) {
+                            if (wasMoved) movedStack_[d][var] = true;
+                        }
+                    }
+                }
+                for (size_t d = 0; d < uninitFieldsStack_.size(); ++d) {
+                    std::unordered_map<std::string, std::unordered_set<std::string>> merged;
+                    for (const auto& br : branches) {
+                        if (br.returns || d >= br.uninitFields.size()) continue;
+                        for (const auto& [vn, fset] : br.uninitFields[d]) merged[vn].insert(fset.begin(), fset.end());
+                    }
+                    uninitFieldsStack_[d] = std::move(merged);
+                }
+                for (size_t d = 0; d < uninitArrayElementsStack_.size(); ++d) {
+                    std::unordered_map<std::string, std::unordered_set<int64_t>> merged;
+                    for (const auto& br : branches) {
+                        if (br.returns || d >= br.uninitArray.size()) continue;
+                        for (const auto& [vn, iset] : br.uninitArray[d]) merged[vn].insert(iset.begin(), iset.end());
+                    }
+                    uninitArrayElementsStack_[d] = std::move(merged);
+                }
             }
             break;
         }

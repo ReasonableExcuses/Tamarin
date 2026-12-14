@@ -17,6 +17,13 @@ void SymbolTable::pushScope() {
 
 void SymbolTable::popScope() {
     if (!scopes_.empty()) {
+        for (const auto& [name, sym] : scopes_.back()) {
+            (void)name;
+            auto idxIt = bindingIndex_.find(sym.bindingId);
+            if (idxIt != bindingIndex_.end() && idxIt->second == &sym) {
+                bindingIndex_.erase(idxIt);
+            }
+        }
         scopes_.pop_back();
     }
 }
@@ -33,7 +40,29 @@ bool SymbolTable::declare(const std::string& name, Symbol sym) {
     if (scopes_.size() == 1) {
         sym.isGlobal = true;
     }
-    current.emplace(name, std::move(sym));
+    uint64_t bid = sym.bindingId;
+    auto [it, inserted] = current.emplace(name, std::move(sym));
+    if (inserted && bid != 0) {
+        bindingIndex_[bid] = &it->second;
+    }
+    return true;
+}
+
+bool SymbolTable::declareGlobal(const std::string& name, Symbol sym) {
+    if (scopes_.empty()) return false;
+    auto& global = scopes_.front();
+    if (global.find(name) != global.end()) {
+        return false;
+    }
+    if (sym.bindingId == 0) {
+        sym.bindingId = nextBindingId_++;
+    }
+    sym.isGlobal = true;
+    uint64_t bid = sym.bindingId;
+    auto [it, inserted] = global.emplace(name, std::move(sym));
+    if (inserted && bid != 0) {
+        bindingIndex_[bid] = &it->second;
+    }
     return true;
 }
 
@@ -58,14 +87,9 @@ Symbol* SymbolTable::lookupMut(const std::string& name) {
 }
 
 const Symbol* SymbolTable::lookupBinding(uint64_t bindingId) const {
-    for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
-        for (const auto& [n, sym] : *it) {
-            if (sym.bindingId == bindingId) {
-                return &sym;
-            }
-        }
-    }
-    return nullptr;
+    if (bindingId == 0) return nullptr;
+    auto it = bindingIndex_.find(bindingId);
+    return it != bindingIndex_.end() ? it->second : nullptr;
 }
 
 const Symbol* SymbolTable::lookupCurrent(const std::string& name) const {

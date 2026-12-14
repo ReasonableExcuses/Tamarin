@@ -46,7 +46,6 @@ public:
     static void pruneInactiveDeclarations(ast::Program& prog, const target::TargetTriple& triple);
 
 private:
-    void registerTopDecls(ast::Program& prog);
     void checkFunctionBodies(ast::Program& prog);
     void validateMain(const ast::Program& prog);
 

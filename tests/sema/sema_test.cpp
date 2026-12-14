@@ -3212,6 +3212,594 @@ TAMARIN_TEST(Sema, CfgCallingInactiveFunctionFails) {
     return true;
 }
 
+namespace {
+
+bool expectSemaOk(const std::string& src, const char* file = __FILE__, int line = __LINE__) {
+    SourceManager sm;
+    auto fileId = sm.addSource("audit_sema.tmn", src);
+    std::ostringstream errs;
+    DiagnosticEngine diag(sm, errs);
+    lexer::Lexer lex(sm, fileId, diag);
+    parser::Parser p(lex, diag);
+    auto prog = p.parseProgram();
+    if (diag.hasErrors()) {
+        std::cerr << "Parse error at " << file << ":" << line << ":\n" << errs.str() << "\n";
+        return false;
+    }
+    sema::Sema sema(diag);
+    bool ok = sema.analyze(prog);
+    if (!ok || diag.hasErrors()) {
+        std::cerr << "Unexpected Sema error at " << file << ":" << line << ":\n" << errs.str() << "\n";
+        return false;
+    }
+    return true;
+}
+
+bool expectSemaRejects(const std::string& src, const std::string& expectedSubstr,
+                       const char* file = __FILE__, int line = __LINE__) {
+    SourceManager sm;
+    auto fileId = sm.addSource("audit_sema.tmn", src);
+    std::ostringstream errs;
+    DiagnosticEngine diag(sm, errs);
+    lexer::Lexer lex(sm, fileId, diag);
+    parser::Parser p(lex, diag);
+    auto prog = p.parseProgram();
+    if (diag.hasErrors()) {
+        std::cerr << "Parse error (must not pass via parse failure) at " << file << ":" << line << ":\n"
+                  << errs.str() << "\n";
+        return false;
+    }
+    sema::Sema sema(diag);
+    bool ok = sema.analyze(prog);
+    if (ok || !diag.hasErrors()) {
+        std::cerr << "Expected Sema error containing '" << expectedSubstr << "' at "
+                  << file << ":" << line << ", but analysis succeeded\n";
+        return false;
+    }
+    if (!expectedSubstr.empty() && errs.str().find(expectedSubstr) == std::string::npos) {
+        std::cerr << "Expected Sema diagnostic '" << expectedSubstr << "' at " << file << ":" << line
+                  << ", got:\n" << errs.str() << "\n";
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+// ============================================================================
+// SEMA-001 .. SEMA-040 Audit Regression Tests
+// ============================================================================
+
+TAMARIN_TEST(Sema, Audit_PointerEscapeAndLifetime) {
+    // SEMA-001: By-value parameter pointer escape rejected
+    EXPECT_TRUE(expectSemaRejects(
+        "struct Pair { int a; int b; }\n"
+        "int* leakParam(Pair p) {\n"
+        "    return &p.a;\n"
+        "}\n"
+        "int main() { return 0; }\n",
+        "cannot return pointer or reference"));
+
+    // SEMA-002: Stack array slice escape rejected
+    EXPECT_TRUE(expectSemaRejects(
+        "int[] leakSlice() {\n"
+        "    int arr[4] = {1, 2, 3, 4};\n"
+        "    int s[] = arr;\n"
+        "    return s;\n"
+        "}\n"
+        "int main() { return 0; }\n",
+        "cannot return"));
+
+    // SEMA-003: Pointer arithmetic escape rejected
+    EXPECT_TRUE(expectSemaRejects(
+        "int* leakPtrArith() {\n"
+        "    int arr[4] = {1, 2, 3, 4};\n"
+        "    return &arr[0] + 1;\n"
+        "}\n"
+        "int main() { return 0; }\n",
+        "cannot return pointer or reference"));
+
+    // SEMA-004: Out-parameter double-pointer alias escape rejected
+    EXPECT_TRUE(expectSemaRejects(
+        "void leakOut(int** out) {\n"
+        "    int secret = 77;\n"
+        "    int** pp = out;\n"
+        "    *pp = &secret;\n"
+        "}\n"
+        "int main() { return 0; }\n",
+        "outer storage"));
+
+    // SEMA-006: Closure capturing local stored in returned struct rejected
+    EXPECT_TRUE(expectSemaRejects(
+        "struct Holder { fn(int) -> int cb; }\n"
+        "Holder makeHolder() {\n"
+        "    int x = 10;\n"
+        "    Holder h = (Holder){ (int y) => x + y };\n"
+        "    return h;\n"
+        "}\n"
+        "int main() { return 0; }\n",
+        "cannot return struct containing pointer or reference"));
+
+    // SEMA-007: Option::Some(&local) escape & async local pointer escape rejected
+    EXPECT_TRUE(expectSemaRejects(
+        "Option<int*> leakOpt() {\n"
+        "    int local = 5;\n"
+        "    return Option::Some(&local);\n"
+        "}\n"
+        "int main() { return 0; }\n",
+        "cannot return"));
+    EXPECT_TRUE(expectSemaRejects(
+        "async int* leakAsync() {\n"
+        "    int local = 5;\n"
+        "    return &local;\n"
+        "}\n"
+        "int main() { return 0; }\n",
+        "cannot return"));
+
+    return true;
+}
+
+TAMARIN_TEST(Sema, Audit_GenericsAndMangling) {
+    // SEMA-005: Generic call double mutable borrow rejected
+    EXPECT_TRUE(expectSemaRejects(
+        "void swapVals<T>(T* a, T* b) { T tmp = *a; *a = *b; *b = tmp; }\n"
+        "int main() {\n"
+        "    int x = 1;\n"
+        "    swapVals<int>(&x, &x);\n"
+        "    return 0;\n"
+        "}\n",
+        "cannot borrow 'x' as mutable more than once"));
+
+    // SEMA-005: Generic async function properly wraps return as Task<T>
+    EXPECT_TRUE(expectSemaOk(
+        "async T identityAsync<T>(T v) {\n"
+        "    return v;\n"
+        "}\n"
+        "async int runAsync() {\n"
+        "    Task<int> t = identityAsync<int>(42);\n"
+        "    return await t;\n"
+        "}\n"
+        "int main() { return 0; }\n"));
+
+    // SEMA-022: Pointer vs slice generic mangling distinctness
+    EXPECT_TRUE(expectSemaOk(
+        "struct Box<T> { T item; }\n"
+        "int main() {\n"
+        "    int x = 10;\n"
+        "    int arr[2] = {1, 2};\n"
+        "    int sl[] = arr;\n"
+        "    Box<int*> bp = (Box<int*>){ &x };\n"
+        "    Box<int[]> bs = (Box<int[]>){ sl };\n"
+        "    return *bp.item + bs.item[0];\n"
+        "}\n"));
+
+    // SEMA-023: Unbounded generic recursion capped cleanly without stack overflow
+    EXPECT_TRUE(expectSemaRejects(
+        "struct Inf<T> { Inf<T*> next; }\n"
+        "int main() {\n"
+        "    Inf<int> a;\n"
+        "    return 0;\n"
+        "}\n",
+        "instantiation depth"));
+
+    return true;
+}
+
+TAMARIN_TEST(Sema, Audit_TypesCastsAndConstSafety) {
+    // SEMA-008: Option<int> must not convert to Option<int*>
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    Option<int> a = Option::Some(1);\n"
+        "    Option<int*> b = a;\n"
+        "    return 0;\n"
+        "}\n",
+        "cannot initialize"));
+
+    // SEMA-008: Result<int, int> must not convert to Result<int, float>
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    Result<int, int> r1 = Result::Ok(1);\n"
+        "    Result<int, float> r2 = r1;\n"
+        "    return 0;\n"
+        "}\n",
+        "cannot initialize"));
+
+    // SEMA-009: Reject *void -> T* type punning and invalid non-scalar casts
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    long fake = 42;\n"
+        "    int** p = (int**)((void*)&fake);\n"
+        "    return 0;\n"
+        "}\n",
+        "pointer type punning"));
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    Handle<int> h = (Handle<int>)123;\n"
+        "    return 0;\n"
+        "}\n",
+        "cannot cast"));
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    int[] s = (int[])123;\n"
+        "    return 0;\n"
+        "}\n",
+        "cannot cast"));
+
+    // SEMA-009: Preserve valid non-const *T -> *void and scalar -> SIMD splat casts
+    EXPECT_TRUE(expectSemaOk(
+        "int main() {\n"
+        "    int x = 1;\n"
+        "    void* vp = (void*)&x;\n"
+        "    float4 vec = (float4)1.5f;\n"
+        "    return 0;\n"
+        "}\n"));
+
+    // SEMA-010: Reject const laundering & mutations through const bindings
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    const int c = 10;\n"
+        "    int* p = (int*)&c;\n"
+        "    *p = 20;\n"
+        "    return c;\n"
+        "}\n",
+        "const"));
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    const int x = 5;\n"
+        "    const int* cp = &x;\n"
+        "    int* mp = &(*cp);\n"
+        "    return *mp;\n"
+        "}\n",
+        "const"));
+    EXPECT_TRUE(expectSemaRejects(
+        "struct Counter {\n"
+        "    int val;\n"
+        "    void bump() { this.val += 1; }\n"
+        "}\n"
+        "int main() {\n"
+        "    const Counter c = (Counter){ 1 };\n"
+        "    c.bump();\n"
+        "    return 0;\n"
+        "}\n",
+        "const"));
+    EXPECT_TRUE(expectSemaRejects(
+        "void mutRef(int& r) { r = 9; }\n"
+        "int main() {\n"
+        "    const int x = 1;\n"
+        "    mutRef(x);\n"
+        "    return 0;\n"
+        "}\n",
+        "const"));
+
+    return true;
+}
+
+TAMARIN_TEST(Sema, Audit_MovesFFIAndConcurrency) {
+    // SEMA-011: Moving outer resource conditionally inside while loop rejected
+    EXPECT_TRUE(expectSemaRejects(
+        "class Res {\n"
+        "    int h;\n"
+        "public:\n"
+        "    Res() { this.h = 1; }\n"
+        "    ~Res() { this.h = 0; }\n"
+        "};\n"
+        "void consume(Res r) {}\n"
+        "int main() {\n"
+        "    Res outer;\n"
+        "    int i = 0;\n"
+        "    while (i < 2) {\n"
+        "        if (i == 1) { consume(move(outer)); }\n"
+        "        i += 1;\n"
+        "    }\n"
+        "    return 0;\n"
+        "}\n",
+        "loop"));
+
+    // SEMA-012: move(ref) rejected
+    EXPECT_TRUE(expectSemaRejects(
+        "class Res {\n"
+        "    int h;\n"
+        "public:\n"
+        "    Res() { this.h = 1; }\n"
+        "    ~Res() { this.h = 0; }\n"
+        "};\n"
+        "void badMove(Res& r) {\n"
+        "    Res taken = move(r);\n"
+        "}\n"
+        "int main() { return 0; }\n",
+        "reference"));
+
+    // SEMA-012: Struct containing Slab<int> requires explicit move on copy
+    EXPECT_TRUE(expectSemaRejects(
+        "struct Pool {\n"
+        "    Slab<int> items;\n"
+        "}\n"
+        "void sink(Pool p) {}\n"
+        "void copyPool(Pool p) {\n"
+        "    sink(p);\n"
+        "}\n"
+        "int main() { return 0; }\n",
+        "cannot pass resource-owning type 'Pool'"));
+
+    // SEMA-013: Reject __builtin_free on stack array and __builtin_memset on string literal
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    int arr[4] = {1, 2, 3, 4};\n"
+        "    __builtin_free((void*)&arr[0]);\n"
+        "    return 0;\n"
+        "}\n",
+        "stack"));
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    __builtin_memset(\"abc\", 0, 0, 3);\n"
+        "    return 0;\n"
+        "}\n",
+        "string literal"));
+
+    // SEMA-014: parallel for outer field write & spawn conflict rejected; disjoint results[0/1] allowed
+    EXPECT_TRUE(expectSemaRejects(
+        "struct Box { int v; }\n"
+        "int main() {\n"
+        "    Box b = (Box){ 0 };\n"
+        "    parallel for (int i = 0; i < 4; i++) {\n"
+        "        b.v = i;\n"
+        "    }\n"
+        "    return b.v;\n"
+        "}\n",
+        "data-race"));
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    int shared = 0;\n"
+        "    task_scope {\n"
+        "        spawn { shared = 1; }\n"
+        "        spawn { int r = shared; }\n"
+        "    }\n"
+        "    return shared;\n"
+        "}\n",
+        "data-race"));
+    EXPECT_TRUE(expectSemaOk(
+        "int main() {\n"
+        "    int results[2] = {0, 0};\n"
+        "    task_scope {\n"
+        "        spawn { results[0] = 10; }\n"
+        "        spawn { results[1] = 20; }\n"
+        "    }\n"
+        "    return results[0] + results[1];\n"
+        "}\n"));
+
+    // SEMA-015: Select partial init and large array (>256) partial init rejected
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    int x;\n"
+        "    bool ready = true;\n"
+        "    select {\n"
+        "        case ready:\n"
+        "            x = 1;\n"
+        "        default:\n"
+        "            int y = 2;\n"
+        "    }\n"
+        "    return x;\n"
+        "}\n",
+        "before being initialized"));
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    int big[300];\n"
+        "    big[0] = 42;\n"
+        "    return big[1];\n"
+        "}\n",
+        "before being initialized"));
+    // Valid untouched local array retains zero-initialization invariant
+    EXPECT_TRUE(expectSemaOk(
+        "int main() {\n"
+        "    int buf[4];\n"
+        "    return buf[0];\n"
+        "}\n"));
+
+    return true;
+}
+
+TAMARIN_TEST(Sema, Audit_LayoutAutoDeclsAndControlFlow) {
+    // SEMA-016: Mutual value cycle rejected; forward struct reference passes
+    EXPECT_TRUE(expectSemaRejects(
+        "struct A { B b; }\n"
+        "struct B { A a; }\n"
+        "int main() { return 0; }\n",
+        "by-value containment cycle"));
+    EXPECT_TRUE(expectSemaOk(
+        "struct Outer { Inner f; }\n"
+        "struct Inner { int x; }\n"
+        "int main() {\n"
+        "    Outer o = (Outer){ (Inner){ 7 } };\n"
+        "    return o.f.x;\n"
+        "}\n"));
+
+    // SEMA-017: Derived declared before base still inherits fields cleanly
+    EXPECT_TRUE(expectSemaOk(
+        "class Derived : public Base {\n"
+        "public:\n"
+        "    int y;\n"
+        "};\n"
+        "class Base {\n"
+        "public:\n"
+        "    int x;\n"
+        "};\n"
+        "int main() {\n"
+        "    Derived d;\n"
+        "    d.x = 3;\n"
+        "    d.y = 4;\n"
+        "    return d.x + d.y;\n"
+        "}\n"));
+
+    // SEMA-018: auto retains pointer type properly
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    int x = 1;\n"
+        "    auto p = &x;\n"
+        "    p = 42;\n"
+        "    return 0;\n"
+        "}\n",
+        "cannot apply assignment operator to int* and int"));
+
+    // SEMA-019: Explicit ConstDecl, GlobalVarDecl, duplicate decl, and composite void checks
+    EXPECT_TRUE(expectSemaRejects(
+        "const int BAD_CONST = \"hello\";\n"
+        "int main() { return 0; }\n",
+        "cannot initialize constant"));
+    EXPECT_TRUE(expectSemaRejects(
+        "int g_val = \"bad\";\n"
+        "int main() { return 0; }\n",
+        "cannot initialize"));
+    EXPECT_TRUE(expectSemaRejects(
+        "int dup() { return 1; }\n"
+        "int dup() { return 2; }\n"
+        "int main() { return 0; }\n",
+        "redefinition"));
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    Option<void> ov;\n"
+        "    return 0;\n"
+        "}\n",
+        "void"));
+
+    // SEMA-021: Reject invalid ops on structs, SIMD, pointers, and lambda this capture
+    EXPECT_TRUE(expectSemaRejects(
+        "struct S { int x; }\n"
+        "int main() {\n"
+        "    S a = (S){ 1 };\n"
+        "    S b = (S){ 2 };\n"
+        "    return (a < b) ? 1 : 0;\n"
+        "}\n",
+        "ordering comparison"));
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    float4 a = (float4)1.0f;\n"
+        "    float4 b = a & a;\n"
+        "    return 0;\n"
+        "}\n",
+        "not supported"));
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    int a = 1;\n"
+        "    double b = 2.0;\n"
+        "    long diff = &a - &b;\n"
+        "    return (int)diff;\n"
+        "}\n",
+        "pointer"));
+    EXPECT_TRUE(expectSemaRejects(
+        "class Obj {\n"
+        "    int v;\n"
+        "public:\n"
+        "    int run() {\n"
+        "        auto fn_cap = () => this.v;\n"
+        "        return fn_cap();\n"
+        "    }\n"
+        "};\n"
+        "int main() { return 0; }\n",
+        "this"));
+
+    // SEMA-021: Enum == allowed cleanly
+    EXPECT_TRUE(expectSemaOk(
+        "enum Color { Red, Blue }\n"
+        "int main() {\n"
+        "    Color c = Color::Red;\n"
+        "    return (c == Color::Red) ? 1 : 0;\n"
+        "}\n"));
+
+    // SEMA-025 & 026: auto w = move(v) transfers move; constant divZero and narrowing overflow rejected
+    EXPECT_TRUE(expectSemaRejects(
+        "class Res {\n"
+        "public:\n"
+        "    int h;\n"
+        "    Res() { this.h = 1; }\n"
+        "    ~Res() { this.h = 0; }\n"
+        "};\n"
+        "int main() {\n"
+        "    Res v;\n"
+        "    auto w = move(v);\n"
+        "    return v.h;\n"
+        "}\n",
+        "moved"));
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    const int Z = 0;\n"
+        "    const int x = 10 / Z;\n"
+        "    return x;\n"
+        "}\n",
+        "division or modulo by zero"));
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    const long M = 9223372036854775807;\n"
+        "    const long ovf = M + 1;\n"
+        "    return (int)ovf;\n"
+        "}\n",
+        "overflow"));
+
+    // SEMA-027 & 028: Trait signature mismatch & private base field access rejected
+    EXPECT_TRUE(expectSemaRejects(
+        "trait Foo { int bar(int x); }\n"
+        "struct Baz { int v; }\n"
+        "impl Foo for Baz {\n"
+        "    float bar(int x) { return 1.0f; }\n"
+        "}\n"
+        "int main() { return 0; }\n",
+        "return type"));
+    EXPECT_TRUE(expectSemaRejects(
+        "class Base { private: int secret; };\n"
+        "class Sub : public Base {\n"
+        "public:\n"
+        "    int leak() { return this.secret; }\n"
+        "};\n"
+        "int main() { return 0; }\n",
+        "private"));
+
+    // SEMA-029 & 030 & 031: Guarded wildcard requires unguarded fallback, double await rejected
+    EXPECT_TRUE(expectSemaRejects(
+        "enum Kind { A, B }\n"
+        "int main() {\n"
+        "    Kind k = Kind::A;\n"
+        "    bool flag = false;\n"
+        "    int r = match (k) {\n"
+        "        Kind::A => 1,\n"
+        "        _ if (flag) => 2\n"
+        "    };\n"
+        "    return r;\n"
+        "}\n",
+        "non-exhaustive"));
+    EXPECT_TRUE(expectSemaRejects(
+        "async int work() { return 5; }\n"
+        "async int main_async() {\n"
+        "    Task<int> t = work();\n"
+        "    int a = await t;\n"
+        "    int b = await t;\n"
+        "    return a + b;\n"
+        "}\n"
+        "int main() { return 0; }\n",
+        "moved variable 't'"));
+
+    // SEMA-032 & 037: Global AddrOf allowed, TaskScope exhaustive return allowed, compound { &x } borrow tracked
+    EXPECT_TRUE(expectSemaOk(
+        "int g_x = 123;\n"
+        "int* getGlobal() { return &g_x; }\n"
+        "int checkScope() {\n"
+        "    task_scope {\n"
+        "        return 42;\n"
+        "    }\n"
+        "}\n"
+        "int main() { return *getGlobal() + checkScope(); }\n"));
+    EXPECT_TRUE(expectSemaRejects(
+        "struct RefBox { int* p; }\n"
+        "int main() {\n"
+        "    int x = 10;\n"
+        "    RefBox b = (RefBox){ &x };\n"
+        "    x = 20;\n"
+        "    return *b.p;\n"
+        "}\n",
+        "borrows it"));
+
+    return true;
+}
+
+
 
 
 

@@ -50,8 +50,13 @@ TypeContext::TypeContext(TypeContext&& other) noexcept
       arena_(std::move(other.arena_)),
       recordMap_(std::move(other.recordMap_)),
       enumMap_(std::move(other.enumMap_)),
-      refCache_(std::move(other.refCache_)),
+      simdCache_(std::move(other.simdCache_)),
+      arrayCache_(std::move(other.arrayCache_)),
       viewCache_(std::move(other.viewCache_)),
+      refCache_(std::move(other.refCache_)),
+      slabCache_(std::move(other.slabCache_)),
+      funcCache_(std::move(other.funcCache_)),
+      tupleCache_(std::move(other.tupleCache_)),
       handleCache_(std::move(other.handleCache_)),
       taskCache_(std::move(other.taskCache_)) {
     float4Ty_.elementType = &f32Ty_;
@@ -87,8 +92,13 @@ TypeContext& TypeContext::operator=(TypeContext&& other) noexcept {
     arena_ = std::move(other.arena_);
     recordMap_ = std::move(other.recordMap_);
     enumMap_ = std::move(other.enumMap_);
-    refCache_ = std::move(other.refCache_);
+    simdCache_ = std::move(other.simdCache_);
+    arrayCache_ = std::move(other.arrayCache_);
     viewCache_ = std::move(other.viewCache_);
+    refCache_ = std::move(other.refCache_);
+    slabCache_ = std::move(other.slabCache_);
+    funcCache_ = std::move(other.funcCache_);
+    tupleCache_ = std::move(other.tupleCache_);
     handleCache_ = std::move(other.handleCache_);
     taskCache_ = std::move(other.taskCache_);
     float4Ty_.elementType = &f32Ty_;
@@ -108,112 +118,97 @@ const Type* TypeContext::getSIMDVector(const Type* elem, uint32_t width) {
         if (width == 8) return &int8Ty_;
         if (width == 16) return &int16Ty_;
     }
-    for (auto& t : arena_) {
-        if (t->kind == TypeKind::SIMDVector && t->elementType == elem && t->vectorWidth == width) {
-            return t.get();
-        }
-    }
+    SIMDKey key{elem, width};
+    auto it = simdCache_.find(key);
+    if (it != simdCache_.end()) return it->second;
     auto t = std::make_unique<Type>();
     t->kind = TypeKind::SIMDVector;
     t->elementType = elem;
     t->vectorWidth = width;
+    const Type* ptr = t.get();
     arena_.push_back(std::move(t));
-    return arena_.back().get();
+    simdCache_.emplace(key, ptr);
+    return ptr;
 }
 
 
 
 const Type* TypeContext::getArray(const Type* elem, int64_t size, bool isConst) {
-    for (auto& t : arena_) {
-        if (t->kind == TypeKind::Array && t->elementType == elem && t->arraySize == size && t->isConst == isConst) {
-            return t.get();
-        }
-    }
+    ArrayKey key{elem, size, isConst};
+    auto it = arrayCache_.find(key);
+    if (it != arrayCache_.end()) return it->second;
     auto t = std::make_unique<Type>();
     t->kind = TypeKind::Array;
     t->elementType = elem;
     t->arraySize = size;
     t->isConst = isConst;
+    const Type* ptr = t.get();
     arena_.push_back(std::move(t));
-    return arena_.back().get();
+    arrayCache_.emplace(key, ptr);
+    return ptr;
 }
 
 
 
 const Type* TypeContext::getArrayView(const Type* elem, bool isConst) {
-    uint64_t ptrVal = reinterpret_cast<uintptr_t>(elem);
-    uint64_t key = ptrVal ^ ((isConst ? 0x9e3779b97f4a7c15ULL : 0) +
-                             (ptrVal << 6) + (ptrVal >> 2));
+    ViewKey key{elem, isConst};
     auto it = viewCache_.find(key);
     if (it != viewCache_.end()) return it->second;
-    for (auto& t : arena_) {
-        if (t->kind == TypeKind::ArrayView && t->elementType == elem && t->isConst == isConst) {
-            viewCache_[key] = t.get();
-            return t.get();
-        }
-    }
     auto t = std::make_unique<Type>();
     t->kind = TypeKind::ArrayView;
     t->elementType = elem;
     t->isConst = isConst;
+    const Type* ptr = t.get();
     arena_.push_back(std::move(t));
-    viewCache_[key] = arena_.back().get();
-    return arena_.back().get();
+    viewCache_.emplace(key, ptr);
+    return ptr;
 }
 
 
 
 const Type* TypeContext::getFunction(const Type* ret, std::vector<const Type*> params, std::vector<const ast::Expr*> defaultArgs) {
-    for (auto& t : arena_) {
-        if (t->kind == TypeKind::Function && t->returnType == ret && t->paramTypes == params && t->defaultArgs == defaultArgs) {
-            return t.get();
-        }
-    }
+    FuncKey key{ret, params, defaultArgs};
+    auto it = funcCache_.find(key);
+    if (it != funcCache_.end()) return it->second;
     auto t = std::make_unique<Type>();
     t->kind = TypeKind::Function;
     t->returnType = ret;
     t->paramTypes = std::move(params);
     t->defaultArgs = std::move(defaultArgs);
+    const Type* ptr = t.get();
     arena_.push_back(std::move(t));
-    return arena_.back().get();
+    funcCache_.emplace(std::move(key), ptr);
+    return ptr;
 }
 
 const Type* TypeContext::getTuple(std::vector<const Type*> elements) {
-    for (auto& t : arena_) {
-        if (t->kind == TypeKind::Tuple && t->tupleElements == elements) {
-            return t.get();
-        }
-    }
+    TupleKey key{elements};
+    auto it = tupleCache_.find(key);
+    if (it != tupleCache_.end()) return it->second;
     auto t = std::make_unique<Type>();
     t->kind = TypeKind::Tuple;
     t->tupleElements = std::move(elements);
+    const Type* ptr = t.get();
     arena_.push_back(std::move(t));
-    return arena_.back().get();
+    tupleCache_.emplace(std::move(key), ptr);
+    return ptr;
 }
 
 
 
 const Type* TypeContext::getReference(const Type* elem, bool isConst, bool isPointer) {
-    uint64_t ptrVal = reinterpret_cast<uintptr_t>(elem);
-    uint64_t key = ptrVal ^ ((isConst ? 0x9e3779b97f4a7c15ULL : 0) +
-                             (isPointer ? 0xbf58476d1ce4e5b9ULL : 0) +
-                             (ptrVal << 6) + (ptrVal >> 2));
+    RefKey key{elem, isConst, isPointer};
     auto it = refCache_.find(key);
     if (it != refCache_.end()) return it->second;
-    for (auto& t : arena_) {
-        if (t->kind == TypeKind::Reference && t->elementType == elem && t->isConstRef == isConst && t->isRawPointer == isPointer) {
-            refCache_[key] = t.get();
-            return t.get();
-        }
-    }
     auto t = std::make_unique<Type>();
     t->kind = TypeKind::Reference;
     t->elementType = elem;
     t->isConstRef = isConst;
     t->isRawPointer = isPointer;
+    const Type* ptr = t.get();
     arena_.push_back(std::move(t));
-    refCache_[key] = arena_.back().get();
-    return arena_.back().get();
+    refCache_.emplace(key, ptr);
+    return ptr;
 }
 
 
@@ -221,51 +216,41 @@ const Type* TypeContext::getReference(const Type* elem, bool isConst, bool isPoi
 const Type* TypeContext::getHandle(const Type* elem) {
     auto it = handleCache_.find(elem);
     if (it != handleCache_.end()) return it->second;
-    for (auto& t : arena_) {
-        if (t->kind == TypeKind::Handle && t->elementType == elem) {
-            handleCache_[elem] = t.get();
-            return t.get();
-        }
-    }
     auto t = std::make_unique<Type>();
     t->kind = TypeKind::Handle;
     t->elementType = elem;
+    const Type* ptr = t.get();
     arena_.push_back(std::move(t));
-    handleCache_[elem] = arena_.back().get();
-    return arena_.back().get();
+    handleCache_.emplace(elem, ptr);
+    return ptr;
 }
 
 const Type* TypeContext::getTask(const Type* elem) {
     auto it = taskCache_.find(elem);
     if (it != taskCache_.end()) return it->second;
-    for (auto& t : arena_) {
-        if (t->kind == TypeKind::Task && t->elementType == elem) {
-            taskCache_[elem] = t.get();
-            return t.get();
-        }
-    }
     auto t = std::make_unique<Type>();
     t->kind = TypeKind::Task;
     t->elementType = elem;
+    const Type* ptr = t.get();
     arena_.push_back(std::move(t));
-    taskCache_[elem] = arena_.back().get();
-    return arena_.back().get();
+    taskCache_.emplace(elem, ptr);
+    return ptr;
 }
 
 
 
 const Type* TypeContext::getSlab(const Type* elem, int64_t capacity) {
-    for (auto& t : arena_) {
-        if (t->kind == TypeKind::Slab && t->elementType == elem && t->arraySize == capacity) {
-            return t.get();
-        }
-    }
+    SlabKey key{elem, capacity};
+    auto it = slabCache_.find(key);
+    if (it != slabCache_.end()) return it->second;
     auto t = std::make_unique<Type>();
     t->kind = TypeKind::Slab;
     t->elementType = elem;
     t->arraySize = capacity;
+    const Type* ptr = t.get();
     arena_.push_back(std::move(t));
-    return arena_.back().get();
+    slabCache_.emplace(key, ptr);
+    return ptr;
 }
 
 
@@ -295,16 +280,15 @@ static void computeRecordLayout(Type* t) {
 }
 
 const Type* TypeContext::getStruct(std::string name, std::vector<StructFieldType> fields, int layout) {
-    for (auto& t : arena_) {
-        if (t->isRecord() && t->structName == name) {
-            if (t->structFields.empty() && !fields.empty()) {
-                t->structFields = std::move(fields);
-                t->layoutDirective = layout;
-                computeRecordLayout(t.get());
-            }
-            recordMap_[t->structName] = t.get();
-            return t.get();
+    auto it = recordMap_.find(name);
+    if (it != recordMap_.end()) {
+        Type* existing = const_cast<Type*>(it->second);
+        if (existing->structFields.empty() && !fields.empty()) {
+            existing->structFields = std::move(fields);
+            existing->layoutDirective = layout;
+            computeRecordLayout(existing);
         }
+        return existing;
     }
 
     auto t = std::make_unique<Type>();
@@ -325,19 +309,19 @@ const Type* TypeContext::getStruct(std::string name, std::vector<StructFieldType
 const Type* TypeContext::getClass(std::string name, std::vector<StructFieldType> fields,
                                   int layout, std::string baseClass,
                                   bool isClass, bool isInterface) {
-    for (auto& t : arena_) {
-        if (t->isRecord() && t->structName == name) {
-            t->structFields = std::move(fields);
-            t->layoutDirective = layout;
-            t->baseClassName = std::move(baseClass);
-            t->isClassType = isClass;
-            t->isInterfaceType = isInterface;
-            if (isClass) t->kind = TypeKind::Class;
-            else if (isInterface) t->kind = TypeKind::Interface;
-            else t->kind = TypeKind::Struct;
-            computeRecordLayout(t.get());
-            return t.get();
-        }
+    auto it = recordMap_.find(name);
+    if (it != recordMap_.end()) {
+        Type* existing = const_cast<Type*>(it->second);
+        existing->structFields = std::move(fields);
+        existing->layoutDirective = layout;
+        existing->baseClassName = std::move(baseClass);
+        existing->isClassType = isClass;
+        existing->isInterfaceType = isInterface;
+        if (isClass) existing->kind = TypeKind::Class;
+        else if (isInterface) existing->kind = TypeKind::Interface;
+        else existing->kind = TypeKind::Struct;
+        computeRecordLayout(existing);
+        return existing;
     }
 
     auto t = std::make_unique<Type>();
@@ -361,12 +345,6 @@ const Type* TypeContext::getClass(std::string name, std::vector<StructFieldType>
 const Type* TypeContext::findRecord(const std::string& name) const {
     auto it = recordMap_.find(name);
     if (it != recordMap_.end()) return it->second;
-    for (const auto& t : arena_) {
-        if (t->isRecord() && t->structName == name) {
-            recordMap_[name] = t.get();
-            return t.get();
-        }
-    }
     return nullptr;
 }
 
@@ -458,12 +436,6 @@ const Type* TypeContext::getEnum(std::string name, std::vector<EnumVariantType> 
 const Type* TypeContext::findEnum(const std::string& name) const {
     auto it = enumMap_.find(name);
     if (it != enumMap_.end()) return it->second;
-    for (const auto& t : arena_) {
-        if (t->kind == TypeKind::Enum && t->enumName == name) {
-            enumMap_[name] = t.get();
-            return t.get();
-        }
-    }
     return nullptr;
 }
 
@@ -641,8 +613,8 @@ bool Type::hasNonTrivialDestructor() const noexcept {
                     continue;
                 }
 
-                if (child->destructor != nullptr) {
-                    // Child has an explicit destructor -> whole composite is non-trivial
+                if (child->destructor != nullptr || child->isSlab()) {
+                    // Child has an explicit destructor or owns slab memory -> whole composite is non-trivial
                     return true;
                 }
 
@@ -745,7 +717,7 @@ bool Type::canContainBorrow() const noexcept {
 
                 if (!child) continue;
 
-                if (child->isReference() || child->isArrayView()) {
+                if (child->isReference() || child->isArrayView() || child->isFunction()) {
                     return true;
                 }
 

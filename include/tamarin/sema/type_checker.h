@@ -66,7 +66,6 @@ public:
     bool isMoved(const std::string& name) const;
     bool checkBorrowMove(const std::string& targetOrRoot, SourceLocation loc);
     static bool isRValue(const ast::Expr* expr);
-    const std::unordered_set<std::string>& getConditionallyMovedVars() const noexcept { return conditionallyMovedVars_; }
     void markFieldAssigned(const std::string& varName, const std::string& fieldName);
     void markAllFieldsAssigned(const std::string& varName);
     bool isFieldUninitialized(const std::string& varName, const std::string& fieldName) const;
@@ -74,6 +73,8 @@ public:
     void markAllArrayElementsAssigned(const std::string& arrName);
     bool isArrayElementUninitialized(const std::string& arrName, int64_t idx) const;
     bool isArrayPartiallyInitialized(const std::string& arrName, int64_t totalSize) const;
+    bool isArrayCompletelyUninitialized(const std::string& arrName, int64_t totalSize) const;
+    bool hasAnyUninitializedField(const std::string& varName, std::string* outFirstField = nullptr) const;
 
     /// Current module scope for cross-module name resolution
     void setCurrentModuleScope(const ModuleScope* scope) { currentModuleScope_ = scope; }
@@ -240,7 +241,26 @@ public:
     bool canAssignProvenance(const ProvenanceSet& srcProv, uint64_t destRegionId,
                              bool isDestGlobal, std::string& outReason) const;
 
+    /// Unified record layout, vtable, methods, constructors & destructor finalization
+    const Type* finalizeRecordType(ast::StructDecl& sd);
+    void collectByValueRecordDeps(const ast::TypeNode* node, const ModuleScope* modScope,
+                                  std::vector<std::string>& outDeps) const;
+    void checkGlobalConstDecl(ast::ConstDecl& cd, const ModuleScope* modScope);
+    void checkGlobalVarDecl(ast::GlobalVarDecl& gv, const ModuleScope* modScope);
+
 private:
+    const Type* resolveTypeImpl(const ast::TypeNode& node, int depth);
+    ConstEvalResult evalIntConstExprImpl(const ast::Expr& expr, int depth) const;
+    bool adaptOptionOrResultExpr(ast::Expr* expr, const Type*& exprTy, const Type* targetTy);
+    bool isExprConstLValue(const ast::Expr* expr, std::string* outReason = nullptr) const;
+    bool validateMoveVar(const std::string& varName, const std::string& typeName, SourceLocation loc);
+    void validateMutationAccess(const ast::Expr* targetExpr, const std::string& actionDesc,
+                                SourceLocation loc, bool isAddressTaken = false);
+    void recordParallelRead(const ast::Expr* expr);
+    void registerBorrowsInInitializer(const std::string& borrowerBase, const Type* targetTy,
+                                      const ast::Expr* initExpr, size_t scopeDepth, SourceLocation loc);
+    bool canAccessMember(const std::string& definingClass, int access) const;
+    ProvenanceSet computeAddrOfProvenance(const ast::Expr& targetExpr) const;
     const Type* checkIntLiteral(ast::IntLiteralExpr& expr);
     const Type* checkFloatLiteral(ast::FloatLiteralExpr& expr);
     const Type* checkBoolLiteral(ast::BoolLiteralExpr& expr);
@@ -279,9 +299,9 @@ private:
     std::unordered_map<const ast::DestructureVarDeclStmt*, std::vector<const Type*>> destructureTypes_;
     std::vector<std::unordered_map<std::string, bool>> assignedStack_;
     std::vector<std::unordered_map<std::string, bool>> movedStack_;
-    std::unordered_set<std::string> conditionallyMovedVars_;
     std::vector<std::unordered_map<std::string, std::unordered_set<std::string>>> uninitFieldsStack_;
     std::vector<std::unordered_map<std::string, std::unordered_set<int64_t>>> uninitArrayElementsStack_;
+public:
     struct ActiveBorrow {
         std::string borrower;
         std::string target;
@@ -290,8 +310,26 @@ private:
         size_t scopeDepth = 0;
         SourceLocation loc;
     };
+private:
     std::vector<std::vector<ActiveBorrow>> activeBorrowsStack_;
     std::unordered_set<std::string> parallelLoopWrittenArrays_;
+    std::unordered_set<std::string> parallelLoopReadArrays_;
+
+    struct SpawnEffects {
+        std::unordered_map<uint64_t, std::string> reads;
+        std::unordered_map<uint64_t, std::string> writes;
+        std::unordered_map<uint64_t, SourceLocation> readLocs;
+        std::unordered_map<uint64_t, SourceLocation> writeLocs;
+    };
+    struct TaskScopeTracker {
+        size_t scopeDepth = 0;
+        size_t entryLoopDepth = 0;
+        std::vector<SpawnEffects> spawns;
+    };
+    std::vector<TaskScopeTracker> taskScopeStack_;
+    void collectSpawnStmtEffects(const ast::Stmt* stmt, SpawnEffects& outFx,
+                                 std::unordered_set<std::string>& spawnLocals) const;
+    void checkSpawnConflict(const SpawnEffects& fx, bool isInLoop, SourceLocation loc);
 
     struct LambdaCheckContext {
         ast::LambdaExpr* expr = nullptr;
@@ -304,7 +342,8 @@ private:
 
     bool registerBorrow(const std::string& borrower, const std::string& target, const std::string& rootTarget,
                         bool isMutable, size_t scopeDepth, SourceLocation loc);
-    bool checkBorrowMutation(const std::string& targetOrRoot, const std::string& targetExprStr, SourceLocation loc);
+    bool checkBorrowMutation(const std::string& targetOrRoot, const std::string& targetExprStr,
+                             SourceLocation loc, const std::string& exemptBorrower = "");
     void checkCallSiteBorrowSafety(const std::string& calleeName,
                                    const std::vector<ast::ExprPtr>& args,
                                    const std::vector<const Type*>& paramTypes,
@@ -339,6 +378,9 @@ private:
     std::unordered_map<std::string, const ast::FunctionDecl*> genericFunctions_;
     std::unordered_map<std::string, const ast::StructDecl*> genericStructs_;
     std::unordered_map<std::string, const ast::EnumDecl*> genericEnums_;
+    std::unordered_map<const ast::FunctionDecl*, const ModuleScope*> genericFuncModules_;
+    std::unordered_map<const ast::StructDecl*, const ModuleScope*> genericStructModules_;
+    std::unordered_map<const ast::EnumDecl*, const ModuleScope*> genericEnumModules_;
     std::unordered_map<std::string, const ast::TraitDecl*> traits_;
     std::unordered_map<std::string, std::unordered_set<std::string>> implementedTraits_;
     std::unordered_map<std::string, const Type*> instantiatedFunctionTypes_;
@@ -347,10 +389,13 @@ private:
     std::vector<std::unique_ptr<ast::FunctionDecl>> ownedMonomorphizedFunctions_;
     std::vector<std::unique_ptr<ast::StructDecl>> ownedMonomorphizedStructs_;
     std::vector<std::unique_ptr<ast::EnumDecl>> ownedMonomorphizedEnums_;
+    int genericInstDepth_ = 0;
     int exprDepth_ = 0;
     int stmtDepth_ = 0;
+    static constexpr int MAX_GENERIC_DEPTH = 128;
     static constexpr int MAX_EXPR_DEPTH = 256;
     static constexpr int MAX_STMT_DEPTH = 256;
+    static constexpr int MAX_TYPE_DEPTH = 256;
 };
 
 } // namespace tamarin::sema

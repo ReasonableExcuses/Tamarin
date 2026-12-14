@@ -9,47 +9,107 @@ namespace tamarin::sema {
 
 using namespace ast;
 
-// ── Mangling Helpers ────────────────────────────────────────────────────────
+// ── Mangling & Depth Helpers ────────────────────────────────────────────────
 
-static std::string sanitizeMangleName(std::string str) {
-    for (char& c : str) {
-        if (c == '<' || c == '>' || c == ',' || c == ' ' || c == '&' ||
-            c == '*' || c == '[' || c == ']' || c == ':' || c == '.' || c == '(' || c == ')') {
-            c = '_';
-        }
-    }
-    // Remove consecutive underscores
-    std::string clean;
-    bool lastUnderscore = false;
+static constexpr int MAX_MONO_DEPTH = 256;
+
+static ast::TypePtr typeToASTTypeNodeImpl(const Type* type, SourceLocation loc, int depth);
+static ast::TypePtr substituteTypeImpl(const ast::TypeNode* node, const TypeSubstMap& subst, int depth);
+static ast::ExprPtr substituteExprImpl(const ast::Expr* expr, const TypeSubstMap& subst, int depth);
+static ast::StmtPtr substituteStmtImpl(const ast::Stmt* stmt, const TypeSubstMap& subst, int depth);
+
+static std::string sanitizeMangleIdent(const std::string& str) {
+    std::string out;
+    out.reserve(str.size() + 8);
     for (char c : str) {
-        if (c == '_') {
-            if (!lastUnderscore) clean += c;
-            lastUnderscore = true;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_') {
+            out += c;
         } else {
-            clean += c;
-            lastUnderscore = false;
+            switch (c) {
+                case '*': out += "_P_"; break;
+                case '&': out += "_A_"; break;
+                case '[': out += "_L_"; break;
+                case ']': out += "_R_"; break;
+                case '<': out += "_LT_"; break;
+                case '>': out += "_GT_"; break;
+                case ':': out += "_C_"; break;
+                case ',': out += "_"; break;
+                case ' ': out += "_"; break;
+                case '.': out += "_"; break;
+                case '(': out += "_LP_"; break;
+                case ')': out += "_RP_"; break;
+                default:  out += '_'; break;
+            }
         }
     }
-    return clean;
+    return out;
 }
 
-std::string Monomorphizer::mangleSpecialization(
-    const std::string& baseName,
-    const std::vector<const Type*>& typeArgs) {
-    std::string mangled = baseName;
-    for (const auto* t : typeArgs) {
-        mangled += "__";
-        if (t) {
-            mangled += sanitizeMangleName(t->toString());
-        } else {
-            mangled += "unknown";
+static std::string mangleTypeImpl(const Type* type, int depth) {
+    if (!type || depth > MAX_MONO_DEPTH) return "unknown";
+    switch (type->kind) {
+        case TypeKind::Void:       return "void";
+        case TypeKind::Bool:       return "bool";
+        case TypeKind::I8:         return "i8";
+        case TypeKind::I16:        return "i16";
+        case TypeKind::I32:        return "int";
+        case TypeKind::I64:        return "long";
+        case TypeKind::I128:       return "i128";
+        case TypeKind::Isize:      return "isize";
+        case TypeKind::U8:         return "u8";
+        case TypeKind::U16:        return "u16";
+        case TypeKind::U32:        return "uint";
+        case TypeKind::U64:        return "ulong";
+        case TypeKind::U128:       return "u128";
+        case TypeKind::Usize:      return "usize";
+        case TypeKind::F32:        return "float";
+        case TypeKind::F64:        return "double";
+        case TypeKind::Struct:
+        case TypeKind::Class:
+        case TypeKind::Interface:  return sanitizeMangleIdent(type->structName);
+        case TypeKind::Enum:       return sanitizeMangleIdent(type->enumName);
+        case TypeKind::Named:      return sanitizeMangleIdent(type->name);
+        case TypeKind::Reference:
+            return std::string(type->isPointer() ? "ptr_" : "ref_") +
+                   (type->isConstRef ? "c_" : "") +
+                   mangleTypeImpl(type->elementType, depth + 1);
+        case TypeKind::Array:
+            return "arr_" + std::to_string(type->arraySize) + "_" +
+                   (type->isConst ? "c_" : "") +
+                   mangleTypeImpl(type->elementType, depth + 1);
+        case TypeKind::ArrayView:
+            return std::string("slice_") +
+                   (type->isConst ? "c_" : "") +
+                   mangleTypeImpl(type->elementType, depth + 1);
+        case TypeKind::Handle:
+            return "Handle_" + mangleTypeImpl(type->elementType, depth + 1);
+        case TypeKind::Task:
+            return "Task_" + (type->elementType ? mangleTypeImpl(type->elementType, depth + 1) : std::string("void"));
+        case TypeKind::Slab:
+            return "Slab_" + std::to_string(type->arraySize) + "_" + mangleTypeImpl(type->elementType, depth + 1);
+        case TypeKind::Tuple: {
+            std::string s = "tup_" + std::to_string(type->tupleElements.size()) + "_";
+            for (const auto* el : type->tupleElements) {
+                s += mangleTypeImpl(el, depth + 1) + "_";
+            }
+            return s + "end";
         }
+        case TypeKind::Function: {
+            std::string s = "fn_" + std::to_string(type->paramTypes.size()) + "_";
+            for (const auto* p : type->paramTypes) {
+                s += mangleTypeImpl(p, depth + 1) + "_";
+            }
+            return s + "ret_" + mangleTypeImpl(type->returnType, depth + 1);
+        }
+        case TypeKind::SIMDVector:
+            return mangleTypeImpl(type->elementType, depth + 1) + std::to_string(type->vectorWidth);
     }
-    return mangled;
+    return "unknown";
 }
 
-std::string Monomorphizer::mangleTypeNode(const ast::TypeNode* node) {
-    if (!node) return "unknown";
+static std::string mangleTypeNodeImpl(const ast::TypeNode* node, int depth) {
+    if (!node || depth > MAX_MONO_DEPTH) return "unknown";
     switch (node->kind) {
         case TypeNodeKind::Primitive: {
             auto& pt = static_cast<const PrimitiveTypeNode&>(*node);
@@ -91,54 +151,91 @@ std::string Monomorphizer::mangleTypeNode(const ast::TypeNode* node) {
         }
         case TypeNodeKind::Array: {
             auto& at = static_cast<const ArrayTypeNode&>(*node);
-            return "array_" + mangleTypeNode(at.elementType.get());
+            if (!at.sizeExpr) {
+                return std::string("slice_") + (at.isConst ? "c_" : "") +
+                       mangleTypeNodeImpl(at.elementType.get(), depth + 1);
+            }
+            std::string szPart;
+            if (at.sizeExpr->kind == ExprKind::IntLiteral) {
+                szPart = std::to_string(static_cast<const IntLiteralExpr&>(*at.sizeExpr).value) + "_";
+            }
+            return "arr_" + szPart + (at.isConst ? "c_" : "") +
+                   mangleTypeNodeImpl(at.elementType.get(), depth + 1);
         }
         case TypeNodeKind::Named: {
             auto& nt = static_cast<const NamedTypeNode&>(*node);
-            std::string res = nt.name;
+            std::string res = sanitizeMangleIdent(nt.name);
             for (const auto& a : nt.typeArgs) {
-                res += "_" + mangleTypeNode(a.get());
+                res += "__" + mangleTypeNodeImpl(a.get(), depth + 1);
             }
-            return sanitizeMangleName(res);
+            return res;
         }
         case TypeNodeKind::Reference: {
             auto& rt = static_cast<const ReferenceTypeNode&>(*node);
-            return "ref_" + mangleTypeNode(rt.referentType.get());
+            return std::string(rt.isPointer ? "ptr_" : "ref_") +
+                   (rt.isConst ? "c_" : "") +
+                   mangleTypeNodeImpl(rt.referentType.get(), depth + 1);
         }
         case TypeNodeKind::Handle: {
             auto& ht = static_cast<const HandleTypeNode&>(*node);
-            return "Handle_" + mangleTypeNode(ht.innerType.get());
+            return "Handle_" + mangleTypeNodeImpl(ht.innerType.get(), depth + 1);
         }
         case TypeNodeKind::Slab: {
             auto& st = static_cast<const SlabTypeNode&>(*node);
-            return "Slab_" + mangleTypeNode(st.elementType.get());
+            std::string capPart;
+            if (st.capacityExpr && st.capacityExpr->kind == ExprKind::IntLiteral) {
+                capPart = std::to_string(static_cast<const IntLiteralExpr&>(*st.capacityExpr).value) + "_";
+            }
+            return "Slab_" + capPart + mangleTypeNodeImpl(st.elementType.get(), depth + 1);
         }
         case TypeNodeKind::Auto: {
             return "auto";
         }
         case TypeNodeKind::Tuple: {
             auto& tt = static_cast<const TupleTypeNode&>(*node);
-            std::string s = "tuple_";
-            for (const auto& el : tt.elements) s += mangleTypeNode(el.get()) + "_";
-            return s;
+            std::string s = "tup_" + std::to_string(tt.elements.size()) + "_";
+            for (const auto& el : tt.elements) s += mangleTypeNodeImpl(el.get(), depth + 1) + "_";
+            return s + "end";
         }
         case TypeNodeKind::Function: {
             auto& ft = static_cast<const FunctionTypeNode&>(*node);
-            std::string s = "fn_";
-            for (const auto& p : ft.paramTypes) s += mangleTypeNode(p.get()) + "_";
-            s += "ret_" + mangleTypeNode(ft.returnType.get());
-            return s;
+            std::string s = "fn_" + std::to_string(ft.paramTypes.size()) + "_";
+            for (const auto& p : ft.paramTypes) s += mangleTypeNodeImpl(p.get(), depth + 1) + "_";
+            return s + "ret_" + mangleTypeNodeImpl(ft.returnType.get(), depth + 1);
         }
         case TypeNodeKind::Task: {
             auto& tt = static_cast<const TaskTypeNode&>(*node);
-            return "Task_" + (tt.elementType ? mangleTypeNode(tt.elementType.get()) : "void");
+            return "Task_" + (tt.elementType ? mangleTypeNodeImpl(tt.elementType.get(), depth + 1) : "void");
         }
     }
     return "unknown";
 }
 
+std::string Monomorphizer::mangleSpecialization(
+    const std::string& baseName,
+    const std::vector<const Type*>& typeArgs) {
+    std::string mangled = baseName;
+    for (const auto* t : typeArgs) {
+        mangled += "__";
+        if (t) {
+            mangled += mangleTypeImpl(t, 0);
+        } else {
+            mangled += "unknown";
+        }
+    }
+    return mangled;
+}
+
+std::string Monomorphizer::mangleTypeNode(const ast::TypeNode* node) {
+    return mangleTypeNodeImpl(node, 0);
+}
+
 ast::TypePtr Monomorphizer::typeToASTTypeNode(const Type* type, SourceLocation loc) {
-    if (!type) return std::make_unique<PrimitiveTypeNode>(PrimitiveKind::Int, loc);
+    return typeToASTTypeNodeImpl(type, loc, 0);
+}
+
+static ast::TypePtr typeToASTTypeNodeImpl(const Type* type, SourceLocation loc, int depth) {
+    if (!type || depth > MAX_MONO_DEPTH) return std::make_unique<PrimitiveTypeNode>(PrimitiveKind::Int, loc);
 
     switch (type->kind) {
         case TypeKind::Void:  return std::make_unique<PrimitiveTypeNode>(PrimitiveKind::Void, loc);
@@ -164,27 +261,33 @@ ast::TypePtr Monomorphizer::typeToASTTypeNode(const Type* type, SourceLocation l
         case TypeKind::Enum:
             return std::make_unique<NamedTypeNode>(type->enumName, loc);
         case TypeKind::Reference:
-            return std::make_unique<ReferenceTypeNode>(typeToASTTypeNode(type->elementType, loc), type->isConstRef, loc, type->isPointer());
+            return std::make_unique<ReferenceTypeNode>(
+                typeToASTTypeNodeImpl(type->elementType, loc, depth + 1), type->isConstRef, loc, type->isPointer());
         case TypeKind::Handle:
-            return std::make_unique<HandleTypeNode>(typeToASTTypeNode(type->elementType, loc), loc);
-        case TypeKind::Slab:
-            return std::make_unique<SlabTypeNode>(typeToASTTypeNode(type->elementType, loc), nullptr, loc);
+            return std::make_unique<HandleTypeNode>(typeToASTTypeNodeImpl(type->elementType, loc, depth + 1), loc);
+        case TypeKind::Slab: {
+            ast::ExprPtr cap = (type->arraySize > 0)
+                ? std::make_unique<IntLiteralExpr>(type->arraySize, loc)
+                : nullptr;
+            return std::make_unique<SlabTypeNode>(
+                typeToASTTypeNodeImpl(type->elementType, loc, depth + 1), std::move(cap), loc);
+        }
         case TypeKind::Array:
-            return std::make_unique<ArrayTypeNode>(typeToASTTypeNode(type->elementType, loc),
+            return std::make_unique<ArrayTypeNode>(typeToASTTypeNodeImpl(type->elementType, loc, depth + 1),
                                                    std::make_unique<IntLiteralExpr>(type->arraySize, loc), loc, type->isConst);
         case TypeKind::ArrayView:
-            return std::make_unique<ArrayTypeNode>(typeToASTTypeNode(type->elementType, loc), nullptr, loc, type->isConst);
+            return std::make_unique<ArrayTypeNode>(typeToASTTypeNodeImpl(type->elementType, loc, depth + 1), nullptr, loc, type->isConst);
         case TypeKind::Tuple: {
             std::vector<TypePtr> elems;
-            for (auto el : type->tupleElements) elems.push_back(typeToASTTypeNode(el, loc));
+            for (auto el : type->tupleElements) elems.push_back(typeToASTTypeNodeImpl(el, loc, depth + 1));
             return std::make_unique<TupleTypeNode>(std::move(elems), loc);
         }
         case TypeKind::Task:
-            return std::make_unique<TaskTypeNode>(typeToASTTypeNode(type->elementType, loc), loc);
+            return std::make_unique<TaskTypeNode>(typeToASTTypeNodeImpl(type->elementType, loc, depth + 1), loc);
         case TypeKind::Function: {
             std::vector<TypePtr> params;
-            for (auto p : type->paramTypes) params.push_back(typeToASTTypeNode(p, loc));
-            return std::make_unique<FunctionTypeNode>(std::move(params), typeToASTTypeNode(type->returnType, loc), loc);
+            for (auto p : type->paramTypes) params.push_back(typeToASTTypeNodeImpl(p, loc, depth + 1));
+            return std::make_unique<FunctionTypeNode>(std::move(params), typeToASTTypeNodeImpl(type->returnType, loc, depth + 1), loc);
         }
         case TypeKind::SIMDVector: {
             if (type->elementType && type->elementType->isFloat()) {
@@ -205,7 +308,11 @@ ast::TypePtr Monomorphizer::typeToASTTypeNode(const Type* type, SourceLocation l
 // ── Type Substitution ───────────────────────────────────────────────────────
 
 ast::TypePtr Monomorphizer::substituteType(const ast::TypeNode* node, const TypeSubstMap& subst) {
-    if (!node) return nullptr;
+    return substituteTypeImpl(node, subst, 0);
+}
+
+static ast::TypePtr substituteTypeImpl(const ast::TypeNode* node, const TypeSubstMap& subst, int depth) {
+    if (!node || depth > MAX_MONO_DEPTH) return nullptr;
 
     switch (node->kind) {
         case TypeNodeKind::Primitive: {
@@ -214,8 +321,8 @@ ast::TypePtr Monomorphizer::substituteType(const ast::TypeNode* node, const Type
         }
         case TypeNodeKind::Array: {
             auto& at = static_cast<const ArrayTypeNode&>(*node);
-            auto elem = substituteType(at.elementType.get(), subst);
-            auto sz = substituteExpr(at.sizeExpr.get(), subst);
+            auto elem = substituteTypeImpl(at.elementType.get(), subst, depth + 1);
+            auto sz = substituteExprImpl(at.sizeExpr.get(), subst, depth + 1);
             return std::make_unique<ArrayTypeNode>(std::move(elem), std::move(sz), at.loc, at.isConst);
         }
         case TypeNodeKind::Named: {
@@ -224,29 +331,29 @@ ast::TypePtr Monomorphizer::substituteType(const ast::TypeNode* node, const Type
             auto it = subst.find(nt.name);
             if (it != subst.end() && it->second) {
                 // Return a clone of the substituted concrete type node
-                return substituteType(it->second, {});
+                return substituteTypeImpl(it->second, {}, depth + 1);
             }
             // Otherwise, recursively substitute any nested typeArgs
             std::vector<TypePtr> specializedArgs;
             for (const auto& arg : nt.typeArgs) {
-                specializedArgs.push_back(substituteType(arg.get(), subst));
+                specializedArgs.push_back(substituteTypeImpl(arg.get(), subst, depth + 1));
             }
             return std::make_unique<NamedTypeNode>(nt.name, std::move(specializedArgs), nt.loc);
         }
         case TypeNodeKind::Reference: {
             auto& rt = static_cast<const ReferenceTypeNode&>(*node);
-            auto elem = substituteType(rt.referentType.get(), subst);
+            auto elem = substituteTypeImpl(rt.referentType.get(), subst, depth + 1);
             return std::make_unique<ReferenceTypeNode>(std::move(elem), rt.isConst, rt.loc, rt.isPointer);
         }
         case TypeNodeKind::Handle: {
             auto& ht = static_cast<const HandleTypeNode&>(*node);
-            auto inner = substituteType(ht.innerType.get(), subst);
+            auto inner = substituteTypeImpl(ht.innerType.get(), subst, depth + 1);
             return std::make_unique<HandleTypeNode>(std::move(inner), ht.loc);
         }
         case TypeNodeKind::Slab: {
             auto& st = static_cast<const SlabTypeNode&>(*node);
-            auto elem = substituteType(st.elementType.get(), subst);
-            auto cap = substituteExpr(st.capacityExpr.get(), subst);
+            auto elem = substituteTypeImpl(st.elementType.get(), subst, depth + 1);
+            auto cap = substituteExprImpl(st.capacityExpr.get(), subst, depth + 1);
             return std::make_unique<SlabTypeNode>(std::move(elem), std::move(cap), st.loc);
         }
         case TypeNodeKind::Auto: {
@@ -257,7 +364,7 @@ ast::TypePtr Monomorphizer::substituteType(const ast::TypeNode* node, const Type
             auto& tt = static_cast<const TupleTypeNode&>(*node);
             std::vector<TypePtr> elems;
             for (const auto& el : tt.elements) {
-                elems.push_back(substituteType(el.get(), subst));
+                elems.push_back(substituteTypeImpl(el.get(), subst, depth + 1));
             }
             return std::make_unique<TupleTypeNode>(std::move(elems), tt.loc);
         }
@@ -265,14 +372,14 @@ ast::TypePtr Monomorphizer::substituteType(const ast::TypeNode* node, const Type
             auto& ft = static_cast<const FunctionTypeNode&>(*node);
             std::vector<TypePtr> params;
             for (const auto& p : ft.paramTypes) {
-                params.push_back(substituteType(p.get(), subst));
+                params.push_back(substituteTypeImpl(p.get(), subst, depth + 1));
             }
-            auto ret = substituteType(ft.returnType.get(), subst);
+            auto ret = substituteTypeImpl(ft.returnType.get(), subst, depth + 1);
             return std::make_unique<FunctionTypeNode>(std::move(params), std::move(ret), ft.loc);
         }
         case TypeNodeKind::Task: {
             auto& tt = static_cast<const TaskTypeNode&>(*node);
-            auto elem = substituteType(tt.elementType.get(), subst);
+            auto elem = substituteTypeImpl(tt.elementType.get(), subst, depth + 1);
             return std::make_unique<TaskTypeNode>(std::move(elem), tt.loc);
         }
     }
@@ -282,7 +389,11 @@ ast::TypePtr Monomorphizer::substituteType(const ast::TypeNode* node, const Type
 // ── Expression Substitution ────────────────────────────────────────────────
 
 ast::ExprPtr Monomorphizer::substituteExpr(const ast::Expr* expr, const TypeSubstMap& subst) {
-    if (!expr) return nullptr;
+    return substituteExprImpl(expr, subst, 0);
+}
+
+static ast::ExprPtr substituteExprImpl(const ast::Expr* expr, const TypeSubstMap& subst, int depth) {
+    if (!expr || depth > MAX_MONO_DEPTH) return nullptr;
 
     switch (expr->kind) {
         case ExprKind::IntLiteral: {
@@ -303,95 +414,125 @@ ast::ExprPtr Monomorphizer::substituteExpr(const ast::Expr* expr, const TypeSubs
         }
         case ExprKind::Identifier: {
             auto& e = static_cast<const IdentifierExpr&>(*expr);
+            size_t colon = e.name.find("::");
+            if (colon != std::string::npos) {
+                std::string pfx = e.name.substr(0, colon);
+                auto it = subst.find(pfx);
+                if (it != subst.end() && it->second && it->second->kind == TypeNodeKind::Named) {
+                    std::string resolved = static_cast<const NamedTypeNode&>(*it->second).name;
+                    if (!static_cast<const NamedTypeNode&>(*it->second).typeArgs.empty()) {
+                        resolved = mangleTypeNodeImpl(it->second, depth + 1);
+                    }
+                    return std::make_unique<IdentifierExpr>(resolved + e.name.substr(colon), e.loc);
+                }
+            }
             return std::make_unique<IdentifierExpr>(e.name, e.loc);
         }
         case ExprKind::Binary: {
             auto& e = static_cast<const BinaryExpr&>(*expr);
-            auto lhs = substituteExpr(e.lhs.get(), subst);
-            auto rhs = substituteExpr(e.rhs.get(), subst);
+            auto lhs = substituteExprImpl(e.lhs.get(), subst, depth + 1);
+            auto rhs = substituteExprImpl(e.rhs.get(), subst, depth + 1);
             auto res = std::make_unique<BinaryExpr>(e.op, std::move(lhs), std::move(rhs), e.loc);
             res->overloadedMethod = e.overloadedMethod;
             return res;
         }
         case ExprKind::Unary: {
             auto& e = static_cast<const UnaryExpr&>(*expr);
-            auto op = substituteExpr(e.operand.get(), subst);
+            auto op = substituteExprImpl(e.operand.get(), subst, depth + 1);
             auto res = std::make_unique<UnaryExpr>(e.op, std::move(op), e.loc);
             res->overloadedMethod = e.overloadedMethod;
             return res;
         }
         case ExprKind::Assign: {
             auto& e = static_cast<const AssignExpr&>(*expr);
-            auto target = substituteExpr(e.target.get(), subst);
-            auto val = substituteExpr(e.value.get(), subst);
+            auto target = substituteExprImpl(e.target.get(), subst, depth + 1);
+            auto val = substituteExprImpl(e.value.get(), subst, depth + 1);
             return std::make_unique<AssignExpr>(e.op, std::move(target), std::move(val), e.loc);
         }
         case ExprKind::Call: {
             auto& e = static_cast<const CallExpr&>(*expr);
             std::vector<TypePtr> typeArgs;
             for (const auto& ta : e.typeArgs) {
-                typeArgs.push_back(substituteType(ta.get(), subst));
+                typeArgs.push_back(substituteTypeImpl(ta.get(), subst, depth + 1));
             }
             std::vector<ExprPtr> args;
             for (const auto& a : e.args) {
-                args.push_back(substituteExpr(a.get(), subst));
+                args.push_back(substituteExprImpl(a.get(), subst, depth + 1));
             }
             if (e.calleeExpr) {
-                auto callee = substituteExpr(e.calleeExpr.get(), subst);
+                auto callee = substituteExprImpl(e.calleeExpr.get(), subst, depth + 1);
                 auto res = std::make_unique<CallExpr>(std::move(callee), std::move(args), e.loc);
                 res->typeArgs = std::move(typeArgs);
                 return res;
+            }
+            if (typeArgs.empty()) {
+                auto it = subst.find(e.callee);
+                if (it != subst.end() && it->second && it->second->kind == TypeNodeKind::Named) {
+                    const auto& nt = static_cast<const NamedTypeNode&>(*it->second);
+                    std::string resolvedName = nt.typeArgs.empty() ? nt.name : mangleTypeNodeImpl(it->second, depth + 1);
+                    return std::make_unique<ConstructExpr>(resolvedName, std::move(args), e.loc);
+                }
+                size_t colon = e.callee.find("::");
+                if (colon != std::string::npos) {
+                    std::string pfx = e.callee.substr(0, colon);
+                    auto pit = subst.find(pfx);
+                    if (pit != subst.end() && pit->second && pit->second->kind == TypeNodeKind::Named) {
+                        const auto& nt = static_cast<const NamedTypeNode&>(*pit->second);
+                        std::string resolved = nt.typeArgs.empty() ? nt.name : mangleTypeNodeImpl(pit->second, depth + 1);
+                        return std::make_unique<CallExpr>(resolved + e.callee.substr(colon), std::move(typeArgs), std::move(args), e.loc);
+                    }
+                }
             }
             return std::make_unique<CallExpr>(e.callee, std::move(typeArgs), std::move(args), e.loc);
         }
         case ExprKind::MethodCall: {
             auto& e = static_cast<const MethodCallExpr&>(*expr);
-            auto obj = substituteExpr(e.object.get(), subst);
+            auto obj = substituteExprImpl(e.object.get(), subst, depth + 1);
             std::vector<TypePtr> typeArgs;
             for (const auto& ta : e.typeArgs) {
-                typeArgs.push_back(substituteType(ta.get(), subst));
+                typeArgs.push_back(substituteTypeImpl(ta.get(), subst, depth + 1));
             }
             std::vector<ExprPtr> args;
             for (const auto& a : e.args) {
-                args.push_back(substituteExpr(a.get(), subst));
+                args.push_back(substituteExprImpl(a.get(), subst, depth + 1));
             }
             return std::make_unique<MethodCallExpr>(std::move(obj), e.methodName, std::move(typeArgs), std::move(args), e.isArrow, e.loc);
         }
         case ExprKind::Index: {
             auto& e = static_cast<const IndexExpr&>(*expr);
-            auto arr = substituteExpr(e.array.get(), subst);
-            auto idx = substituteExpr(e.index.get(), subst);
+            auto arr = substituteExprImpl(e.array.get(), subst, depth + 1);
+            auto idx = substituteExprImpl(e.index.get(), subst, depth + 1);
             auto res = std::make_unique<IndexExpr>(std::move(arr), std::move(idx), e.loc);
             res->overloadedMethod = e.overloadedMethod;
             return res;
         }
         case ExprKind::Field: {
             auto& e = static_cast<const FieldExpr&>(*expr);
-            auto obj = substituteExpr(e.object.get(), subst);
+            auto obj = substituteExprImpl(e.object.get(), subst, depth + 1);
             return std::make_unique<FieldExpr>(std::move(obj), e.fieldName, e.isArrow, e.loc);
         }
         case ExprKind::Cast: {
             auto& e = static_cast<const CastExpr&>(*expr);
-            auto ty = substituteType(e.targetType.get(), subst);
-            auto op = substituteExpr(e.operand.get(), subst);
+            auto ty = substituteTypeImpl(e.targetType.get(), subst, depth + 1);
+            auto op = substituteExprImpl(e.operand.get(), subst, depth + 1);
             return std::make_unique<CastExpr>(std::move(ty), std::move(op), e.loc);
         }
         case ExprKind::ArrayInit: {
             auto& e = static_cast<const ArrayInitExpr&>(*expr);
             std::vector<ExprPtr> elems;
             for (const auto& el : e.elements) {
-                elems.push_back(substituteExpr(el.get(), subst));
+                elems.push_back(substituteExprImpl(el.get(), subst, depth + 1));
             }
             return std::make_unique<ArrayInitExpr>(std::move(elems), e.loc);
         }
         case ExprKind::CompoundInit: {
             auto& e = static_cast<const CompoundInitExpr&>(*expr);
-            auto ty = substituteType(e.type.get(), subst);
+            auto ty = substituteTypeImpl(e.type.get(), subst, depth + 1);
             std::vector<StructInitField> fields;
             for (const auto& f : e.fields) {
                 fields.push_back(StructInitField{
                     f.fieldName,
-                    substituteExpr(f.value.get(), subst),
+                    substituteExprImpl(f.value.get(), subst, depth + 1),
                     f.loc
                 });
             }
@@ -405,17 +546,17 @@ ast::ExprPtr Monomorphizer::substituteExpr(const ast::Expr* expr, const TypeSubs
             std::string typeName = e.typeName;
             auto it = subst.find(typeName);
             if (it != subst.end() && it->second) {
-                typeName = mangleTypeNode(it->second);
+                typeName = mangleTypeNodeImpl(it->second, depth + 1);
             }
             std::vector<ExprPtr> args;
             for (const auto& a : e.args) {
-                args.push_back(substituteExpr(a.get(), subst));
+                args.push_back(substituteExprImpl(a.get(), subst, depth + 1));
             }
             return std::make_unique<ConstructExpr>(typeName, std::move(args), e.loc);
         }
         case ExprKind::Match: {
             auto& e = static_cast<const MatchExpr&>(*expr);
-            auto matchExpr = substituteExpr(e.expr.get(), subst);
+            auto matchExpr = substituteExprImpl(e.expr.get(), subst, depth + 1);
             std::vector<MatchCase> cases;
             for (const auto& c : e.cases) {
                 MatchCase mc;
@@ -424,13 +565,13 @@ ast::ExprPtr Monomorphizer::substituteExpr(const ast::Expr* expr, const TypeSubs
                 mc.pattern.enumName = c.pattern.enumName;
                 auto it = subst.find(mc.pattern.enumName);
                 if (it != subst.end() && it->second) {
-                    mc.pattern.enumName = mangleTypeNode(it->second);
+                    mc.pattern.enumName = mangleTypeNodeImpl(it->second, depth + 1);
                 }
                 mc.pattern.variantName = c.pattern.variantName;
                 mc.pattern.bindings = c.pattern.bindings;
-                mc.pattern.literalExpr = substituteExpr(c.pattern.literalExpr.get(), subst);
-                mc.guard = substituteExpr(c.guard.get(), subst);
-                mc.body = substituteStmt(c.body.get(), subst);
+                mc.pattern.literalExpr = substituteExprImpl(c.pattern.literalExpr.get(), subst, depth + 1);
+                mc.guard = substituteExprImpl(c.guard.get(), subst, depth + 1);
+                mc.body = substituteStmtImpl(c.body.get(), subst, depth + 1);
                 mc.loc = c.loc;
                 cases.push_back(std::move(mc));
             }
@@ -438,27 +579,27 @@ ast::ExprPtr Monomorphizer::substituteExpr(const ast::Expr* expr, const TypeSubs
         }
         case ExprKind::Try: {
             auto& e = static_cast<const TryExpr&>(*expr);
-            auto op = substituteExpr(e.operand.get(), subst);
+            auto op = substituteExprImpl(e.operand.get(), subst, depth + 1);
             return std::make_unique<TryExpr>(std::move(op), e.loc);
         }
         case ExprKind::Ternary: {
             auto& e = static_cast<const TernaryExpr&>(*expr);
-            auto cond = substituteExpr(e.condition.get(), subst);
-            auto thenE = substituteExpr(e.thenExpr.get(), subst);
-            auto elseE = substituteExpr(e.elseExpr.get(), subst);
+            auto cond = substituteExprImpl(e.condition.get(), subst, depth + 1);
+            auto thenE = substituteExprImpl(e.thenExpr.get(), subst, depth + 1);
+            auto elseE = substituteExprImpl(e.elseExpr.get(), subst, depth + 1);
             return std::make_unique<TernaryExpr>(std::move(cond), std::move(thenE), std::move(elseE), e.loc);
         }
         case ExprKind::Tuple: {
             auto& e = static_cast<const TupleExpr&>(*expr);
             std::vector<ExprPtr> elems;
             for (const auto& el : e.elements) {
-                elems.push_back(substituteExpr(el.get(), subst));
+                elems.push_back(substituteExprImpl(el.get(), subst, depth + 1));
             }
             return std::make_unique<TupleExpr>(std::move(elems), e.loc);
         }
         case ExprKind::TupleIndex: {
             auto& e = static_cast<const TupleIndexExpr&>(*expr);
-            auto tup = substituteExpr(e.tuple.get(), subst);
+            auto tup = substituteExprImpl(e.tuple.get(), subst, depth + 1);
             return std::make_unique<TupleIndexExpr>(std::move(tup), e.index, e.loc);
         }
         case ExprKind::Lambda: {
@@ -470,17 +611,18 @@ ast::ExprPtr Monomorphizer::substituteExpr(const ast::Expr* expr, const TypeSubs
                 sp.isConst = p.isConst;
                 sp.isArray = p.isArray;
                 sp.loc = p.loc;
-                if (p.type) sp.type = substituteType(p.type.get(), subst);
-                if (p.defaultValue) sp.defaultValue = substituteExpr(p.defaultValue.get(), subst);
+                if (p.type) sp.type = substituteTypeImpl(p.type.get(), subst, depth + 1);
+                if (p.arraySize) sp.arraySize = substituteExprImpl(p.arraySize.get(), subst, depth + 1);
+                if (p.defaultValue) sp.defaultValue = substituteExprImpl(p.defaultValue.get(), subst, depth + 1);
                 params.push_back(std::move(sp));
             }
             TypePtr ret = nullptr;
-            if (e.returnType) ret = substituteType(e.returnType.get(), subst);
+            if (e.returnType) ret = substituteTypeImpl(e.returnType.get(), subst, depth + 1);
             ExprPtr exprB = nullptr;
-            if (e.exprBody) exprB = substituteExpr(e.exprBody.get(), subst);
+            if (e.exprBody) exprB = substituteExprImpl(e.exprBody.get(), subst, depth + 1);
             std::unique_ptr<BlockStmt> blkB = nullptr;
             if (e.blockBody) {
-                auto s = substituteStmt(e.blockBody.get(), subst);
+                auto s = substituteStmtImpl(e.blockBody.get(), subst, depth + 1);
                 blkB = std::unique_ptr<BlockStmt>(static_cast<BlockStmt*>(s.release()));
             }
             auto res = std::make_unique<LambdaExpr>(std::move(params), std::move(ret), std::move(exprB), std::move(blkB), e.loc);
@@ -489,13 +631,13 @@ ast::ExprPtr Monomorphizer::substituteExpr(const ast::Expr* expr, const TypeSubs
         }
         case ExprKind::Range: {
             auto& e = static_cast<const RangeExpr&>(*expr);
-            auto s = substituteExpr(e.start.get(), subst);
-            auto end = substituteExpr(e.end.get(), subst);
+            auto s = substituteExprImpl(e.start.get(), subst, depth + 1);
+            auto end = substituteExprImpl(e.end.get(), subst, depth + 1);
             return std::make_unique<RangeExpr>(std::move(s), std::move(end), e.loc);
         }
         case ExprKind::Await: {
             auto& e = static_cast<const AwaitExpr&>(*expr);
-            auto op = substituteExpr(e.operand.get(), subst);
+            auto op = substituteExprImpl(e.operand.get(), subst, depth + 1);
             return std::make_unique<AwaitExpr>(std::move(op), e.loc);
         }
     }
@@ -505,19 +647,23 @@ ast::ExprPtr Monomorphizer::substituteExpr(const ast::Expr* expr, const TypeSubs
 // ── Statement Substitution ─────────────────────────────────────────────────
 
 ast::StmtPtr Monomorphizer::substituteStmt(const ast::Stmt* stmt, const TypeSubstMap& subst) {
-    if (!stmt) return nullptr;
+    return substituteStmtImpl(stmt, subst, 0);
+}
+
+static ast::StmtPtr substituteStmtImpl(const ast::Stmt* stmt, const TypeSubstMap& subst, int depth) {
+    if (!stmt || depth > MAX_MONO_DEPTH) return nullptr;
 
     switch (stmt->kind) {
         case StmtKind::Expr: {
             auto& s = static_cast<const ExprStmt&>(*stmt);
-            auto e = substituteExpr(s.expr.get(), subst);
+            auto e = substituteExprImpl(s.expr.get(), subst, depth + 1);
             return std::make_unique<ExprStmt>(std::move(e), s.loc);
         }
         case StmtKind::VarDecl: {
             auto& s = static_cast<const VarDeclStmt&>(*stmt);
-            auto ty = substituteType(s.type.get(), subst);
-            auto init = substituteExpr(s.initializer.get(), subst);
-            auto arrSz = substituteExpr(s.arraySize.get(), subst);
+            auto ty = substituteTypeImpl(s.type.get(), subst, depth + 1);
+            auto init = substituteExprImpl(s.initializer.get(), subst, depth + 1);
+            auto arrSz = substituteExprImpl(s.arraySize.get(), subst, depth + 1);
             return std::make_unique<VarDeclStmt>(std::move(ty), s.name, std::move(init),
                                                  s.isConst, s.isArray, std::move(arrSz), s.loc);
         }
@@ -525,24 +671,24 @@ ast::StmtPtr Monomorphizer::substituteStmt(const ast::Stmt* stmt, const TypeSubs
             auto& s = static_cast<const BlockStmt&>(*stmt);
             std::vector<StmtPtr> stmts;
             for (const auto& child : s.stmts) {
-                stmts.push_back(substituteStmt(child.get(), subst));
+                stmts.push_back(substituteStmtImpl(child.get(), subst, depth + 1));
             }
             return std::make_unique<BlockStmt>(std::move(stmts), s.loc);
         }
         case StmtKind::If: {
             auto& s = static_cast<const IfStmt&>(*stmt);
-            auto cond = substituteExpr(s.condition.get(), subst);
-            auto thenB = substituteStmt(s.thenBlock.get(), subst);
+            auto cond = substituteExprImpl(s.condition.get(), subst, depth + 1);
+            auto thenB = substituteStmtImpl(s.thenBlock.get(), subst, depth + 1);
             StmtPtr elseB = nullptr;
             if (s.elseBlock) {
-                elseB = substituteStmt(s.elseBlock.get(), subst);
+                elseB = substituteStmtImpl(s.elseBlock.get(), subst, depth + 1);
             }
             return std::make_unique<IfStmt>(std::move(cond), std::move(thenB), std::move(elseB), s.loc);
         }
         case StmtKind::While: {
             auto& s = static_cast<const WhileStmt&>(*stmt);
-            auto cond = substituteExpr(s.condition.get(), subst);
-            auto body = substituteStmt(s.body.get(), subst);
+            auto cond = substituteExprImpl(s.condition.get(), subst, depth + 1);
+            auto body = substituteStmtImpl(s.body.get(), subst, depth + 1);
             auto res = std::make_unique<WhileStmt>(std::move(cond), std::move(body), s.loc, s.unrollCount);
             res->vectorizeWidth = s.vectorizeWidth;
             res->interleaveCount = s.interleaveCount;
@@ -551,10 +697,10 @@ ast::StmtPtr Monomorphizer::substituteStmt(const ast::Stmt* stmt, const TypeSubs
         }
         case StmtKind::For: {
             auto& s = static_cast<const ForStmt&>(*stmt);
-            auto init = substituteStmt(s.init.get(), subst);
-            auto cond = substituteExpr(s.condition.get(), subst);
-            auto inc = substituteExpr(s.increment.get(), subst);
-            auto body = substituteStmt(s.body.get(), subst);
+            auto init = substituteStmtImpl(s.init.get(), subst, depth + 1);
+            auto cond = substituteExprImpl(s.condition.get(), subst, depth + 1);
+            auto inc = substituteExprImpl(s.increment.get(), subst, depth + 1);
+            auto body = substituteStmtImpl(s.body.get(), subst, depth + 1);
             auto res = std::make_unique<ForStmt>(std::move(init), std::move(cond), std::move(inc), std::move(body), s.loc, s.unrollCount);
             res->vectorizeWidth = s.vectorizeWidth;
             res->interleaveCount = s.interleaveCount;
@@ -563,7 +709,7 @@ ast::StmtPtr Monomorphizer::substituteStmt(const ast::Stmt* stmt, const TypeSubs
         }
         case StmtKind::Return: {
             auto& s = static_cast<const ReturnStmt&>(*stmt);
-            auto val = substituteExpr(s.value.get(), subst);
+            auto val = substituteExprImpl(s.value.get(), subst, depth + 1);
             return std::make_unique<ReturnStmt>(std::move(val), s.loc);
         }
         case StmtKind::Break:
@@ -572,13 +718,13 @@ ast::StmtPtr Monomorphizer::substituteStmt(const ast::Stmt* stmt, const TypeSubs
             return std::make_unique<ContinueStmt>(stmt->loc);
         case StmtKind::Region: {
             auto& s = static_cast<const RegionStmt&>(*stmt);
-            auto cap = substituteExpr(s.capacityExpr.get(), subst);
-            auto body = std::unique_ptr<BlockStmt>(static_cast<BlockStmt*>(substituteStmt(s.body.get(), subst).release()));
+            auto cap = substituteExprImpl(s.capacityExpr.get(), subst, depth + 1);
+            auto body = std::unique_ptr<BlockStmt>(static_cast<BlockStmt*>(substituteStmtImpl(s.body.get(), subst, depth + 1).release()));
             return std::make_unique<RegionStmt>(s.name, std::move(cap), std::move(body), s.loc);
         }
         case StmtKind::Match: {
             auto& s = static_cast<const MatchStmt&>(*stmt);
-            auto matchExpr = substituteExpr(s.expr.get(), subst);
+            auto matchExpr = substituteExprImpl(s.expr.get(), subst, depth + 1);
             std::vector<MatchCase> cases;
             for (const auto& c : s.cases) {
                 MatchCase mc;
@@ -587,13 +733,13 @@ ast::StmtPtr Monomorphizer::substituteStmt(const ast::Stmt* stmt, const TypeSubs
                 mc.pattern.enumName = c.pattern.enumName;
                 auto it = subst.find(mc.pattern.enumName);
                 if (it != subst.end() && it->second) {
-                    mc.pattern.enumName = mangleTypeNode(it->second);
+                    mc.pattern.enumName = mangleTypeNodeImpl(it->second, depth + 1);
                 }
                 mc.pattern.variantName = c.pattern.variantName;
                 mc.pattern.bindings = c.pattern.bindings;
-                mc.pattern.literalExpr = substituteExpr(c.pattern.literalExpr.get(), subst);
-                mc.guard = substituteExpr(c.guard.get(), subst);
-                mc.body = substituteStmt(c.body.get(), subst);
+                mc.pattern.literalExpr = substituteExprImpl(c.pattern.literalExpr.get(), subst, depth + 1);
+                mc.guard = substituteExprImpl(c.guard.get(), subst, depth + 1);
+                mc.body = substituteStmtImpl(c.body.get(), subst, depth + 1);
                 mc.loc = c.loc;
                 cases.push_back(std::move(mc));
             }
@@ -601,11 +747,11 @@ ast::StmtPtr Monomorphizer::substituteStmt(const ast::Stmt* stmt, const TypeSubs
         }
         case StmtKind::ParallelFor: {
             auto& s = static_cast<const ParallelForStmt&>(*stmt);
-            auto init = substituteStmt(s.init.get(), subst);
-            auto cond = substituteExpr(s.condition.get(), subst);
-            auto inc = substituteExpr(s.increment.get(), subst);
-            auto body = substituteStmt(s.body.get(), subst);
-            auto grain = substituteExpr(s.grainSize.get(), subst);
+            auto init = substituteStmtImpl(s.init.get(), subst, depth + 1);
+            auto cond = substituteExprImpl(s.condition.get(), subst, depth + 1);
+            auto inc = substituteExprImpl(s.increment.get(), subst, depth + 1);
+            auto body = substituteStmtImpl(s.body.get(), subst, depth + 1);
+            auto grain = substituteExprImpl(s.grainSize.get(), subst, depth + 1);
             std::vector<ReductionClause> reds;
             for (const auto& r : s.reductions) {
                 reds.push_back(ReductionClause{r.op, r.varName, r.loc});
@@ -621,12 +767,12 @@ ast::StmtPtr Monomorphizer::substituteStmt(const ast::Stmt* stmt, const TypeSubs
         }
         case StmtKind::TaskScope: {
             auto& s = static_cast<const TaskScopeStmt&>(*stmt);
-            auto body = std::unique_ptr<BlockStmt>(static_cast<BlockStmt*>(substituteStmt(s.body.get(), subst).release()));
+            auto body = std::unique_ptr<BlockStmt>(static_cast<BlockStmt*>(substituteStmtImpl(s.body.get(), subst, depth + 1).release()));
             return std::make_unique<TaskScopeStmt>(std::move(body), s.loc);
         }
         case StmtKind::Spawn: {
             auto& s = static_cast<const SpawnStmt&>(*stmt);
-            auto body = substituteStmt(s.body.get(), subst);
+            auto body = substituteStmtImpl(s.body.get(), subst, depth + 1);
             return std::make_unique<SpawnStmt>(std::move(body), s.loc);
         }
         case StmtKind::Select: {
@@ -635,15 +781,15 @@ ast::StmtPtr Monomorphizer::substituteStmt(const ast::Stmt* stmt, const TypeSubs
             for (const auto& sc : s.cases) {
                 SelectCase nc;
                 nc.loc = sc.loc;
-                if (sc.condition) nc.condition = substituteExpr(sc.condition.get(), subst);
+                if (sc.condition) nc.condition = substituteExprImpl(sc.condition.get(), subst, depth + 1);
                 for (const auto& b : sc.body) {
-                    nc.body.push_back(substituteStmt(b.get(), subst));
+                    nc.body.push_back(substituteStmtImpl(b.get(), subst, depth + 1));
                 }
                 newCases.push_back(std::move(nc));
             }
             std::vector<StmtPtr> newDef;
             for (const auto& b : s.defaultBody) {
-                newDef.push_back(substituteStmt(b.get(), subst));
+                newDef.push_back(substituteStmtImpl(b.get(), subst, depth + 1));
             }
             return std::make_unique<SelectStmt>(std::move(newCases), std::move(newDef), s.hasDefault, s.loc);
         }
@@ -651,20 +797,20 @@ ast::StmtPtr Monomorphizer::substituteStmt(const ast::Stmt* stmt, const TypeSubs
             auto& s = static_cast<const DestructureVarDeclStmt&>(*stmt);
             std::vector<TypePtr> newTypes;
             for (const auto& t : s.types) {
-                newTypes.push_back(substituteType(t.get(), subst));
+                newTypes.push_back(substituteTypeImpl(t.get(), subst, depth + 1));
             }
-            auto init = substituteExpr(s.initializer.get(), subst);
+            auto init = substituteExprImpl(s.initializer.get(), subst, depth + 1);
             return std::make_unique<DestructureVarDeclStmt>(std::move(newTypes), s.names, std::move(init), s.isConst, s.loc);
         }
         case StmtKind::Switch: {
             auto& s = static_cast<const SwitchStmt&>(*stmt);
-            auto cond = substituteExpr(s.condition.get(), subst);
+            auto cond = substituteExprImpl(s.condition.get(), subst, depth + 1);
             std::vector<CaseClause> newCases;
             for (const auto& c : s.cases) {
                 CaseClause nc;
-                if (c.value) nc.value = substituteExpr(c.value.get(), subst);
+                if (c.value) nc.value = substituteExprImpl(c.value.get(), subst, depth + 1);
                 for (const auto& b : c.body) {
-                    nc.body.push_back(substituteStmt(b.get(), subst));
+                    nc.body.push_back(substituteStmtImpl(b.get(), subst, depth + 1));
                 }
                 newCases.push_back(std::move(nc));
             }
