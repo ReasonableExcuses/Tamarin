@@ -6,6 +6,7 @@ int main() {
     rl::InitWindow(640, 480, "Tamarin Raylib 3D Demo");
 
     if (!rl::IsWindowReady()) {
+        print("Error: Window failed to initialize!\n");
         return 1;
     }
 

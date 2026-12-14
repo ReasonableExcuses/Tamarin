@@ -779,9 +779,11 @@ int main() { return add(20, 22); }
                 "WGL: The driver does not appear to support OpenGL",
                 "Error: 65542",
                 "NSGL: Failed to find a suitable pixel format",
+                "COCOA: Failed",
                 "Error: 65545",
                 "Failed to find a suitable pixel format",
                 "Failed to initialize Window",
+                "Error: Window failed to initialize!",
                 "Failed to initialize platform",
             ])
 
@@ -870,7 +872,9 @@ int main() { return add(20, 22); }
             cmd = [str(self.tamarin_bin), "run", str(sdl_gpu_demo)] + sdl3_link_args
             try:
                 res = run_proc(cmd)
-                if (res.returncode == 0) and ("SDL_GPU demo completed successfully!" in res.stdout):
+                if "Skipping GPU render pass gracefully." in res.stdout:
+                    self.skip(suite_name, "Modern Multi-Backend SDL_GPU Pipeline Demo", "Host lacks GPU backend in headless VM")
+                elif (res.returncode == 0) and ("SDL_GPU demo completed successfully!" in res.stdout):
                     self.record(suite_name, "Modern Multi-Backend SDL_GPU Pipeline Demo", True, "Exit code 0, command buffer & render pass submitted")
                 elif is_headless_vm_sdl_error(res.stdout):
                     self.skip(suite_name, "Modern Multi-Backend SDL_GPU Pipeline Demo", "Host lacks video/GPU subsystem in cloud VM")

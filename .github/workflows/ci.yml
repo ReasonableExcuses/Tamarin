@@ -60,10 +60,12 @@ jobs:
         run: |
           brew install llvm ninja raylib sdl3
           LLVM_PREFIX="$(brew --prefix llvm)"
+          SDK_PATH="$(xcrun --show-sdk-path)"
           echo "LLVM_DIR=$LLVM_PREFIX/lib/cmake/llvm" >> "$GITHUB_ENV"
+          echo "SDKROOT=$SDK_PATH" >> "$GITHUB_ENV"
           echo "$LLVM_PREFIX/bin" >> "$GITHUB_PATH"
-          echo "CC=$LLVM_PREFIX/bin/clang" >> "$GITHUB_ENV"
-          echo "CXX=$LLVM_PREFIX/bin/clang++" >> "$GITHUB_ENV"
+          echo "CC=/usr/bin/clang" >> "$GITHUB_ENV"
+          echo "CXX=/usr/bin/clang++" >> "$GITHUB_ENV"
           echo "TAMARIN_CLANG=$LLVM_PREFIX/bin/clang" >> "$GITHUB_ENV"
 
       - name: Install dependencies (Windows)

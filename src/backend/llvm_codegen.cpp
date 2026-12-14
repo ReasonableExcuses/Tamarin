@@ -5457,7 +5457,12 @@ void LLVMCodeGen::appendNativeLinkArgs(std::vector<std::string>& args) const {
     }
     for (const auto& lib : linkLibs_) {
         if (lib.empty()) continue;
-        if (lib.starts_with("-l") || lib.starts_with("-framework") ||
+        if (lib.starts_with("-framework")) {
+            auto parts = tamarin::target::splitCommandLine(lib);
+            for (auto& part : parts) {
+                args.push_back(std::move(part));
+            }
+        } else if (lib.starts_with("-l") ||
             lib.ends_with(".lib") || lib.ends_with(".a") || lib.ends_with(".so") ||
             lib.ends_with(".dylib") || lib.ends_with(".dll") ||
             lib.find('/') != std::string::npos || lib.find('\\') != std::string::npos) {
@@ -5527,10 +5532,39 @@ std::string LLVMCodeGen::formatNativeLinkFlags() const {
     return nativeLinkFlags;
 }
 
+static void appendMacOSSysrootIfNeeded(std::vector<std::string>& args, const target::TargetTriple& triple) {
+#ifdef __APPLE__
+    if (!triple.isMacOS() || target::TargetTriple::getHost().os() != target::OS::Darwin) {
+        return;
+    }
+    const char* sdkEnv = std::getenv("SDKROOT");
+    if (sdkEnv && *sdkEnv) {
+        return;
+    }
+    static std::string cachedSdk = []() -> std::string {
+        int code = -1;
+        std::string out = tamarin::target::runProcessWithCapture({"xcrun", "--show-sdk-path"}, code);
+        if (code != 0) return "";
+        while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' ')) {
+            out.pop_back();
+        }
+        return out;
+    }();
+    if (!cachedSdk.empty()) {
+        args.push_back("-isysroot");
+        args.push_back(cachedSdk);
+    }
+#else
+    (void)args;
+    (void)triple;
+#endif
+}
+
 bool LLVMCodeGen::compileToExecutable(const std::filesystem::path& llPath,
                                       const std::filesystem::path& exePath,
                                       int optLevel) {
     auto args = buildBaseClangArgs(optLevel);
+    appendMacOSSysrootIfNeeded(args, targetTriple_);
     if (targetTriple_.isWindows()) {
         args.push_back("-fuse-ld=lld");
         if (crtLinkage_ == CrtLinkage::Static) {
@@ -5592,6 +5626,7 @@ bool LLVMCodeGen::compileToSharedLibrary(const std::filesystem::path& llPath,
                                          const std::filesystem::path& dylibPath,
                                          int optLevel) {
     auto args = buildBaseClangArgs(optLevel);
+    appendMacOSSysrootIfNeeded(args, targetTriple_);
     if (targetTriple_.isWindows()) {
         args.push_back("-fuse-ld=lld");
         if (crtLinkage_ == CrtLinkage::Static) {

@@ -7435,9 +7435,13 @@ TAMARIN_TEST(CodeGen, RuntimeTestsForVecTypesAndPhiSwitchCases_BE32_BE34_P4) {
     {
         backend::LLVMCodeGen pathCg(mod, diag);
         pathCg.setLinkDirectories({"C:\\Program Files\\MyLib\\"});
+        pathCg.setLinkLibraries({"-framework OpenGL", "raylib"});
         std::string flags = pathCg.formatNativeLinkFlags();
         auto split = target::splitCommandLine(flags);
         EXPECT_TRUE(!split.empty());
+        EXPECT_TRUE(std::find(split.begin(), split.end(), "-framework") != split.end());
+        EXPECT_TRUE(std::find(split.begin(), split.end(), "OpenGL") != split.end());
+        EXPECT_TRUE(std::find(split.begin(), split.end(), "-lraylib") != split.end());
     }
 
     // Test VecExtract/VecInsert with i64 index & <4 x i16> VecReduceAdd (BE-32)

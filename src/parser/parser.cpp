@@ -7,7 +7,6 @@
 #include <charconv>
 #include <limits>
 #include <stdexcept>
-#include <format>
 
 namespace tamarin::parser {
 
