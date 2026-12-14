@@ -3,6 +3,8 @@
 // ============================================================================
 
 #include "bindgen/tamarin_emitter.h"
+#include <cctype>
+#include <climits>
 #include <iomanip>
 
 namespace tamarin::bindgen {
@@ -17,16 +19,86 @@ std::string TamarinEmitter::transformName(const std::string& name) const {
     return name;
 }
 
-std::string TamarinEmitter::transformType(const std::string& type) const {
-    if (options_.stripPrefix.empty()) return type;
-    // If type has prefix, replace it
-    if (type.starts_with(options_.stripPrefix)) {
-        return type.substr(options_.stripPrefix.size());
+std::string TamarinEmitter::transformType(
+    const std::string& type,
+    const std::unordered_map<std::string, std::string>& nonSeqEnums) const {
+    // Preserve trailing /* ... */ comment (e.g. function pointer signature comment)
+    std::string mainType = type;
+    std::string commentSuffix;
+    size_t commentPos = type.find(" /*");
+    if (commentPos != std::string::npos) {
+        mainType = type.substr(0, commentPos);
+        commentSuffix = type.substr(commentPos);
     }
-    if (type.starts_with("*" + options_.stripPrefix)) {
-        return "*" + type.substr(1 + options_.stripPrefix.size());
+
+    if (mainType.starts_with("(")) {
+        size_t closeParen = mainType.find(")[");
+        if (closeParen != std::string::npos) {
+            std::string inner = mainType.substr(1, closeParen - 1);
+            std::string arraySuffix = mainType.substr(closeParen + 1);
+            return "(" + transformType(inner, nonSeqEnums) + ")" + arraySuffix + commentSuffix;
+        }
     }
-    return type;
+
+    // Parse leading pointer/const qualifiers: e.g. "*", "**", "*const ", "*const *const "
+    size_t pos = 0;
+    while (pos < mainType.size()) {
+        if (mainType[pos] == '*' || std::isspace(static_cast<unsigned char>(mainType[pos]))) {
+            ++pos;
+        } else if (mainType.compare(pos, 6, "const ") == 0) {
+            pos += 6;
+        } else {
+            break;
+        }
+    }
+
+    std::string prefixQuals = mainType.substr(0, pos);
+    std::string rest = mainType.substr(pos);
+
+    // Split trailing array dimensions: e.g. "[4]", "[4][4]"
+    size_t bracketPos = rest.find('[');
+    std::string baseName = (bracketPos != std::string::npos) ? rest.substr(0, bracketPos) : rest;
+    std::string arraySuffix = (bracketPos != std::string::npos) ? rest.substr(bracketPos) : "";
+
+    // Trim any trailing spaces from baseName
+    while (!baseName.empty() && std::isspace(static_cast<unsigned char>(baseName.back()))) {
+        baseName.pop_back();
+    }
+
+    if (!baseName.empty()) {
+        auto nseIt = nonSeqEnums.find(baseName);
+        if (nseIt != nonSeqEnums.end()) {
+            baseName = nseIt->second;
+        } else {
+            auto impIt = options_.importedTypeQualifiers.find(baseName);
+            if (impIt != options_.importedTypeQualifiers.end()) {
+                baseName = impIt->second + "::" + transformName(baseName);
+            } else {
+                baseName = transformName(baseName);
+                auto impStrippedIt = options_.importedTypeQualifiers.find(baseName);
+                if (impStrippedIt != options_.importedTypeQualifiers.end()) {
+                    baseName = impStrippedIt->second + "::" + baseName;
+                }
+            }
+        }
+    }
+
+    return prefixQuals + baseName + arraySuffix + commentSuffix;
+}
+
+static std::string alignedUnionRawDecl(int64_t sizeInBytes, int64_t alignInBytes) {
+    int64_t sz = sizeInBytes > 0 ? sizeInBytes : 8;
+    int64_t align = alignInBytes > 0 ? alignInBytes : 1;
+    if (align >= 8 && sz >= 8 && (sz % 8) == 0) {
+        return "u64[" + std::to_string(sz / 8) + "] _raw";
+    }
+    if (align >= 4 && sz >= 4 && (sz % 4) == 0) {
+        return "u32[" + std::to_string(sz / 4) + "] _raw";
+    }
+    if (align >= 2 && sz >= 2 && (sz % 2) == 0) {
+        return "u16[" + std::to_string(sz / 2) + "] _raw";
+    }
+    return "u8[" + std::to_string(sz) + "] _raw";
 }
 
 void TamarinEmitter::emit(const CHeaderModel& model, std::ostream& out) const {
@@ -39,110 +111,206 @@ void TamarinEmitter::emit(const CHeaderModel& model, std::ostream& out) const {
         out << "// Module: " << options_.moduleName << "\n\n";
     }
 
-    bool isPub = options_.emitPublic || !options_.moduleName.empty();
-    std::string pub = isPub ? "public " : "";
-
-    // 1. Constants & Macros
-    if (!model.constants.empty()) {
-        out << "// ── Constants & Preprocessor Macros ────────────────────────────────────────\n";
-        for (const auto& c : model.constants) {
-            std::string tName = transformName(c.name);
-            if (c.type == "string") {
-                out << pub << "const u8[] " << tName << " = " << c.value << ";\n";
-            } else if (c.type == "float") {
-                out << pub << "const float " << tName << " = " << c.value << ";\n";
-            } else if (c.type == "char") {
-                out << pub << "const u8 " << tName << " = " << c.value << ";\n";
-            } else if (c.type == "i64") {
-                out << pub << "const i64 " << tName << " = " << c.value << ";\n";
-            } else {
-                out << pub << "const int " << tName << " = " << c.value << ";\n";
+    if (!options_.imports.empty()) {
+        for (const auto& [modPath, alias] : options_.imports) {
+            out << "import " << modPath;
+            if (!alias.empty()) {
+                out << " as " << alias;
             }
+            out << ";\n";
         }
         out << "\n";
     }
 
-    // 2. Enumerations
-    if (!model.enums.empty()) {
-        out << "// ── Enumerations ──────────────────────────────────────────────────────────\n";
-        for (const auto& en : model.enums) {
-            std::string eName = transformName(en.name);
-            bool isSequential = !eName.empty();
-            for (size_t i = 0; i < en.constants.size(); ++i) {
-                if (en.constants[i].value != static_cast<int64_t>(i)) {
-                    isSequential = false;
-                    break;
-                }
-            }
-            if (isSequential) {
-                out << pub << "enum " << eName << " {\n";
-                for (size_t i = 0; i < en.constants.size(); ++i) {
-                    out << "    " << transformName(en.constants[i].name);
-                    if (i + 1 < en.constants.size()) out << ",";
-                    out << "\n";
-                }
-                out << "}\n\n";
-            } else if (!eName.empty()) {
-                out << "// enum " << eName << "\n";
-            }
-            for (const auto& c : en.constants) {
-                out << pub << "const int " << transformName(c.name) << " = " << c.value << ";\n";
-            }
-            out << "\n";
+    // Build lookup of non-sequential enums so any lingering enum type reference maps cleanly
+    std::unordered_map<std::string, std::string> nonSeqEnums;
+    for (const auto& en : model.enums) {
+        if (!en.name.empty() && !en.isSequential()) {
+            nonSeqEnums[en.name] = en.underlyingType.empty() ? "int" : en.underlyingType;
         }
+    }
+
+    bool isPub = options_.emitPublic || !options_.moduleName.empty();
+    std::string pub = isPub ? "public " : "";
+
+    // 1. Constants & Macros
+    bool hasEmittedConsts = false;
+    for (const auto& c : model.constants) {
+        std::string tName = transformName(c.name);
+        if (options_.excludedSymbols.contains(c.name) || options_.excludedSymbols.contains(tName)) {
+            continue;
+        }
+        if (!hasEmittedConsts) {
+            out << "// ── Constants & Preprocessor Macros ────────────────────────────────────────\n";
+            hasEmittedConsts = true;
+        }
+        if (c.type == "string") {
+            out << pub << "const u8[] " << tName << " = " << c.value << ";\n";
+        } else if (c.type == "double") {
+            out << pub << "const double " << tName << " = " << c.value << ";\n";
+        } else if (c.type == "float") {
+            out << pub << "const float " << tName << " = " << c.value << ";\n";
+        } else if (c.type == "char") {
+            out << pub << "const u8 " << tName << " = " << c.value << ";\n";
+        } else if (c.type == "u64") {
+            out << pub << "const u64 " << tName << " = " << c.value << ";\n";
+        } else if (c.type == "i64") {
+            out << pub << "const i64 " << tName << " = " << c.value << ";\n";
+        } else if (c.type == "u32") {
+            out << pub << "const u32 " << tName << " = " << c.value << ";\n";
+        } else if (c.type == "usize") {
+            out << pub << "const usize " << tName << " = " << c.value << ";\n";
+        } else {
+            out << pub << "const int " << tName << " = " << c.value << ";\n";
+        }
+    }
+    if (hasEmittedConsts) {
+        out << "\n";
+    }
+
+    // 2. Enumerations
+    bool hasEmittedEnums = false;
+    for (const auto& en : model.enums) {
+        std::string eName = transformName(en.name);
+        if (!eName.empty() &&
+            (options_.excludedSymbols.contains(en.name) || options_.excludedSymbols.contains(eName))) {
+            continue;
+        }
+        if (!hasEmittedEnums) {
+            out << "// ── Enumerations ──────────────────────────────────────────────────────────\n";
+            hasEmittedEnums = true;
+        }
+        bool isSequential = en.isSequential();
+        if (isSequential) {
+            out << pub << "enum " << eName << " {\n";
+            for (size_t i = 0; i < en.constants.size(); ++i) {
+                out << "    " << transformName(en.constants[i].name);
+                if (i + 1 < en.constants.size()) out << ",";
+                out << "\n";
+            }
+            out << "}\n\n";
+        } else if (!eName.empty()) {
+            out << "// enum " << eName << " (underlying: "
+                << (en.underlyingType.empty() ? "int" : en.underlyingType) << ")\n";
+        }
+        for (const auto& c : en.constants) {
+            std::string cName = transformName(c.name);
+            if (options_.excludedSymbols.contains(c.name) || options_.excludedSymbols.contains(cName)) {
+                continue;
+            }
+            std::string cTy = "int";
+            if (c.value < INT32_MIN || c.value > INT32_MAX) {
+                if (en.underlyingType == "u32" && c.value >= 0 && c.value <= UINT32_MAX) {
+                    cTy = "u32";
+                } else {
+                    cTy = "i64";
+                }
+            }
+            out << pub << "const " << cTy << " " << cName << " = " << c.value << ";\n";
+        }
+        out << "\n";
     }
 
     // 3. Structures and Unions
-    if (!model.structs.empty()) {
-        out << "// ── C-Compatible Structures ───────────────────────────────────────────────\n";
-        for (const auto& st : model.structs) {
-            std::string sName = transformName(st.name);
-            if (st.isUnion) {
-                out << "// C union: " << st.name << " (size: " << st.sizeInBytes << " bytes)\n";
-                out << "@c_layout\n";
-                out << pub << "struct " << sName << " {\n";
-                int64_t sz = st.sizeInBytes > 0 ? st.sizeInBytes : 8;
-                out << "    u8[" << sz << "] _raw;\n";
-                out << "};\n\n";
-                continue;
-            }
-
+    bool hasEmittedStructs = false;
+    for (const auto& st : model.structs) {
+        std::string sName = transformName(st.name);
+        if (sName.empty() ||
+            options_.excludedSymbols.contains(st.name) || options_.excludedSymbols.contains(sName)) {
+            continue;
+        }
+        if (!hasEmittedStructs) {
+            out << "// ── C-Compatible Structures ───────────────────────────────────────────────\n";
+            hasEmittedStructs = true;
+        }
+        if (st.isUnion) {
+            int64_t sz = st.sizeInBytes > 0 ? st.sizeInBytes : 8;
+            int64_t align = st.alignInBytes > 0 ? st.alignInBytes : 1;
+            out << "// C union: " << st.name << " (size: " << sz << " bytes, align: " << align << ")\n";
             out << "@c_layout\n";
             out << pub << "struct " << sName << " {\n";
-            if (st.fields.empty()) {
-                int64_t sz = st.sizeInBytes > 0 ? st.sizeInBytes : 1;
-                out << "    u8[" << sz << "] _opaque;\n";
-            } else {
-                for (const auto& f : st.fields) {
-                    out << "    " << transformType(f.type.tamarinType) << " " << f.name << ";";
-                    if (f.bitWidth >= 0) {
-                        out << " // bitfield: " << f.bitWidth << " bits";
-                    }
-                    out << "\n";
+            bool exposedKeyField = false;
+            if (!st.fields.empty() && st.fields[0].offsetInBits == 0 && st.fields[0].bitWidth < 0) {
+                const auto& f0 = st.fields[0];
+                std::string f0Ty = transformType(f0.type.tamarinType, nonSeqEnums);
+                bool is32 = (f0Ty == "u32" || f0Ty == "i32" || f0Ty == "int" || f0Ty == "float");
+                bool is64 = (f0Ty == "u64" || f0Ty == "i64" || f0Ty == "double");
+                if (is32 && sz > 8 && align >= 8 && (sz % 8) == 0) {
+                    out << "    " << f0Ty << " " << f0.name << ";\n";
+                    out << "    u32 _pad;\n";
+                    out << "    u64[" << ((sz - 8) / 8) << "] _raw;\n";
+                    exposedKeyField = true;
+                } else if (is32 && sz >= 8 && align == 4 && (sz % 4) == 0) {
+                    out << "    " << f0Ty << " " << f0.name << ";\n";
+                    out << "    u32[" << ((sz - 4) / 4) << "] _raw;\n";
+                    exposedKeyField = true;
+                } else if (is64 && sz >= 16 && align >= 8 && (sz % 8) == 0) {
+                    out << "    " << f0Ty << " " << f0.name << ";\n";
+                    out << "    u64[" << ((sz - 8) / 8) << "] _raw;\n";
+                    exposedKeyField = true;
                 }
             }
+            if (!exposedKeyField) {
+                out << "    " << alignedUnionRawDecl(sz, align) << ";\n";
+            }
             out << "};\n\n";
+            continue;
         }
+
+        out << "@c_layout\n";
+        out << pub << "struct " << sName << " {\n";
+        bool emittedAnyField = false;
+        for (const auto& f : st.fields) {
+            if (f.type.isIncompleteArray) {
+                if (options_.emitComments) {
+                    out << "    // flexible array member omitted: " << f.name << "[]\n";
+                }
+                continue;
+            }
+            emittedAnyField = true;
+            out << "    " << transformType(f.type.tamarinType, nonSeqEnums) << " " << f.name << ";";
+            if (!f.comment.empty()) {
+                out << " // " << f.comment;
+            } else if (f.bitWidth >= 0) {
+                out << " // bitfield: " << f.bitWidth << " bits";
+            }
+            out << "\n";
+        }
+        if (!emittedAnyField) {
+            int64_t sz = st.sizeInBytes > 0 ? st.sizeInBytes : 1;
+            out << "    u8[" << sz << "] _opaque;\n";
+        }
+        out << "};\n\n";
     }
 
     // 4. Function Prototypes (extern "C")
-    if (!model.functions.empty()) {
-        out << "// ── C Foreign Function Declarations ───────────────────────────────────────\n";
-        out << "extern \"C\" {\n";
-        for (const auto& fn : model.functions) {
-            std::string fName = fn.name; // Keep C linkage name intact for symbol resolution
-            std::string retType = transformType(fn.returnType.tamarinType);
-            out << "    " << pub << retType << " " << fName << "(";
-            if (fn.params.empty()) {
-                // In Tamarin, f() is empty parameter list
-            } else {
-                for (size_t i = 0; i < fn.params.size(); ++i) {
-                    if (i > 0) out << ", ";
-                    out << transformType(fn.params[i].type.tamarinType) << " " << fn.params[i].name;
-                }
-            }
-            out << ");\n";
+    bool hasEmittedFns = false;
+    for (const auto& fn : model.functions) {
+        if (options_.excludedSymbols.contains(fn.name)) {
+            continue;
         }
+        if (!hasEmittedFns) {
+            out << "// ── C Foreign Function Declarations ───────────────────────────────────────\n";
+            out << "extern \"C\" {\n";
+            hasEmittedFns = true;
+        }
+        std::string fName = fn.name; // Keep C linkage name intact for symbol resolution
+        std::string retType = transformType(fn.returnType.tamarinType, nonSeqEnums);
+        out << "    " << pub << retType << " " << fName << "(";
+        for (size_t i = 0; i < fn.params.size(); ++i) {
+            if (i > 0) out << ", ";
+            out << transformType(fn.params[i].type.tamarinType, nonSeqEnums) << " " << fn.params[i].name;
+        }
+        if (fn.isVariadic && options_.emitVariadic) {
+            out << (fn.params.empty() ? "..." : ", ...");
+        }
+        out << ");";
+        if (fn.isVariadic && !options_.emitVariadic && options_.emitComments) {
+            out << " // variadic (...)";
+        }
+        out << "\n";
+    }
+    if (hasEmittedFns) {
         out << "}\n";
     }
 }

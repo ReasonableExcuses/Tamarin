@@ -9,25 +9,85 @@
 #include <iostream>
 #include <fstream>
 #include <filesystem>
+#include <regex>
 #include <string_view>
 
 namespace tamarin::bindgen {
+
+namespace {
+
+void loadExcludesFromFile(const std::string& path,
+                          const std::string& importAlias,
+                          EmitterOptions& emitOpts) {
+    std::ifstream in(path);
+    if (!in) {
+        std::cerr << "tamarin-bindgen: warning: cannot open exclude file: " << path << "\n";
+        return;
+    }
+
+    static const std::regex constRe(R"(^\s*(?:public\s+)?const\s+\S+\s+([A-Za-z_][A-Za-z0-9_]*)\s*=)");
+    static const std::regex structEnumRe(R"(^\s*(?:public\s+)?(struct|enum)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{)");
+    static const std::regex fnRe(R"(^\s*(?:public\s+)?(?:[*A-Za-z_][*A-Za-z0-9_\[\]:\s]*?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\()");
+
+    bool inExtern = false;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.find("extern \"C\"") != std::string::npos) {
+            inExtern = true;
+            continue;
+        }
+        if (inExtern && !line.empty() && line[0] == '}') {
+            inExtern = false;
+            continue;
+        }
+
+        std::smatch m;
+        if (std::regex_search(line, m, constRe)) {
+            emitOpts.excludedSymbols.insert(m[1].str());
+        } else if (std::regex_search(line, m, structEnumRe)) {
+            std::string sym = m[2].str();
+            emitOpts.excludedSymbols.insert(sym);
+            if (!importAlias.empty()) {
+                emitOpts.importedTypeQualifiers[sym] = importAlias;
+            }
+        } else if (inExtern && std::regex_search(line, m, fnRe)) {
+            emitOpts.excludedSymbols.insert(m[1].str());
+        }
+    }
+}
+
+std::pair<std::string, std::string> parseImportSpec(const std::string& spec) {
+    auto eq = spec.find('=');
+    if (eq != std::string::npos) {
+        return {spec.substr(0, eq), spec.substr(eq + 1)};
+    }
+    auto dot = spec.rfind('.');
+    std::string alias = (dot != std::string::npos) ? spec.substr(dot + 1) : spec;
+    return {spec, alias};
+}
+
+} // namespace
 
 static void printHelp() {
     std::cout << "Usage: tamarin-bindgen [options] <header.h>\n"
               << "       tamarin bindgen [options] <header.h>\n\n"
               << "Automatic C/C++ FFI binding generator for the Tamarin programming language.\n\n"
               << "Options:\n"
-              << "  -o, --output <file>      Output Tamarin file (default: <header>.tmn)\n"
-              << "  -I, --include <dir>      Add directory to C include search path\n"
-              << "  -D, --define <macro>     Predefine preprocessor macro\n"
-              << "  --module <name>          Emit 'module <name>;' declaration\n"
-              << "  --prefix <prefix>        Only bind symbols starting with <prefix>\n"
-              << "  --strip-prefix <prefix>  Strip <prefix> from generated symbol names\n"
-              << "  --public                 Emit 'public' visibility modifier on all declarations\n"
-              << "  --all-headers            Include declarations from all headers, not just target\n"
-              << "  -v, --version            Display version information\n"
-              << "  -h, --help               Display this help message\n";
+              << "  -o, --output <file>         Output Tamarin file (default: <header>.tmn)\n"
+              << "  -I, --include <dir>         Add directory to C include search path\n"
+              << "  -D, --define <macro>        Predefine preprocessor macro\n"
+              << "  --module <name>             Emit 'module <name>;' declaration\n"
+              << "  --prefix <prefix>           Only bind symbols starting with <prefix>\n"
+              << "  --strip-prefix <prefix>     Strip <prefix> from generated symbol names\n"
+              << "  --public                    Emit 'public' visibility modifier on all declarations\n"
+              << "  --variadic                  Emit C variadic '...' parameter syntax\n"
+              << "  --external-opaque-void      Map external undefined opaque struct pointers to *void\n"
+              << "  --import <mod[=alias]>      Emit 'import <mod> [as <alias>];' header\n"
+              << "  --exclude <symbol>          Exclude a symbol from generated output\n"
+              << "  --exclude-from <file.tmn>   Exclude symbols already declared in <file.tmn>\n"
+              << "  --all-headers               Include declarations from all headers, not just target\n"
+              << "  -v, --version               Display version information\n"
+              << "  -h, --help                  Display this help message\n";
 }
 
 int cliMain(int argc, char* argv[]) {
@@ -39,6 +99,7 @@ int cliMain(int argc, char* argv[]) {
     ParserOptions parseOpts;
     EmitterOptions emitOpts;
     std::string outputPath;
+    std::vector<std::string> excludeFiles;
 
     for (int i = 1; i < argc; ++i) {
         std::string_view arg = argv[i];
@@ -75,6 +136,22 @@ int cliMain(int argc, char* argv[]) {
             emitOpts.stripPrefix = std::string(arg.substr(15));
         } else if (arg == "--public") {
             emitOpts.emitPublic = true;
+        } else if (arg == "--variadic") {
+            emitOpts.emitVariadic = true;
+        } else if (arg == "--external-opaque-void") {
+            parseOpts.externalOpaqueAsVoid = true;
+        } else if (arg == "--import" && i + 1 < argc) {
+            emitOpts.imports.push_back(parseImportSpec(argv[++i]));
+        } else if (arg.starts_with("--import=") && arg.size() > 9) {
+            emitOpts.imports.push_back(parseImportSpec(std::string(arg.substr(9))));
+        } else if (arg == "--exclude" && i + 1 < argc) {
+            emitOpts.excludedSymbols.insert(argv[++i]);
+        } else if (arg.starts_with("--exclude=") && arg.size() > 10) {
+            emitOpts.excludedSymbols.insert(std::string(arg.substr(10)));
+        } else if (arg == "--exclude-from" && i + 1 < argc) {
+            excludeFiles.push_back(argv[++i]);
+        } else if (arg.starts_with("--exclude-from=") && arg.size() > 15) {
+            excludeFiles.push_back(std::string(arg.substr(15)));
         } else if (arg == "--all-headers") {
             parseOpts.includeSystemHeaders = true;
         } else if (!arg.starts_with("-")) {
@@ -93,6 +170,11 @@ int cliMain(int argc, char* argv[]) {
     if (!std::filesystem::exists(parseOpts.headerPath)) {
         std::cerr << "tamarin-bindgen: error: input file not found: " << parseOpts.headerPath << "\n";
         return 1;
+    }
+
+    std::string primaryImportAlias = emitOpts.imports.empty() ? "" : emitOpts.imports.back().second;
+    for (const auto& ef : excludeFiles) {
+        loadExcludesFromFile(ef, primaryImportAlias, emitOpts);
     }
 
     if (outputPath.empty()) {

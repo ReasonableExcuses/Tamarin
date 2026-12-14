@@ -30,14 +30,17 @@ IS_WINDOWS = sys.platform == "win32"
 EXE_EXT = ".exe" if IS_WINDOWS else ""
 
 def find_binaries():
+    env_bindgen = os.environ.get("TAMARIN_BINDGEN_BIN")
+    env_tamarin = os.environ.get("TAMARIN_BIN")
+    bindgen_bin = pathlib.Path(env_bindgen) if env_bindgen else None
+    tamarin_bin = pathlib.Path(env_tamarin) if env_tamarin else None
+
     candidates = [
         REPO_ROOT / "build" / "Release",
         REPO_ROOT / "build",
         REPO_ROOT / "build" / "Debug",
         REPO_ROOT / "bin"
     ]
-    bindgen_bin = None
-    tamarin_bin = None
     for c in candidates:
         bg = c / f"tamarin-bindgen{EXE_EXT}"
         if bg.exists() and not bindgen_bin:
@@ -457,7 +460,7 @@ TEST_CASES = [
     TestCase(
         "case75_scientific_float_macro",
         "#define TOLERANCE 1e-5",
-        expected=["const float TOLERANCE = 1e-5;"]
+        expected=["const double TOLERANCE = 1e-5;"]
     ),
     TestCase(
         "case76_suffixed_float_macro",
@@ -905,6 +908,140 @@ TEST_CASES = [
         expected=["mylib_init", "mylib_cleanup", "struct mylib_config"],
         unexpected=["other_helper", "other_config"]
     ),
+
+    # ── Category 10: BND-01..13 Audit Regression Tests (121-132) ───────────────
+    TestCase(
+        "case121_hex_constants_ending_in_f_and_64bit",
+        """
+        #define HEX_F 0x7F
+        #define HEX_LOW_F 0x0000002f
+        #define HEX_MAX_U32 0xFFFFFFFF
+        #define HEX_MAX_U64 0xFFFFFFFFFFFFFFFFULL
+        #define HEX_MIN_I64 ~0x7FFFFFFFFFFFFFFF
+        #define ONE_ULL 1ULL
+        """,
+        expected=[
+            "const int HEX_F = 0x7F;",
+            "const int HEX_LOW_F = 0x0000002f;",
+            "const u32 HEX_MAX_U32 = 0xFFFFFFFF;",
+            "const u64 HEX_MAX_U64 = 0xFFFFFFFFFFFFFFFF;",
+            "const i64 HEX_MIN_I64 = ~0x7FFFFFFFFFFFFFFF;",
+            "const u64 ONE_ULL = 1;"
+        ]
+    ),
+    TestCase(
+        "case122_double_vs_float_macros",
+        """
+        #define VAL_DOUBLE 3.14159265358979323846
+        #define VAL_FLOAT 3.14159265f
+        """,
+        expected=[
+            "const double VAL_DOUBLE = 3.14159265358979323846;",
+            "const float VAL_FLOAT = 3.14159265f;"
+        ]
+    ),
+    TestCase(
+        "case123_invalid_macros_filtered_and_dedup",
+        """
+        int target_fn(int x);
+        #define RMAPI inline
+        #define FN_ALIAS target_fn
+        #define UNEXPANDED_CALL MACRO_CALL(1, 2)
+        #define UNKNOWN_IDENT NO_SUCH_CONST
+        #define CAST_SIZE (size_t)-1
+        #define DUP_CONST 7
+        #undef DUP_CONST
+        #define DUP_CONST 7
+        """,
+        expected=["const usize CAST_SIZE = -1;", "const int DUP_CONST = 7;"],
+        unexpected=["RMAPI", "FN_ALIAS", "UNEXPANDED_CALL", "UNKNOWN_IDENT"]
+    ),
+    TestCase(
+        "case124_non_sequential_enum_in_fn_and_struct",
+        """
+        typedef enum {
+            NS_ONE = 1,
+            NS_FIVE = 5
+        } NonSeqKind;
+        struct Holder { NonSeqKind kind; };
+        NonSeqKind echo_kind(NonSeqKind k);
+        """,
+        expected=["int kind;", "int echo_kind(int k);"]
+    ),
+    TestCase(
+        "case125_aligned_union_and_key_field",
+        """
+        union BigAlignUnion { double d; char bytes[16]; };
+        struct EmbeddedBigUnion { char tag; union BigAlignUnion u; };
+        union EventUnion { unsigned int type; unsigned long long ts; unsigned char padding[128]; };
+        """,
+        expected=["double d;", "u64[1] _raw;", "u32 type_;", "u64[15] _raw;"]
+    ),
+    TestCase(
+        "case126_forward_typedef_struct_alias",
+        """
+        typedef struct RealTag AliasName;
+        struct RealTag { int x; };
+        void use_alias(const AliasName* p);
+        """,
+        expected=["struct RealTag", "use_alias(*const RealTag p);"],
+        unexpected=["struct AliasName"]
+    ),
+    TestCase(
+        "case127_anonymous_typedef_struct",
+        """
+        typedef struct { int a; float b; } AnonPair;
+        void take_pair(AnonPair p);
+        """,
+        expected=["struct AnonPair", "take_pair(AnonPair p);"]
+    ),
+    TestCase(
+        "case128_array_param_decay_all_forms",
+        """
+        void decay_arr(int a[4], const int b[4], char c[], const char d[8]);
+        """,
+        expected=["decay_arr(*int a, *const int b, *u8 c, *const u8 d);"]
+    ),
+    TestCase(
+        "case129_strip_prefix_const_double_ptr_and_array",
+        """
+        struct MY_Item { int v; };
+        struct MY_Box { struct MY_Item items[4]; };
+        void MY_Process(const struct MY_Item* a, struct MY_Item** b);
+        """,
+        options=["--prefix", "MY_", "--strip-prefix", "MY_"],
+        expected=["struct Item", "Item[4] items;", "MY_Process(*const Item a, **Item b);"]
+    ),
+    TestCase(
+        "case130_bitfield_storage_unit",
+        """
+        struct CompactFlags {
+            unsigned int a : 3;
+            unsigned int b : 5;
+            unsigned int c : 24;
+        };
+        """,
+        expected=["struct CompactFlags", "u32 _bf0;"]
+    ),
+    TestCase(
+        "case131_flexible_array_omitted",
+        """
+        struct Packet { int len; unsigned char payload[]; };
+        """,
+        expected=["struct Packet", "int len;"],
+        unexpected=["*u8 payload;"]
+    ),
+    TestCase(
+        "case132_external_opaque_as_void",
+        """
+        struct ExtOpaque_T;
+        struct MY_Local;
+        void MY_Bind(struct MY_Local* loc, struct ExtOpaque_T* ext);
+        """,
+        options=["--prefix", "MY_", "--external-opaque-void"],
+        expected=["struct MY_Local", "MY_Bind(*MY_Local loc, *void ext);"],
+        unexpected=["struct ExtOpaque_T"]
+    ),
 ]
 
 def run_tests():
@@ -989,7 +1126,7 @@ def run_tests():
                     failed += 1
                     continue
 
-            print(f"  {green('[PASS]')} [{idx:03d}/120] {tc.name}")
+            print(f"  {green('[PASS]')} [{idx:03d}/{len(TEST_CASES)}] {tc.name}")
             passed += 1
 
     finally:
@@ -1004,7 +1141,7 @@ def run_tests():
     if failed > 0:
         sys.exit(1)
     else:
-        print(green("ALL 120 HARD INSTANCES PASSED! Bindgen is battle-tested & rock-solid.\n"))
+        print(green(f"ALL {len(TEST_CASES)} HARD INSTANCES PASSED! Bindgen is battle-tested & rock-solid.\n"))
 
 if __name__ == "__main__":
     run_tests()

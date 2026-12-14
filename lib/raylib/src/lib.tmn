@@ -20,7 +20,6 @@ public const int MATERIAL_MAP_DIFFUSE = MATERIAL_MAP_ALBEDO;
 public const int MATERIAL_MAP_SPECULAR = MATERIAL_MAP_METALNESS;
 public const int SHADER_LOC_MAP_DIFFUSE = SHADER_LOC_MAP_ALBEDO;
 public const int SHADER_LOC_MAP_SPECULAR = SHADER_LOC_MAP_METALNESS;
-public const int GetMouseRay = GetScreenToWorldRay;
 
 // ── Enumerations ──────────────────────────────────────────────────────────
 // enum ConfigFlags

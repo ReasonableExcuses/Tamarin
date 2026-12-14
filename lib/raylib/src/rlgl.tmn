@@ -5,6 +5,8 @@
 
 // Module: raylib.rlgl
 
+import raylib as rl;
+
 // ── Constants & Preprocessor Macros ────────────────────────────────────────
 public const u8[] RLGL_VERSION = "5.0";
 public const int RL_DEFAULT_BATCH_BUFFER_ELEMENTS = 8192;
@@ -13,8 +15,8 @@ public const int RL_DEFAULT_BATCH_DRAWCALLS = 256;
 public const int RL_DEFAULT_BATCH_MAX_TEXTURE_UNITS = 4;
 public const int RL_MAX_MATRIX_STACK_SIZE = 32;
 public const int RL_MAX_SHADER_LOCATIONS = 32;
-public const float RL_CULL_DISTANCE_NEAR = 0.01;
-public const float RL_CULL_DISTANCE_FAR = 1000.0;
+public const double RL_CULL_DISTANCE_NEAR = 0.01;
+public const double RL_CULL_DISTANCE_FAR = 1000.0;
 public const int RL_TEXTURE_WRAP_S = 0x2802;
 public const int RL_TEXTURE_WRAP_T = 0x2803;
 public const int RL_TEXTURE_MAG_FILTER = 0x2800;
@@ -28,7 +30,7 @@ public const int RL_TEXTURE_FILTER_MIP_LINEAR = 0x2703;
 public const int RL_TEXTURE_FILTER_ANISOTROPIC = 0x3000;
 public const int RL_TEXTURE_MIPMAP_BIAS_RATIO = 0x4000;
 public const int RL_TEXTURE_WRAP_REPEAT = 0x2901;
-public const float RL_TEXTURE_WRAP_CLAMP = 0x812F;
+public const int RL_TEXTURE_WRAP_CLAMP = 0x812F;
 public const int RL_TEXTURE_WRAP_MIRROR_REPEAT = 0x8370;
 public const int RL_TEXTURE_WRAP_MIRROR_CLAMP = 0x8742;
 public const int RL_MODELVIEW = 0x1700;
@@ -312,26 +314,6 @@ public const int RL_CULL_FACE_BACK = 1;
 
 // ── C-Compatible Structures ───────────────────────────────────────────────
 @c_layout
-public struct Matrix {
-    float m0;
-    float m4;
-    float m8;
-    float m12;
-    float m1;
-    float m5;
-    float m9;
-    float m13;
-    float m2;
-    float m6;
-    float m10;
-    float m14;
-    float m3;
-    float m7;
-    float m11;
-    float m15;
-};
-
-@c_layout
 public struct rlVertexBuffer {
     int elementCount;
     *float vertices;
@@ -492,8 +474,8 @@ extern "C" {
     public int rlGetLocationUniform(u32 shaderId, *const u8 uniformName);
     public int rlGetLocationAttrib(u32 shaderId, *const u8 attribName);
     public void rlSetUniform(int locIndex, *const void value, int uniformType, int count);
-    public void rlSetUniformMatrix(int locIndex, Matrix mat);
-    public void rlSetUniformMatrices(int locIndex, *const Matrix mat, int count);
+    public void rlSetUniformMatrix(int locIndex, rl::Matrix mat);
+    public void rlSetUniformMatrices(int locIndex, *const rl::Matrix mat, int count);
     public void rlSetUniformSampler(int locIndex, u32 textureId);
     public void rlSetShader(u32 id, *int locs);
     public u32 rlLoadComputeShaderProgram(u32 shaderId);
@@ -506,15 +488,15 @@ extern "C" {
     public void rlCopyShaderBuffer(u32 destId, u32 srcId, u32 destOffset, u32 srcOffset, u32 count);
     public u32 rlGetShaderBufferSize(u32 id);
     public void rlBindImageTexture(u32 id, u32 index, int format, bool readonly);
-    public Matrix rlGetMatrixModelview();
-    public Matrix rlGetMatrixProjection();
-    public Matrix rlGetMatrixTransform();
-    public Matrix rlGetMatrixProjectionStereo(int eye);
-    public Matrix rlGetMatrixViewOffsetStereo(int eye);
-    public void rlSetMatrixProjection(Matrix proj);
-    public void rlSetMatrixModelview(Matrix view);
-    public void rlSetMatrixProjectionStereo(Matrix right, Matrix left);
-    public void rlSetMatrixViewOffsetStereo(Matrix right, Matrix left);
+    public rl::Matrix rlGetMatrixModelview();
+    public rl::Matrix rlGetMatrixProjection();
+    public rl::Matrix rlGetMatrixTransform();
+    public rl::Matrix rlGetMatrixProjectionStereo(int eye);
+    public rl::Matrix rlGetMatrixViewOffsetStereo(int eye);
+    public void rlSetMatrixProjection(rl::Matrix proj);
+    public void rlSetMatrixModelview(rl::Matrix view);
+    public void rlSetMatrixProjectionStereo(rl::Matrix right, rl::Matrix left);
+    public void rlSetMatrixViewOffsetStereo(rl::Matrix right, rl::Matrix left);
     public void rlLoadDrawCube();
     public void rlLoadDrawQuad();
 }

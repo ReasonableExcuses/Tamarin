@@ -16,6 +16,7 @@ struct CType {
     bool isPointer = false;
     bool isConst = false;
     bool isFunctionPointer = false;
+    bool isIncompleteArray = false;
     int64_t arraySize = -1; // -1 if not array, >= 0 for constant array
 };
 
@@ -24,6 +25,8 @@ struct CField {
     CType type;
     int bitWidth = -1; // -1 if not bitfield
     int64_t offsetInBits = 0;
+    int64_t sizeInBytes = 0;
+    int64_t alignInBytes = 1;
     std::string comment;
 };
 
@@ -44,8 +47,19 @@ struct CEnumConstant {
 
 struct CEnum {
     std::string name;
+    std::string underlyingType = "int";
     std::vector<CEnumConstant> constants;
     std::string comment;
+
+    bool isSequential() const {
+        if (name.empty()) return false;
+        for (size_t i = 0; i < constants.size(); ++i) {
+            if (constants[i].value != static_cast<int64_t>(i)) {
+                return false;
+            }
+        }
+        return true;
+    }
 };
 
 struct CParam {
@@ -70,7 +84,7 @@ struct CTypedef {
 struct CConstant {
     std::string name;
     std::string value;
-    std::string type; // "int", "float", "string"
+    std::string type; // "int", "u32", "i64", "u64", "usize", "float", "double", "char", "string"
     std::string comment;
 };
 
