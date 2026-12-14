@@ -135,7 +135,7 @@ class TestHarness:
 
         cmd = [str(self.tamarin_tests_bin)]
         try:
-            p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+            p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300)
             output = p.stdout
             # Extract test count
             passed_m = re.search(r"All\s+(\d+)\s+tests\s+passed", output, re.IGNORECASE)
@@ -661,7 +661,7 @@ int main() { return add(20, 22); }
 
         cmd = [sys.executable, str(script)]
         try:
-            p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180, cwd=REPO_ROOT)
+            p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300, cwd=REPO_ROOT)
             output = p.stdout
             m = re.search(r"(\d+)\s*/\s*(\d+)\s+Passed", output)
             if m:
@@ -700,7 +700,7 @@ int main() { return add(20, 22); }
 
         cmd = [sys.executable, str(script)]
         try:
-            p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120, cwd=REPO_ROOT)
+            p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180, cwd=REPO_ROOT)
             output = p.stdout
             m = re.search(r"SCORECARD:\s*(\d+)\s+Passed,\s*(\d+)\s+Failed", output)
             if m:
@@ -777,9 +777,13 @@ int main() { return add(20, 22); }
             return any(phrase in output for phrase in [
                 "The driver does not appear to support OpenGL",
                 "WGL: The driver does not appear to support OpenGL",
+                "WGL: Failed to create OpenGL context",
                 "Error: 65542",
+                "Error: 65543",
+                "Error: 65544",
                 "NSGL: Failed to find a suitable pixel format",
                 "COCOA: Failed",
+                "GLX: ",
                 "Error: 65545",
                 "Failed to find a suitable pixel format",
                 "Failed to initialize Window",

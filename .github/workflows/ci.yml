@@ -72,10 +72,14 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         run: |
-          if (-not (Test-Path "C:/Program Files/LLVM/lib/cmake/llvm")) {
+          $hasClang = Test-Path "C:/Program Files/LLVM/bin/clang.exe"
+          $hasLibclang = (Test-Path "C:/Program Files/LLVM/lib/libclang.lib") -and (Test-Path "C:/Program Files/LLVM/include/clang-c/Index.h")
+          if (-not ($hasClang -and $hasLibclang)) {
             choco install llvm --version=19.1.5 --allow-downgrade --no-progress -y
           }
-          echo "LLVM_DIR=C:/Program Files/LLVM/lib/cmake/llvm" >> $env:GITHUB_ENV
+          if (Test-Path "C:/Program Files/LLVM/lib/cmake/llvm") {
+            echo "LLVM_DIR=C:/Program Files/LLVM/lib/cmake/llvm" >> $env:GITHUB_ENV
+          }
           echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
           echo "TAMARIN_CLANG=C:\Program Files\LLVM\bin\clang.exe" >> $env:GITHUB_ENV
 
@@ -84,13 +88,28 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
 
       - name: Configure CMake
+        if: runner.os != 'Windows'
         run: |
-          cmake -B build ${{ matrix.cmake_gen }} -DCMAKE_BUILD_TYPE=Release -DLLVM_DIR="${{ env.LLVM_DIR }}"
+          if [ -n "${{ env.LLVM_DIR }}" ]; then
+            cmake -B build ${{ matrix.cmake_gen }} -DCMAKE_BUILD_TYPE=Release -DLLVM_DIR="${{ env.LLVM_DIR }}"
+          else
+            cmake -B build ${{ matrix.cmake_gen }} -DCMAKE_BUILD_TYPE=Release
+          fi
+
+      - name: Configure CMake (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          if ($env:LLVM_DIR) {
+            cmake -B build ${{ matrix.cmake_gen }} -DCMAKE_BUILD_TYPE=Release -DLLVM_DIR="$env:LLVM_DIR"
+          } else {
+            cmake -B build ${{ matrix.cmake_gen }} -DCMAKE_BUILD_TYPE=Release
+          }
 
       - name: Build Tamarin & Troop
         run: |
-          cmake --build build --config Release
+          cmake --build build --config Release --parallel
 
       - name: Run Cross-Platform Verification Suite
         run: |
-          python3 tests/run_all.py || python tests/run_all.py
+          python tests/run_all.py
