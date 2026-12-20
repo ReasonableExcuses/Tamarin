@@ -1,6 +1,8 @@
 # Tamarin Forward Plan (`fowardPlan.md`)
 
 > A pragmatic, execution-first plan for taking Tamarin from **v0.18.5** to a battle-tested **v1.0.0** — prioritizing real-world proof, developer experience, and stdlib completeness over premature self-hosting or speculative language churn.
+>
+> **Status (2026-12-20):** Milestone A (`64b2cc6`) and initial Milestone B (`a9a8771`, `bfbfcc9`: contextual `tag`/`span`/`min`/`max`, `std.path`/`std.time`/`std.env`/`std.fs`, `tamarinjq` benchmark at `478.84 MB/s` vs Python `116.31 MB/s`, cross-module symbol shadowing fix) are complete and pushed (**955/955** tests passing). Remaining Milestone B items: `std.process`, `read_dir`/`create_dir_all`/`metadata`, and `StringBuilder`/formatting.
 
 ---
 

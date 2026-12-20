@@ -67,7 +67,8 @@ The Tamarin compilation pipeline translates high-level semantic guarantees direc
 - **Zero-Cost Memory Safety**: Compile-time reader-writer lock tracking (`ActiveBorrow`), pointer provenance roots (`ProvenanceSet`), and linear resource consumption (`move(x)`) with zero garbage collector or runtime overhead.
 - **Data-Oriented `@layout(scan)`**: Transparently transforms arrays of structs into contiguous Structure-of-Arrays (SoA) column buffers, streaming data through CPU cache lines and auto-vectorizing with AVX2/AVX-512.
 - **Compile-Time Data-Race Freedom**: Proves affine index injectivity $f(i) = c_1 \cdot i + c_2$ ($c_1 \ne 0$) on `parallel for` loops, guaranteeing disjoint memory writes across worker threads.
-- **High-Performance Standard Library**: Google Abseil-style Swiss Table `HashMap<K, V>` with 16-way SIMD/group probing, zero-allocation streaming `std.json` with contiguous tape AST representation, and hardware-accelerated bit-twiddling intrinsics (`std.bits`).
+- **High-Performance Standard Library**: Google Abseil-style Swiss Table `HashMap<K, V>` with 16-way SIMD/group probing, zero-allocation streaming `std.json` with contiguous tape AST representation, cross-platform `std.fs`, `std.path`, `std.time`, and `std.env`, and hardware-accelerated bit-twiddling intrinsics (`std.bits`).
+- **Source-Level Debugging (`-g`)**: Emits DWARF debug info on Linux/macOS and CodeView/PDB debug info on Windows via LLVM metadata (`!DICompileUnit`, `!DIFile`, `!DISubprogram`, `!DILocation`).
 - **Native C99 ABI & Header Generation**: Direct `@c_layout` struct alignment, `@export` un-mangled calling conventions, and automated C99 `.h` emission via `--emit-header`.
 - **Automated C Binding Generator (`tamarin-bindgen`)**: `libclang`-powered tool that translates arbitrary C/C++ header files into idiomatic Tamarin bindings with zero manual boilerplate.
 - **Language Server Protocol (`tamarin-lsp`)**: Production-grade LSP 3.17 server with sub-50ms diagnostics, hover type tooltips, go-to-definition, reference finder, hierarchical outline, code completion, and signature help.
@@ -226,15 +227,26 @@ Evaluated on `benchmarks/projects/raytracer_sdl3/` across a high-throughput, mul
 *Methodology Note on Asynchronous Execution & GUI Rendering:*  
 Tamarin's async runtime optimizes fine-grained leaf tasks through cooperative stack frames and eager inline task execution, avoiding mandatory heap allocation and thread context switches for non-suspending workloads. Independent parallel loops execute across the lock-free `ThreadTaskPool` work-stealing scheduler. In GUI and graphics workloads, Tamarin C ABI struct lowering passes composite values directly in registers without intermediate wrapper thunks or runtime allocations. For unthrottled CPU compute throughput, see the compute benchmarks and raytracer above where `@layout(scan)` SoA vectorization and safe `float8` SIMD directly differentiate execution speed.
 
+### Zero-Allocation JSON Query Benchmark (`tamarinjq`)
+
+Evaluated on `benchmarks/projects/tamarinjq/` parsing and querying a 500-record JSON payload (`28,272` bytes) 200 times (`5.65 MB` total input) with dotted path traversal (`meta.service.version`, `items`) and deterministic checksum parity (Windows AMD64, 3 runs, zero `unsafe` blocks):
+
+| Implementation | Binary Size | Compile Time | Median Elapsed | Median Throughput | Checksum |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`tamarinjq` (`-O3 -I lib`)** | **69,120 bytes (67.5 KB)** | **971 ms** | **11.26 ms** (11.03–12.38 ms) | **478.84 MB/s** (435.41–488.80 MB/s) | **`24503800`** |
+| **Python `3.13.5` (`json.loads`)** | — | — | 46.36 ms (43.63–46.45 ms) | 116.31 MB/s (116.10–123.59 MB/s) | **`24503800`** |
+
+*Result:* **4.12×** median throughput speedup vs CPython `json.loads` with exact parity (`active=50000`, `ap_south=25000`, `checksum=24503800`).
+
 ---
 
 ## Comprehensive Test Verification Scorecard
 
-The Tamarin test suite validates syntax, type soundness, lifetime verification, affine destructive moves, closure invariants, concurrency safety, C ABI cross-compiler compliance, conditional compilation, multi-target lowering, language server protocols, graphics ecosystems, and package management via the unified cross-platform test harness (`python3 tests/run_all.py`):
+The Tamarin test suite validates syntax, type soundness, lifetime verification, affine destructive moves, closure invariants, concurrency safety, C ABI cross-compiler compliance, conditional compilation, multi-target lowering, language server protocols, graphics ecosystems, and package management via the unified cross-platform test harness (`python tests/run_all.py`):
 
 | Test Suite | Scope & Category | Tests | Status |
 | :--- | :--- | :--- | :--- |
-| **`tamarin_tests`** | Unit Tests: Lexer, Parser, Sema, IR, BCE, Codegen, Modules, Stdlib, Troop, @cfg, LSP, MemorySafety (50), ConcurrencySoundness (50), IRLLVMSoundness (50), CompilerPerformance (50) | **603 / 603** | **100% PASS** |
+| **`tamarin_tests`** | Unit Tests: Lexer, Parser, Sema, IR, BCE, Codegen, Modules, Stdlib (`path`/`time`/`env`/`fs`), Troop, `@cfg`, LSP, MemorySafety, ConcurrencySoundness, IRLLVMSoundness, CompilerPerformance | **687 / 687** | **100% PASS** |
 | **`test_rust_soundness.ps1`** | Rust-Level Memory Soundness: Borrowing, Mutation Aliasing, Dangling Ref Rejection | **16 / 16** | **100% PASS** |
 | **`test_rust_dark_corners.ps1`** | Adversarial Borrowing: Circular References, Conditional Escaping, Field Splitting | **14 / 14** | **100% PASS** |
 | **`test_boss_corners.ps1`** | Stress Gauntlet: Pointer Provenance, Lifetime Extension, Dynamic Scopes | **6 / 6** | **100% PASS** |
@@ -242,12 +254,12 @@ The Tamarin test suite validates syntax, type soundness, lifetime verification, 
 | **`test_closures.ps1`** | Stack-Allocated Closures: 16-byte Fat Pointers, Non-Escaping Captures | **5 / 5** | **100% PASS** |
 | **`test_async_coroutines.ps1`** | Asynchronous Coroutines: Zero-Allocation Tasks, Suspension, Fibers | **10 / 10** | **100% PASS** |
 | **`run_final_suite.ps1`** | Mega Suite: Dynamic/Static Runtime Linking, Clang C ABI Round-Trip, Bounds Traps | **7 / 7** | **100% PASS** |
-| **`test_troop.ps1`** | Package Manager: `new`, `add`, `build`, `run`, `test`, `clean`, `troop.lock`, Native DLL Deployment | **10 / 10** | **100% PASS** |
+| **`test_troop.ps1`** | Package Manager: `new`, `add`, `build`, `run`, `test`, `clean`, `troop.lock`, `check`, `tree`, `remove`, templates | **16 / 16** | **100% PASS** |
 | **`@cfg & Multi-Target CLI`** | Conditional Compilation Directives & Cross-Target Object Lowering (Linux/macOS/Windows) | **5 / 5** | **100% PASS** |
-| **`tamarin-bindgen`** | Adversarial C Header Translation: Enums, Structs, Pointers, Callbacks, Keywords | **120 / 120** | **100% PASS** |
-| **`tamarin-lsp`** | LSP 3.17 Protocol & Lifecycle: Diagnostics, Hover, Definition, References, Completion | **41 / 41** | **100% PASS** |
-| **`Graphics & Native Ecosystem`** | Raylib 5.5 Immediate-Mode 2D/3D & Multi-Backend SDL_GPU Pipeline E2E | **12 / 12** | **100% PASS** |
-| **Total Verified** | **Exhaustive Multi-Platform Verification Score (`python3 tests/run_all.py`)** | **856 / 856** | **100% PASS** |
+| **`tamarin-bindgen`** | Adversarial C Header Translation: Enums, Structs, Pointers, Callbacks, Keywords | **132 / 132** | **100% PASS** |
+| **`tamarin-lsp`** | LSP 3.17 Protocol & Lifecycle: Diagnostics, Hover, Definition, References, Completion | **44 / 44** | **100% PASS** |
+| **`Graphics & Native Ecosystem`** | Raylib 5.5 2D/3D, SDL3 Platform & Multi-Backend `SDL_GPU` Pipeline E2E | **6 / 6** | **100% PASS** |
+| **Total Verified** | **Exhaustive Multi-Platform Verification Score (`python tests/run_all.py`)** | **955 / 955** | **100% PASS** |
 
 ---
 
@@ -259,7 +271,8 @@ The Tamarin test suite validates syntax, type soundness, lifetime verification, 
 - [C ABI Interoperability](docs/c-abi-interop.md): `@c_layout`, `@export`, header generation (`--emit-header`), and `tamarin-bindgen` foreign function bindings.
 - [Graphics & Native Ecosystem](docs/graphics.md): Raylib 5.5, SDL3 platform, modern multi-backend `SDL_GPU`, and Troop project templates.
 - [Language Server Protocol (`tamarin-lsp`)](docs/lsp.md): VS Code extension, Neovim, Helix configuration, and real-time editor intelligence.
-- [Technical Roadmap](docs/roadmap.md): Version milestones from v0.16.0 (cross-platform Linux/macOS) to v1.0.0 GA.
+- [Technical Roadmap](docs/roadmap.md): Version milestones from v0.16.0 to v1.0.0 GA (and deferred v2.0 self-hosting).
+- [Forward Plan](fowardPlan.md): Pragmatic execution plan for Milestones A–D toward v1.0.0 on the C++23 compiler.
 
 ---
 

@@ -68,6 +68,25 @@ python benchmarks/projects/gui_test/benchmark.py
 
 ---
 
+## Zero-Allocation JSON Query Benchmark (`benchmarks/projects/tamarinjq/`)
+
+Evaluates a zero-`unsafe` `jq`-lite query engine parsing and traversing a 500-record JSON payload (`28,272` bytes) 200 times (`5.65 MB` total input) with `std.json` tape AST, `std.string`, `std.time`, and `std.io` (Windows AMD64, 3 runs):
+
+| Implementation | Binary Size | Compile Time | Median Elapsed | Median Throughput | Checksum |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`tamarinjq` (`-O3 -I lib`)** | `69,120` bytes (67.5 KB) | `971 ms` | `11.26 ms` (11.03–12.38 ms) | **478.84 MB/s** (435.41–488.80 MB/s) | `24503800` |
+| **`bench_py.py` (Python `3.13.5` `json.loads`)** | — | — | `46.36 ms` (43.63–46.45 ms) | `116.31 MB/s` (116.10–123.59 MB/s) | `24503800` |
+
+Median speedup: **4.12×** vs CPython `json.loads` with exact deterministic parity (`active=50000`, `ap_south=25000`, `checksum=24503800`).
+
+```powershell
+.\build\Release\tamarin.exe build -O3 -I lib benchmarks\projects\tamarinjq\src\main.tmn -o tamarinjq.exe
+.\tamarinjq.exe
+python benchmarks\projects\tamarinjq\bench_py.py
+```
+
+---
+
 ## Running the Benchmarks
 
 ```powershell

@@ -19,7 +19,7 @@ Tamarin has established a verified, zero-compromise foundation:
 - **Developer Tooling & Interoperability**: Production-grade `tamarin-lsp` (LSP 3.17 server with real-time squiggles, hover, definition, references, outline, completion, signature help) and `tamarin-bindgen` (automated C header binding generator).
 - **Graphics & Native Ecosystem**: Raylib 5.5 (`tamarin-raylib`), SDL3 platform, and modern multi-backend `SDL_GPU` (Vulkan, Direct3D 12, Metal, OpenGL) with project scaffolding templates (`troop new --template=...`).
 
-The path to **Version 1.0 GA** focuses on self-hosting and compiler maturation.
+The path to **Version 1.0 GA** ships on the hardened C++23 compiler, focusing on debuggability, standard library breadth, flagship benchmarks, and ABI/language stability. Full compiler self-hosting is deferred to **v2.0** (see [fowardPlan.md](../fowardPlan.md)).
 
 ---
 
@@ -38,10 +38,16 @@ The path to **Version 1.0 GA** focuses on self-hosting and compiler maturation.
   [ v0.18.5 ] ──────────► Graphics Ecosystem & Compiler Soundness (BUG-40..45, 200 Tests, 856/856 Passed)
           │
           ▼
-  [ v0.19.0 Current ] ──► Self-Hosting Compiler Prototype (Tamarin Frontend in Tamarin)
+  [ Milestone A ] ──────► -g Debug Info (DWARF/CodeView), Slice .len/.ptr, No-Escape Libc, Warnings Clean [COMPLETED]
           │
           ▼
-  [ v1.0.0 GA ] ────────► Stable ABI Freeze, Complete Self-Hosting, Enterprise Package Ecosystem
+  [ Milestone B ] ──────► Contextual Keywords, std.path/time/env/fs, tamarinjq Benchmark (955/955 Passed) [COMPLETED]
+          │
+          ▼
+  [ Milestones C–D ] ───► std.net & Collections, Networked/Real-Time Showcases, ABI Freeze, v1.0.0 GA
+          │
+          ▼
+  [ v2.0 (Deferred) ] ──► Self-Hosting Compiler (Tamarin written in Tamarin)
 ```
 
 ---
@@ -161,28 +167,36 @@ The path to **Version 1.0 GA** focuses on self-hosting and compiler maturation.
 
 ---
 
-### Milestone v0.19.0: Self-Hosting Compiler Prototype
-*Target Date:* Q4 2027
+### Milestone A (Unreleased / post-v0.18.5): Debuggability & Quick-Win DX [COMPLETED]
+*Completed:* December 2026 (`64b2cc6`)
 
-- **Frontend Bootstrap**:
-  - Rewrite the Tamarin Lexer, Parser, and AST builder in pure Tamarin (`tamarin/src/frontend/`).
-  - Compile the new frontend using the C++ reference compiler (`tamarin.exe`).
-- **Intermediate Lowering**:
-  - Lower the Tamarin-written AST into TIR and pass through the existing optimization pipeline.
-- **Verification**:
-  - Compile the test suite using both the C++ reference compiler and the bootstrapped compiler to verify identical binary and AST outputs.
+- **Source-Level Debug Info (`-g`)**: Emits DWARF metadata on Linux/macOS and CodeView/PDB metadata on Windows (LLVM `!DICompileUnit`, `!DIFile`, `!DISubprogram`, `!DILocation`).
+- **Slice Ergonomics**: Added `.len`, `.length`, and `.ptr` member access on `ArrayView` and `Array`.
+- **Verified No-Escape Libc Contracts**: Added strict non-escaping, non-aliasing libc contract checks (`isKnownNoEscapeLibcFn`) so local stack buffers pass cleanly to functions like `snprintf`.
+- **Warning & CI Portability Cleanup**: Resolved Apple libc++ `std::from_chars` (`9e6499c`), Windows/macOS canonical path lookup in `tamarin-lsp` (`93fc1ce`), Apple Silicon 16 KB page size assertion (`86117ca`), and Clang `-Wall -Wextra` warnings in `types.h`, `ir_builder.cpp`, `type_checker.cpp`, and `c_parser.cpp`.
 
 ---
 
-### Milestone v1.0.0 GA: General Availability & Long-Term Stability
-*Target Date:* Q2 2028
+### Milestone B (Unreleased / post-v0.18.5): Stdlib Wave 1 & First Flagship Rewrite (`tamarinjq`) [COMPLETED]
+*Completed:* December 2026 (`a9a8771`, `bfbfcc9`)
 
-- **Full Self-Hosting Compiler**:
-  - Complete end-to-end self-hosting: lexer, parser, sema, TIR optimizer, LLVM lowering, and `troop` package manager written 100% in Tamarin.
-- **Stable ABI and Language Freeze**:
-  - Strict backward compatibility guarantee for the 1.x release series.
-  - Complete stability guarantee for `@c_layout`, `@export`, and standard library signatures.
-- **Troop Central Package Registry**:
-  - Launch high-throughput, cryptographically verified decentralized package registry with checksum validation.
-- **Documentation and Book**:
-  - Comprehensive systems programming textbook: *Programming in Tamarin: High-Performance Data-Oriented Engineering*.
+- **Contextual Keywords**: Demoted `tag`, `span`, `min`, and `max` to contextual identifiers in the lexer (preserving `reduction(min:)` / `reduction(max:)`).
+- **Stdlib Wave 1**: Added `lib/std/path.tmn`, `lib/std/time.tmn`, `lib/std/env.tmn`, and cross-platform `lib/std/fs.tmn` (`exists`, `file_size`, `remove_file`, `rename_file`, `create_dir`).
+- **Flagship Rewrite (`benchmarks/projects/tamarinjq/`)**: Zero-`unsafe` `jq`-lite JSON query engine achieving **478.84 MB/s** median throughput (`11.26 ms`, `69,120`-byte binary, `971 ms` build) vs Python `3.13.5` `json.loads` at **116.31 MB/s** (`46.36 ms`) — **4.12×** median speedup with identical checksum (`24503800`).
+- **Cross-Module Symbol Shadowing Fix**: Prevented mangled module functions (e.g., `std.file::remove`) from overwriting unmangled `extern "C"` / main-module entries (e.g., libc `remove`) in `sema.cpp`.
+- **Verification**: Full test suite at **955 / 955 passed** (`tamarin_tests` 687/687).
+
+---
+
+### Milestones C–D: Networking, Real-Time Showcases, Packaging & `v1.0.0 GA` (on C++23 Compiler)
+
+- **Stdlib Wave 2**: Cross-platform `std.net` (TCP/UDP/DNS), additional collections (`HashSet`, `Deque`, sorted map), `StringBuilder` / formatting, and `std.process`.
+- **Additional Flagship Rewrites**: Networked service (HTTP/1.1 or Redis-lite) and expanded data-oriented/real-time showcase.
+- **Stable ABI and Language Freeze**: Backward compatibility guarantee for `1.x`, `@c_layout`, `@export`, `@layout(scan)`, slice ABI, and core `std` APIs, plus `tests/compat/`.
+- **Tooling & Distribution**: `tamarin fmt`, actionable compiler diagnostics, prebuilt Windows/Linux/macOS release archives, and Git-backed static package index with SHA-256 lockfile verification.
+
+---
+
+### Deferred to v2.0: Self-Hosting Compiler
+
+- Rewrite Tamarin frontend/backend components in pure Tamarin once `v1.0.0` is frozen and stable, without blocking `1.0` delivery.

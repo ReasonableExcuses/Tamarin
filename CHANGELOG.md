@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Added — Milestones A & B (Debuggability, Stdlib Wave 1, `tamarinjq`)
+- **Source-level debug info (`-g`)**: Emits DWARF debug metadata on Linux/macOS and CodeView/PDB metadata on Windows (`64b2cc6`).
+- **Slice ergonomics**: Exposed `.len`, `.length`, and `.ptr` on `ArrayView` and `Array` (`64b2cc6`).
+- **Verified no-escape libc contracts**: Added `isKnownNoEscapeLibcFn` in `src/sema/type_checker.cpp` so safe stack buffers pass to strictly non-escaping, non-aliasing libc functions (`64b2cc6`).
+- **Contextual keywords**: Demoted `tag`, `span`, `min`, and `max` to contextual identifiers in `src/lexer/lexer.cpp` while keeping `reduction(min:)` / `reduction(max:)` working (`a9a8771`).
+- **New standard library modules**:
+  - `lib/std/path.tmn`, `lib/std/time.tmn`, `lib/std/env.tmn` (`a9a8771`).
+  - `lib/std/fs.tmn`: cross-platform `exists`, `file_size`, `remove_file`, `rename_file`, and `create_dir` (`bfbfcc9`).
+- **Flagship JSON benchmark (`benchmarks/projects/tamarinjq/`)**: Zero-`unsafe` `jq`-lite query engine measuring **478.84 MB/s** median throughput (`11.26 ms`, `69,120`-byte binary, `971 ms` build) vs Python `3.13.5` `json.loads` at **116.31 MB/s** (`46.36 ms`) with identical checksum `24503800` (`bfbfcc9`).
+- **Forward plan**: Added `fowardPlan.md` aligning v1.0.0 on the C++23 compiler and deferring self-hosting to v2.0 (`64b2cc6`).
+
+### Fixed
+- **Cross-module `extern "C"` symbol shadowing**: Prevented mangled module functions (e.g., `std.file::remove` → `std_file_remove`) from overwriting unmangled `extern "C"` / main-module entries (e.g., `remove(*const u8)` in `std.fs`) in `globalFunctions_` and `functionSummaries_` (`src/sema/sema.cpp`, `bfbfcc9`).
+- **Cross-platform CI & compiler warnings**:
+  - Fixed macOS Apple libc++ deleted `std::from_chars(..., double)` in `lsp/src/json.cpp` (`9e6499c`).
+  - Fixed Windows/macOS canonical path matching in `tamarin-lsp` (`93fc1ce`).
+  - Normalized Apple Silicon 16 KB page size assertion in `RuntimeMemory.PlatformPageProviderInvariantsAndOverflow` (`86117ca`).
+  - Cleaned up Clang `-Wall -Wextra` warnings in `types.h`, `ir_builder.cpp`, `type_checker.cpp`, and `c_parser.cpp` (`64b2cc6`).
+- **Verification**: Full suite expanded to **955 / 955 passed** (`tamarin_tests` 687/687).
+
+---
+
 ## [0.18.5] - 2026-11-21
 
 ### Added & Hardened — Milestone v0.18.5: Tamarin Graphics & Native Ecosystem, Compiler Soundness Audit & 200 New Unit Tests
