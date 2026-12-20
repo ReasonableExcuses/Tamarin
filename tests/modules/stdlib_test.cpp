@@ -1866,3 +1866,40 @@ TAMARIN_TEST(Stdlib, Wave1_PathTimeEnvAndContextualKeywords) {
     EXPECT_EQ(ret, 0);
     return true;
 }
+
+TAMARIN_TEST(Stdlib, Wave2_FsMetadataAndOps) {
+    auto tempDir = std::filesystem::temp_directory_path() / "tamarin_test_wave2_fs";
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+    std::filesystem::create_directories(tempDir, ec);
+
+    std::string subDir = (tempDir / "sub").generic_string();
+    std::string fileA = (tempDir / "sub" / "a.txt").generic_string();
+    std::string fileB = (tempDir / "sub" / "b.txt").generic_string();
+
+    std::string code =
+        "import std.fs as fs;\n"
+        "import std.file as file;\n"
+        "int main() {\n"
+        "    if (fs::exists(\"" + subDir + "\")) return 1;\n"
+        "    if (!fs::create_dir(\"" + subDir + "\")) return 2;\n"
+        "    if (file::write(\"" + fileA + "\", \"hello tamarin\") < 0) return 3;\n"
+        "    if (!fs::exists(\"" + fileA + "\")) return 4;\n"
+        "    if (fs::file_size(\"" + fileA + "\") != 13L) return 5;\n"
+        "    if (!fs::rename_file(\"" + fileA + "\", \"" + fileB + "\")) return 6;\n"
+        "    if (fs::exists(\"" + fileA + "\")) return 7;\n"
+        "    if (!fs::exists(\"" + fileB + "\")) return 8;\n"
+        "    if (fs::file_size(\"" + fileB + "\") != 13L) return 9;\n"
+        "    if (!fs::remove_file(\"" + fileB + "\")) return 10;\n"
+        "    if (fs::exists(\"" + fileB + "\")) return 11;\n"
+        "    if (fs::file_size(\"" + fileB + "\") != -1L) return 12;\n"
+        "    return 0;\n"
+        "}\n";
+
+    int ret = -1;
+    bool ok = compileAndRunStdlibSnippet(tempDir, "wave2_fs", code, ret);
+    std::filesystem::remove_all(tempDir, ec);
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(ret, 0);
+    return true;
+}

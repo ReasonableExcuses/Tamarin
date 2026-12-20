@@ -1,0 +1,121 @@
+// ============================================================================
+// std.fs - Cross-Platform Filesystem Metadata and Operations for TAMARIN
+// ============================================================================
+
+@cfg(target_os = "windows")
+extern "C" {
+    int _mkdir(*const u8 path);
+    int _fseeki64(*void fp, long offset, int origin);
+    long _ftelli64(*void fp);
+}
+
+@cfg(not(target_os = "windows"))
+extern "C" {
+    int mkdir(*const u8 path, u32 mode);
+    int fseek(*void fp, long offset, int origin);
+    long ftell(*void fp);
+}
+
+extern "C" {
+    *void fopen(*const u8 filename, *const u8 mode);
+    int fclose(*void stream);
+    int remove(*const u8 path);
+    int rename(*const u8 oldPath, *const u8 newPath);
+}
+
+@cfg(target_os = "windows")
+int fs_fseek(*void fp, long offset, int origin) { return _fseeki64(fp, offset, origin); }
+@cfg(target_os = "windows")
+long fs_ftell(*void fp) { return _ftelli64(fp); }
+@cfg(not(target_os = "windows"))
+int fs_fseek(*void fp, long offset, int origin) { return fseek(fp, offset, origin); }
+@cfg(not(target_os = "windows"))
+long fs_ftell(*void fp) { return ftell(fp); }
+
+// Returns true if a readable file exists at path.
+public bool exists(const char path[]) {
+    return __builtin_file_exists(path);
+}
+
+public long file_size(const char path[]) {
+    int n = (int)path.len;
+    if (n <= 0 || n >= 512) {
+        return -1L;
+    }
+    u8 buf[512];
+    for (int i = 0; i < n; ++i) {
+        buf[i] = (u8)path[i];
+    }
+    buf[n] = 0u8;
+    *void fp = fopen((*const u8)&buf[0], "rb");
+    if (fp == null) {
+        return -1L;
+    }
+    if (fs_fseek(fp, 0L, 2) != 0) {
+        fclose(fp);
+        return -1L;
+    }
+    long sz = fs_ftell(fp);
+    fclose(fp);
+    return sz;
+}
+
+public bool remove_file(const char path[]) {
+    int n = (int)path.len;
+    if (n <= 0 || n >= 512) {
+        return false;
+    }
+    u8 buf[512];
+    for (int i = 0; i < n; ++i) {
+        buf[i] = (u8)path[i];
+    }
+    buf[n] = 0u8;
+    return remove((*const u8)&buf[0]) == 0;
+}
+
+public bool rename_file(const char oldPath[], const char newPath[]) {
+    int n1 = (int)oldPath.len;
+    int n2 = (int)newPath.len;
+    if (n1 <= 0 || n1 >= 512 || n2 <= 0 || n2 >= 512) {
+        return false;
+    }
+    u8 b1[512];
+    u8 b2[512];
+    for (int i = 0; i < n1; ++i) {
+        b1[i] = (u8)oldPath[i];
+    }
+    b1[n1] = 0u8;
+    for (int i = 0; i < n2; ++i) {
+        b2[i] = (u8)newPath[i];
+    }
+    b2[n2] = 0u8;
+    return rename((*const u8)&b1[0], (*const u8)&b2[0]) == 0;
+}
+
+@cfg(target_os = "windows")
+public bool create_dir(const char path[]) {
+    int n = (int)path.len;
+    if (n <= 0 || n >= 512) {
+        return false;
+    }
+    u8 buf[512];
+    for (int i = 0; i < n; ++i) {
+        buf[i] = (u8)path[i];
+    }
+    buf[n] = 0u8;
+    return _mkdir((*const u8)&buf[0]) == 0;
+}
+
+@cfg(not(target_os = "windows"))
+public bool create_dir(const char path[]) {
+    int n = (int)path.len;
+    if (n <= 0 || n >= 512) {
+        return false;
+    }
+    u8 buf[512];
+    for (int i = 0; i < n; ++i) {
+        buf[i] = (u8)path[i];
+    }
+    buf[n] = 0u8;
+    return mkdir((*const u8)&buf[0], 493u32) == 0; // 0755
+}

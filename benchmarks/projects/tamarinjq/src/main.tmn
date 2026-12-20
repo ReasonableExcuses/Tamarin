@@ -1,0 +1,136 @@
+// ============================================================================
+// tamarinjq - Zero-Allocation JSON Query Engine & Benchmark (jq-lite)
+// Showcases: std.json tape AST, std.string, std.time, std.io
+// ============================================================================
+import std.json as json;
+import std.string as str;
+import std.time as time;
+import std.io as io;
+
+// Walk a dotted path query (e.g. "meta.service.version") over a JsonDocument
+int query_path(json::JsonDocument& doc, int startNode, const char path[]) {
+    int cur = startNode;
+    int n = (int)path.len;
+    int segStart = 0;
+    int i = 0;
+    while (i <= n && cur >= 0) {
+        bool atEnd = (i == n);
+        bool atDot = (!atEnd && path[i] == 46); // '.'
+        if (atEnd || atDot) {
+            if (i > segStart) {
+                cur = doc.find_field(cur, path[segStart..i]);
+            }
+            segStart = i + 1;
+        }
+        i = i + 1;
+    }
+    return cur;
+}
+
+void build_benchmark_payload(str::String& out, int numRecords) {
+    out.init();
+    out.append("{\"meta\":{\"service\":{\"name\":\"tamarin-ingest\",\"version\":19}},\"items\":[");
+    for (int i = 0; i < numRecords; ++i) {
+        if (i > 0) {
+            out.append(",");
+        }
+        out.append("{\"id\":");
+        out.append_int(i);
+        out.append(",\"score\":");
+        out.append_int((i * 37 + 13) % 1000);
+        out.append(",\"active\":");
+        if ((i & 1) == 0) {
+            out.append("true");
+        } else {
+            out.append("false");
+        }
+        out.append(",\"region\":\"");
+        int r = i & 3;
+        if (r == 0) { out.append("us-east"); }
+        else if (r == 1) { out.append("eu-west"); }
+        else if (r == 2) { out.append("ap-south"); }
+        else { out.append("us-west"); }
+        out.append("\"}");
+    }
+    out.append("]}");
+}
+
+int main() {
+    int numRecords = 500;
+    int iters = 200;
+
+    str::String payload;
+    build_benchmark_payload(payload, numRecords);
+    const char[] src = payload.view();
+
+    json::JsonDocument doc;
+    doc.init();
+
+    i64 t0 = time::now_ns();
+    long checksum = 0L;
+    int activeTotal = 0;
+    int apSouthTotal = 0;
+
+    for (int iter = 0; iter < iters; ++iter) {
+        if (!doc.parse(src)) {
+            io::println("Error: failed to parse JSON payload");
+            doc.release();
+            payload.release();
+            return 1;
+        }
+        int root = doc.root();
+        int verNode = query_path(doc, root, "meta.service.version");
+        int itemsNode = query_path(doc, root, "items");
+        checksum = checksum + (long)doc.as_int(verNode);
+
+        int count = doc.array_size(itemsNode);
+        int cur = doc.nodes[itemsNode].first_child;
+        int idx = 0;
+        while (cur >= 0 && idx < count) {
+            int score = doc.get_int(cur, "score");
+            bool active = doc.get_bool(cur, "active");
+            int regionNode = doc.find_field(cur, "region");
+            if (active) {
+                checksum = checksum + (long)score;
+                activeTotal = activeTotal + 1;
+            }
+            if (regionNode >= 0 && doc.str_equals(regionNode, "ap-south")) {
+                apSouthTotal = apSouthTotal + 1;
+            }
+            cur = doc.nodes[cur].next_sibling;
+            idx = idx + 1;
+        }
+    }
+
+    i64 t1 = time::now_ns();
+    double elapsedMs = time::elapsed_ms(t0, t1);
+    double mbPerSec = ((double)src.len * (double)iters / (1024.0 * 1024.0)) / (elapsedMs / 1000.0);
+
+    io::print("tamarinjq: records=");
+    io::printInt(numRecords);
+    io::print(" iters=");
+    io::printInt(iters);
+    io::print(" bytes=");
+    io::printInt((int)src.len);
+    io::print(" active=");
+    io::printInt(activeTotal);
+    io::print(" ap_south=");
+    io::printInt(apSouthTotal);
+    io::print(" checksum=");
+    io::print_i64(checksum);
+    io::print(" elapsed_ms=");
+    io::printFloat(elapsedMs);
+    io::print(" throughput_MBs=");
+    io::printlnFloat(mbPerSec);
+
+    doc.release();
+    payload.release();
+
+    // Deterministic verification:
+    // version sum: 19 * 200 = 3800
+    // active: 250 * 200 = 50000, ap-south: 125 * 200 = 25000
+    if (activeTotal != 50000 || apSouthTotal != 25000) {
+        return 2;
+    }
+    return 0;
+}

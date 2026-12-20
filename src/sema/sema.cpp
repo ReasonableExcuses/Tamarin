@@ -709,10 +709,17 @@ bool Sema::analyzeModules(const std::vector<std::shared_ptr<driver::Module>>& mo
                 summary.parameterEffects.resize(fn.params.size(), summary.isExternal ? BorrowEffect::Unknown : BorrowEffect::NoEscape);
                 summary.receiverEffect = summary.isExternal ? BorrowEffect::Unknown : BorrowEffect::NoEscape;
                 checker_.registerFunctionSummary(mangledName, summary);
-                checker_.registerFunctionSummary(origName, summary);
-
                 checker_.registerGlobalFunction(mangledName, fnTy);
-                checker_.registerGlobalFunction(origName, fnTy);
+                if (mangledName != origName) {
+                    // Do not overwrite unmangled main-module or extern "C" symbols
+                    // (e.g., std.file::remove vs extern "C" remove in std.fs).
+                    if (!checker_.getFunctionSummary(origName)) {
+                        checker_.registerFunctionSummary(origName, summary);
+                    }
+                    if (!checker_.findGlobalFunction(origName)) {
+                        checker_.registerGlobalFunction(origName, fnTy);
+                    }
+                }
             } else if (decl->kind == DeclKind::Const) {
                 auto& cd = static_cast<ConstDecl&>(*decl);
                 std::string origName = cd.name;
