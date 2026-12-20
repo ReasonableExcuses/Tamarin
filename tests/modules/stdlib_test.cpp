@@ -1903,3 +1903,65 @@ TAMARIN_TEST(Stdlib, Wave2_FsMetadataAndOps) {
     EXPECT_EQ(ret, 0);
     return true;
 }
+
+TAMARIN_TEST(Stdlib, Wave2_ProcessFmtAndCreateDirAll) {
+    auto tempDir = std::filesystem::temp_directory_path() / "tamarin_test_wave2_proc_fmt";
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+    std::filesystem::create_directories(tempDir, ec);
+
+    std::string nested = (tempDir / "a" / "b" / "c").generic_string();
+    std::string code =
+        "import std.fs as fs;\n"
+        "import std.process as proc;\n"
+        "import std.fmt as fmt;\n"
+        "import std.string as str;\n"
+        "int main() {\n"
+        "    // std.fs::create_dir_all + path_exists (works on directories too)\n"
+        "    if (fs::path_exists(\"" + nested + "\")) return 1;\n"
+        "    if (!fs::create_dir_all(\"" + nested + "\")) return 2;\n"
+        "    if (!fs::path_exists(\"" + nested + "\")) return 3;\n"
+        "    if (!fs::create_dir_all(\"" + nested + "\")) return 4; // idempotent\n"
+        "    // std.fmt\n"
+        "    str::String sb;\n"
+        "    sb.init();\n"
+        "    fmt::format_str_int(sb, \"hello {} #{}\", \"tamarin\", 42L);\n"
+        "    if (sb.view() != \"hello tamarin #42\") return 5;\n"
+        "    sb.release();\n"
+        "    str::String sb2;\n"
+        "    sb2.init();\n"
+        "    fmt::pad_left_int(sb2, 7L, 4, 48); // '0'\n"
+        "    if (sb2.view() != \"0007\") return 6;\n"
+        "    sb2.release();\n"
+        "    // std.process\n"
+        "    int rc = proc::run(\"echo tamarin_ok > nul\");\n"
+        "    str::String out;\n"
+        "    out.init();\n"
+        "    int crc = proc::capture(\"echo cap123\", out);\n"
+        "    if (crc != 0 || out.len < 6) return 7;\n"
+        "    if (out.substr(0, 6) != \"cap123\") return 8;\n"
+        "    out.release();\n"
+        "    return 0;\n"
+        "}\n";
+
+    int ret = -1;
+#ifndef _WIN32
+    // Replace Windows-only "> nul" with POSIX "> /dev/null"
+    auto pos = code.find("> nul");
+    if (pos != std::string::npos) code.replace(pos, 5, "> /dev/null");
+#endif
+    // Ignore unused rc warning in Tamarin code by checking rc == 0
+    auto rcPos = code.find("int rc = proc::run(");
+    if (rcPos != std::string::npos) {
+        auto endLine = code.find('\n', rcPos);
+        if (endLine != std::string::npos) {
+            code.insert(endLine + 1, "    if (rc != 0) return 9;\n");
+        }
+    }
+
+    bool ok = compileAndRunStdlibSnippet(tempDir, "wave2_proc_fmt", code, ret);
+    std::filesystem::remove_all(tempDir, ec);
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(ret, 0);
+    return true;
+}

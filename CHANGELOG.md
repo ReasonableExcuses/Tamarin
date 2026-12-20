@@ -16,7 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Contextual keywords**: Demoted `tag`, `span`, `min`, and `max` to contextual identifiers in `src/lexer/lexer.cpp` while keeping `reduction(min:)` / `reduction(max:)` working (`a9a8771`).
 - **New standard library modules**:
   - `lib/std/path.tmn`, `lib/std/time.tmn`, `lib/std/env.tmn` (`a9a8771`).
-  - `lib/std/fs.tmn`: cross-platform `exists`, `file_size`, `remove_file`, `rename_file`, and `create_dir` (`bfbfcc9`).
+  - `lib/std/fs.tmn`: cross-platform `exists`, `path_exists`, `file_size`, `remove_file`, `rename_file`, `create_dir`, and `create_dir_all`.
+  - `lib/std/process.tmn`: cross-platform `run` and `capture` (stdout capture via `_popen`/`popen`).
+  - `lib/std/fmt.tmn`: lightweight formatting helpers (`append_bool`, `append_line`, `pad_left_int`, `format_str`, `format_int`, `format_str2`, `format_str_int`, `println_*`) built on `std.string`.
+- **Expanded no-escape libc contracts**: Added `popen`, `_popen`, `pclose`, `_pclose`, `system`, `access`, `_access`, `mkdir`, and `_mkdir` to `kNoEscapeLibc` in `src/sema/type_checker.cpp`.
 - **Flagship JSON benchmark (`benchmarks/projects/tamarinjq/`)**: Zero-`unsafe` `jq`-lite query engine measuring **478.84 MB/s** median throughput (`11.26 ms`, `69,120`-byte binary, `971 ms` build) vs Python `3.13.5` `json.loads` at **116.31 MB/s** (`46.36 ms`) with identical checksum `24503800` (`bfbfcc9`).
 - **Forward plan**: Added `fowardPlan.md` aligning v1.0.0 on the C++23 compiler and deferring self-hosting to v2.0 (`64b2cc6`).
 

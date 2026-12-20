@@ -6127,7 +6127,9 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
             "snprintf", "vsnprintf", "printf", "fprintf", "sprintf", "sscanf",
             "puts", "fputs", "strlen", "strnlen", "strcmp", "strncmp",
             "memcmp", "memset", "fwrite", "fread", "fopen", "fclose",
-            "fflush", "remove", "rename", "atoi", "atof", "strtol",
+            "fflush", "remove", "rename", "popen", "_popen", "pclose", "_pclose",
+            "system", "access", "_access", "mkdir", "_mkdir",
+            "atoi", "atof", "strtol",
             "strtoul", "strtoll", "strtoull", "strtod"
         };
         return kNoEscapeLibc.count(name) > 0;

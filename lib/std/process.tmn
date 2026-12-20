@@ -1,0 +1,93 @@
+// ============================================================================
+// std.process - Cross-Platform Subprocess Execution for TAMARIN
+// ============================================================================
+import std.string as str;
+
+@cfg(target_os = "windows")
+extern "C" {
+    *void _popen(*const u8 command, *const u8 mode);
+    int _pclose(*void stream);
+}
+
+@cfg(not(target_os = "windows"))
+extern "C" {
+    *void popen(*const u8 command, *const u8 mode);
+    int pclose(*void stream);
+}
+
+extern "C" {
+    int system(*const u8 command);
+    u64 fread(*void ptr, u64 size, u64 count, *void stream);
+}
+
+// Runs a shell command and returns its exit status (or -1 on invalid command).
+public int run(const char cmd[]) {
+    int n = (int)cmd.len;
+    if (n <= 0 || n >= 1024) {
+        return -1;
+    }
+    u8 buf[1024];
+    for (int i = 0; i < n; ++i) {
+        buf[i] = (u8)cmd[i];
+    }
+    buf[n] = 0u8;
+    return system((*const u8)&buf[0]);
+}
+
+// Runs a shell command, appends its captured stdout to `out`, and returns exit status.
+// Returns -1 if the command is invalid or cannot be spawned.
+@cfg(target_os = "windows")
+public int capture(const char cmd[], str::String& out) {
+    int n = (int)cmd.len;
+    if (n <= 0 || n >= 1024) {
+        return -1;
+    }
+    u8 cmdBuf[1024];
+    for (int i = 0; i < n; ++i) {
+        cmdBuf[i] = (u8)cmd[i];
+    }
+    cmdBuf[n] = 0u8;
+
+    *void fp = _popen((*const u8)&cmdBuf[0], "r");
+    if (fp == null) {
+        return -1;
+    }
+
+    char chunk[512];
+    while (true) {
+        u64 got = fread((*void)&chunk[0], 1u64, 512u64, fp);
+        if (got == 0u64) {
+            break;
+        }
+        out.append(chunk[0..(int)got]);
+    }
+    return _pclose(fp);
+}
+
+@cfg(not(target_os = "windows"))
+public int capture(const char cmd[], str::String& out) {
+    int n = (int)cmd.len;
+    if (n <= 0 || n >= 1024) {
+        return -1;
+    }
+    u8 cmdBuf[1024];
+    for (int i = 0; i < n; ++i) {
+        cmdBuf[i] = (u8)cmd[i];
+    }
+    cmdBuf[n] = 0u8;
+
+    *void fp = popen((*const u8)&cmdBuf[0], "r");
+    if (fp == null) {
+        return -1;
+    }
+
+    char chunk[512];
+    while (true) {
+        u64 got = fread((*void)&chunk[0], 1u64, 512u64, fp);
+        if (got == 0u64) {
+            break;
+        }
+        out.append(chunk[0..(int)got]);
+    }
+    return pclose(fp);
+}
