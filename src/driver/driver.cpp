@@ -265,8 +265,10 @@ int Driver::build() {
     }
 
     // 5. LLVM CodeGen
+    irModule->sourceFile = inputPath.string();
     backend::LLVMCodeGen codegen(*irModule, diag_, options_.clangPath);
     codegen.setTargetTriple(triple);
+    codegen.setDebugInfo(options_.debugInfo, inputPath.string());
     codegen.setEnableMemoryStats(options_.memoryStats);
     if (options_.fastMath) {
         codegen.setFastMath(true);

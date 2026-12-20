@@ -26,6 +26,7 @@ struct DriverOptions {
     std::string targetTriple; // e.g. "x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"
     std::string headerPath;   // for --emit-header <path.h>
     int  optLevel = 0;
+    bool debugInfo = false;
     bool fastMath = false;
     bool emitIR   = false;
     bool emitTIR  = false;

@@ -163,6 +163,10 @@ struct Instruction {
 
     // Multi-way branch cases for Switch: (case_val, target_label)
     std::vector<std::pair<int64_t, std::string>> switchCases;
+
+    // Source location for debug info (-g)
+    uint32_t line = 0;
+    uint32_t column = 0;
 };
 
 // ── Basic Block ─────────────────────────────────────────────────────────────
@@ -199,6 +203,8 @@ struct IRFunction {
     std::string linkage = "";
     bool isExported = false;
     bool isVariadic = false;
+    uint32_t line = 0;
+    uint32_t column = 0;
 
     BasicBlock* createBlock(std::string label) {
         blocks.push_back(std::make_unique<BasicBlock>(std::move(label)));
@@ -227,6 +233,7 @@ struct IRGlobal {
 // ── IR Module ───────────────────────────────────────────────────────────────
 struct IRModule {
     std::string name;
+    std::string sourceFile;
     std::vector<std::unique_ptr<IRFunction>> functions;
     std::vector<IRGlobal> globals;
     std::vector<const sema::Type*> recordTypes;

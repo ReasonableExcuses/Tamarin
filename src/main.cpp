@@ -34,6 +34,7 @@ static void printHelp() {
               << "  -L <dir>, --lib-dir <dir> Add directory to native library search path\n"
               << "  -Wl,<arg>, -Xlinker <arg> Pass argument directly to the linker\n"
               << "  -O0, -O1, -O2, -O3    Optimization levels (-O0: debug, -O2: release)\n"
+              << "  -g                    Emit source-level debug info (DWARF / CodeView PDB)\n"
               << "  --fast-math           Enable aggressive floating-point reassociation and SIMD vectorization\n"
               << "  --dump-ast            Dump parsed Abstract Syntax Tree (AST)\n"
               << "  --emit-tir, --emit-ir Dump Tamarin Intermediate Representation (TIR)\n"
@@ -164,6 +165,8 @@ int main(int argc, char* argv[]) {
             opts.optLevel = 2;
         } else if (arg == "-O3") {
             opts.optLevel = 3;
+        } else if (arg == "-g") {
+            opts.debugInfo = true;
         } else if (arg == "-o") {
             const char* val = requireNextArg(i, arg);
             if (!val) return 1;

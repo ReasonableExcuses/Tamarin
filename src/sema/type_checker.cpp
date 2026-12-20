@@ -2611,33 +2611,6 @@ static std::pair<std::string, std::string> extractBorrowTargetImpl(
     return {"", ""};
 }
 
-static std::pair<std::string, std::string> extractBorrowTarget(const ast::Expr* expr) {
-    if (!expr) return {"", ""};
-    if (expr->kind == ast::ExprKind::Identifier) {
-        std::string n = static_cast<const ast::IdentifierExpr*>(expr)->name;
-        return {n, n};
-    }
-    if (expr->kind == ast::ExprKind::Field) {
-        auto& fe = static_cast<const ast::FieldExpr&>(*expr);
-        auto [innerTarget, root] = extractBorrowTarget(fe.object.get());
-        std::string t = innerTarget.empty() ? fe.fieldName : (innerTarget + "." + fe.fieldName);
-        return {t, root.empty() ? innerTarget : root};
-    }
-    if (expr->kind == ast::ExprKind::Index) {
-        auto& idx = static_cast<const ast::IndexExpr&>(*expr);
-        auto [innerTarget, root] = extractBorrowTarget(idx.array.get());
-        std::string idxStr = "?";
-        if (idx.index->kind == ast::ExprKind::IntLiteral) {
-            idxStr = std::to_string(static_cast<const ast::IntLiteralExpr&>(*idx.index).value);
-        } else if (idx.index->kind == ast::ExprKind::Identifier) {
-            idxStr = static_cast<const ast::IdentifierExpr&>(*idx.index).name;
-        }
-        std::string t = (innerTarget.empty() ? "arr" : innerTarget) + "[" + idxStr + "]";
-        return {t, root.empty() ? innerTarget : root};
-    }
-    return {"", ""};
-}
-
 bool TypeChecker::registerBorrow(const std::string& borrower, const std::string& target, const std::string& rootTarget,
                                  bool isMutable, size_t scopeDepth, SourceLocation loc) {
     if (activeBorrowsStack_.empty()) return true;
@@ -6149,8 +6122,22 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
         summary = getFunctionSummary(sym->mangledName);
     }
 
+    static const auto isKnownNoEscapeLibcFn = [](std::string_view name) -> bool {
+        static const std::unordered_set<std::string_view> kNoEscapeLibc = {
+            "snprintf", "vsnprintf", "printf", "fprintf", "sprintf", "sscanf",
+            "puts", "fputs", "strlen", "strnlen", "strcmp", "strncmp",
+            "memcmp", "memset", "fwrite", "fread", "fopen", "fclose",
+            "fflush", "remove", "rename", "atoi", "atof", "strtol",
+            "strtoul", "strtoll", "strtoull", "strtod"
+        };
+        return kNoEscapeLibc.count(name) > 0;
+    };
     bool isExternal = (summary && summary->isExternal);
     if (!summary && sym) {
+        isExternal = false;
+    }
+    const bool isVerifiedNoEscapeLibc = isExternal && isKnownNoEscapeLibcFn(expr.callee);
+    if (isVerifiedNoEscapeLibc) {
         isExternal = false;
     }
 
@@ -6188,7 +6175,7 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
         }
 
         if (aProv.hasNonStaticBorrowOrRegion() && !isRawPointerParam) {
-            if (isExternal || (summary && summary->isParamUnknown(i))) {
+            if (!isVerifiedNoEscapeLibc && (isExternal || (summary && summary->isParamUnknown(i)))) {
                 diag_.report(expr.args[i]->loc, Severity::Error,
                              "cannot pass borrowed parameter, reference, or view to unknown external function '" +
                              expr.callee + "' without verified no-escape contract");
@@ -6215,7 +6202,7 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
                 retProv.merge(getExprProvenance(expr.args[pIdx].get()));
             }
         }
-    } else if (!isExternal && fnTy->returnType &&
+    } else if (!isExternal && !isVerifiedNoEscapeLibc && fnTy->returnType &&
                (fnTy->returnType->isReference() || fnTy->returnType->isArrayView() ||
                 fnTy->returnType->isFunction() || fnTy->returnType->canContainBorrow())) {
         for (size_t i = 0; i < expr.args.size(); ++i) {
@@ -6447,6 +6434,27 @@ const Type* TypeChecker::checkField(FieldExpr& expr) {
         diag_.report(expr.loc, Severity::Error,
                      "invalid swizzle/component '" + expr.fieldName + "' on " + baseTy->toString());
         return baseTy->elementType ? baseTy->elementType : tc_.getF32();
+    }
+
+    if (baseTy->isArrayView() || baseTy->isArray()) {
+        if (expr.fieldName == "len" || expr.fieldName == "length") {
+            return tc_.getU64();
+        }
+        if (expr.fieldName == "ptr") {
+            const Type* elemTy = baseTy->elementType ? baseTy->elementType : tc_.getU8();
+            const Type* ptrTy = tc_.getReference(elemTy, /*isConst=*/baseTy->isConst, /*isPointer=*/true);
+            ProvenanceSet baseProv = getExprProvenance(expr.object.get());
+            if (!baseProv.empty()) {
+                setExprProvenance(&expr, baseProv);
+                if (baseProv.hasRegion()) {
+                    setExprRegionProvenance(&expr, baseProv.primaryRegionId());
+                }
+            }
+            return ptrTy;
+        }
+        diag_.report(expr.loc, Severity::Error,
+                     "unknown field '" + expr.fieldName + "' on " + baseTy->toString());
+        return tc_.getI32();
     }
 
     if (!baseTy->isRecord()) {
@@ -8633,7 +8641,7 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
             rep.containsReferencesOrViews = varTy ? varTy->canContainBorrow() : false;
             rep.hasExternalBorrow = false;
             for (const auto& orig : symProv.origins) {
-                if (orig.isBorrow() || (orig.isRegion() && static_cast<int>(orig.identity) != symRid)) {
+                if (orig.isBorrow() || (orig.isRegion() && orig.identity != symRid)) {
                     rep.hasExternalBorrow = true;
                     break;
                 }

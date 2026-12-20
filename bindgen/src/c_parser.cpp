@@ -284,7 +284,7 @@ struct FieldVisitorContext {
     CParser* parser;
     CStruct* st;
     bool hasPendingAnon = false;
-    std::string pendingAnonUsr;
+    std::string pendingAnonUsr{};
     int64_t pendingAnonSize = 0;
     int64_t pendingAnonAlign = 1;
 };

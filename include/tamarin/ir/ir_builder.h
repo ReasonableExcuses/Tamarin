@@ -151,6 +151,8 @@ private:
 
     uint32_t nextValueId_ = 0;
     uint32_t nextLabelId_ = 0;
+    uint32_t currentLine_ = 0;
+    uint32_t currentColumn_ = 0;
 
     // Scoped variable bindings stack
     std::vector<std::unordered_map<std::string, Binding>> scopeStack_;

@@ -2881,7 +2881,28 @@ void LLVMCodeGen::emitFunction(const ir::IRFunction& fn, std::ostream& os) {
     std::string fnAttrs = "mustprogress nounwind";
     if (fn.isAlwaysInline) fnAttrs += " alwaysinline";
     if (fn.isNoInline) fnAttrs += " noinline";
-    os << ") " << fnAttrs << " {\n";
+    debugCurrentSPId_ = -1;
+    if (debugInfo_ && debugCUId_ >= 0 && debugFileId_ >= 0 && debugSubTypeId_ >= 0) {
+        uint32_t fnLine = fn.line > 0 ? fn.line : 1;
+        debugCurrentSPId_ = nextDebugMetaId_++;
+        std::string escapedName = escapeLLVMString(fn.name);
+        // Strip trailing \00 inserted by escapeLLVMString
+        if (escapedName.size() >= 3 && escapedName.substr(escapedName.size() - 3) == "\\00") {
+            escapedName.resize(escapedName.size() - 3);
+        }
+        debugMetadataNodes_.push_back(
+            "!" + std::to_string(debugCurrentSPId_) + " = distinct !DISubprogram(name: \"" + escapedName +
+            "\", scope: !" + std::to_string(debugFileId_) +
+            ", file: !" + std::to_string(debugFileId_) +
+            ", line: " + std::to_string(fnLine) +
+            ", type: !" + std::to_string(debugSubTypeId_) +
+            ", scopeLine: " + std::to_string(fnLine) +
+            ", spFlags: DISPFlagDefinition, unit: !" + std::to_string(debugCUId_) +
+            ", retainedNodes: !0)");
+        os << ") " << fnAttrs << " !dbg !" << debugCurrentSPId_ << " {\n";
+    } else {
+        os << ") " << fnAttrs << " {\n";
+    }
 
     std::ostringstream entryAllocaStream;
     std::ostringstream entryParamUnboxStream;
@@ -2998,7 +3019,44 @@ void LLVMCodeGen::emitFunction(const ir::IRFunction& fn, std::ostream& os) {
                 emitLifetimeCall(bodyStream, true, clangMaj, bytes, "%v" + std::to_string(inst.result));
                 blockLifetimes.emplace_back(inst.result, bytes);
             }
-            emitInstruction(inst, bodyStream);
+            if (debugInfo_ && debugCurrentSPId_ >= 0 && inst.line > 0) {
+                std::ostringstream instStream;
+                emitInstruction(inst, instStream);
+                auto locKey = std::make_tuple(inst.line, inst.column, debugCurrentSPId_);
+                auto locIt = debugLocCache_.find(locKey);
+                int32_t locId = 0;
+                if (locIt == debugLocCache_.end()) {
+                    locId = nextDebugMetaId_++;
+                    debugLocCache_.emplace(locKey, locId);
+                    debugMetadataNodes_.push_back(
+                        "!" + std::to_string(locId) + " = !DILocation(line: " +
+                        std::to_string(inst.line) + ", column: " + std::to_string(inst.column) +
+                        ", scope: !" + std::to_string(debugCurrentSPId_) + ")");
+                } else {
+                    locId = locIt->second;
+                }
+                std::string instText = instStream.str();
+                size_t sp = 0;
+                while (sp < instText.size()) {
+                    size_t nl = instText.find('\n', sp);
+                    std::string lineStr = (nl == std::string::npos)
+                        ? instText.substr(sp)
+                        : instText.substr(sp, nl - sp);
+                    bool canAttach = lineStr.starts_with("  ") &&
+                                     lineStr.find(" = alloca ") == std::string::npos &&
+                                     lineStr.find(" = phi ") == std::string::npos &&
+                                     lineStr.find("!dbg ") == std::string::npos;
+                    if (canAttach) {
+                        bodyStream << lineStr << ", !dbg !" << locId << "\n";
+                    } else {
+                        bodyStream << lineStr << "\n";
+                    }
+                    if (nl == std::string::npos) break;
+                    sp = nl + 1;
+                }
+            } else {
+                emitInstruction(inst, bodyStream);
+            }
         }
 
         // Extract any hoisted `;ALLOCA:` lines emitted by C ABI calls into entryAllocaStream
@@ -4082,6 +4140,8 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
 
             if (isFromPtr && isToPtr) {
                 os << "  %v" << inst.result << " = bitcast ptr " << opStr << " to ptr\n";
+            } else if (fromTy && fromTy->isArrayView() && isToPtr) {
+                os << "  %v" << inst.result << " = extractvalue { ptr, i64 } " << opStr << ", 0\n";
             } else if (isFromPtr && toTy && (toTy->isInteger() || toTy->isHandle())) {
                 os << "  %v" << inst.result << " = ptrtoint ptr " << opStr << " to " << toTyStr << "\n";
             } else if (fromTy && (fromTy->isInteger() || fromTy->isHandle() || fromTy->isBool()) && isToPtr) {
@@ -4975,6 +5035,45 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
 bool LLVMCodeGen::emitLLVMIR(std::ostream& os) {
     loopUnrollsUsed_.clear();
     loopMetadataMap_.clear();
+    debugMetadataNodes_.clear();
+    debugLocCache_.clear();
+    debugFileId_ = -1;
+    debugCUId_ = -1;
+    debugSubTypeId_ = -1;
+    debugCurrentSPId_ = -1;
+    nextDebugMetaId_ = 100000;
+    if (debugInfo_) {
+        std::string srcStr = !debugSourceFile_.empty() ? debugSourceFile_ : (!module_.sourceFile.empty() ? module_.sourceFile : (module_.name + ".tmn"));
+        std::filesystem::path srcPath(srcStr);
+        std::string fileName = srcPath.filename().string();
+        std::string dirName = srcPath.parent_path().string();
+        if (dirName.empty()) dirName = ".";
+        auto escDbg = [&](const std::string& s) {
+            std::string e = escapeLLVMString(s);
+            if (e.size() >= 3 && e.substr(e.size() - 3) == "\\00") e.resize(e.size() - 3);
+            return e;
+        };
+        debugFileId_ = nextDebugMetaId_++;
+        debugCUId_ = nextDebugMetaId_++;
+        debugSubTypeId_ = nextDebugMetaId_++;
+        int32_t divVerId = nextDebugMetaId_++;
+        debugMetadataNodes_.push_back("!" + std::to_string(debugFileId_) + " = !DIFile(filename: \"" + escDbg(fileName) + "\", directory: \"" + escDbg(dirName) + "\")");
+        debugMetadataNodes_.push_back("!" + std::to_string(debugCUId_) + " = distinct !DICompileUnit(language: DW_LANG_C99, file: !" + std::to_string(debugFileId_) + ", producer: \"Tamarin 0.18.5\", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)");
+        debugMetadataNodes_.push_back("!" + std::to_string(debugSubTypeId_) + " = !DISubroutineType(types: !0)");
+        debugMetadataNodes_.push_back("!" + std::to_string(divVerId) + " = !{i32 2, !\"Debug Info Version\", i32 3}");
+        std::string flagsList = "!" + std::to_string(divVerId);
+        if (targetTriple_.isWindows()) {
+            int32_t cvId = nextDebugMetaId_++;
+            debugMetadataNodes_.push_back("!" + std::to_string(cvId) + " = !{i32 2, !\"CodeView\", i32 1}");
+            flagsList += ", !" + std::to_string(cvId);
+        } else {
+            int32_t dwarfVerId = nextDebugMetaId_++;
+            debugMetadataNodes_.push_back("!" + std::to_string(dwarfVerId) + " = !{i32 7, !\"Dwarf Version\", i32 4}");
+            flagsList += ", !" + std::to_string(dwarfVerId);
+        }
+        debugMetadataNodes_.push_back("!llvm.dbg.cu = !{!" + std::to_string(debugCUId_) + "}");
+        debugMetadataNodes_.push_back("!llvm.module.flags = !{" + flagsList + "}");
+    }
     functionMap_.clear();
     emittedExternDecls_.clear();
     definedFunctions_.clear();
@@ -5013,6 +5112,9 @@ bool LLVMCodeGen::emitLLVMIR(std::ostream& os) {
             os << ", !{!\"llvm.loop.unroll.disable\"}";
         }
         os << "}\n";
+    }
+    for (const auto& node : debugMetadataNodes_) {
+        os << node << "\n";
     }
     return true;
 }
@@ -5100,6 +5202,12 @@ std::vector<std::string> LLVMCodeGen::buildBaseClangArgs(int optLevel) const {
     std::vector<std::string> args;
     args.push_back(clangPath_);
     args.push_back("-O" + std::to_string(optLevel));
+    if (debugInfo_) {
+        args.push_back("-g");
+        if (targetTriple_.isWindows()) {
+            args.push_back("-gcodeview");
+        }
+    }
     std::string archFlag = resolveArchFlag(targetCPU_, targetTriple_);
     if (!archFlag.empty()) args.push_back(archFlag);
     if (optLevel >= 2) {
@@ -5567,6 +5675,10 @@ bool LLVMCodeGen::compileToExecutable(const std::filesystem::path& llPath,
     appendMacOSSysrootIfNeeded(args, targetTriple_);
     if (targetTriple_.isWindows()) {
         args.push_back("-fuse-ld=lld");
+        if (debugInfo_) {
+            args.push_back("-Xlinker");
+            args.push_back("/DEBUG");
+        }
         if (crtLinkage_ == CrtLinkage::Static) {
             args.push_back("-fms-runtime-lib=static");
             args.push_back("-Xlinker"); args.push_back("/DEFAULTLIB:libcmt.lib");

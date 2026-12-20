@@ -119,25 +119,25 @@ struct Type {
     const Type* elementType = nullptr;   // for Array, ArrayView, and Reference
     int64_t     arraySize   = -1;        // for fixed Array (-1 = inferred/unknown)
     const Type* returnType  = nullptr;   // for Function
-    std::vector<const Type*> paramTypes; // for Function
-    std::vector<const ast::Expr*> defaultArgs; // for Function
+    std::vector<const Type*> paramTypes{}; // for Function
+    std::vector<const ast::Expr*> defaultArgs{}; // for Function
     bool        isVariadic  = false;     // for C variadic Function
-    std::string name;                    // for Named types
+    std::string name{};                  // for Named types
 
     // Struct / Class metadata
-    std::string structName;
-    std::vector<StructFieldType> structFields;
+    std::string structName{};
+    std::vector<StructFieldType> structFields{};
     size_t structSize = 0;
     size_t structAlignment = 1;
     int layoutDirective = 0; // cast from ast::LayoutDirective
 
     // OOP metadata
-    std::string baseClassName;
+    std::string baseClassName{};
     const Type* baseClass = nullptr;
-    std::vector<MethodType> methods;
-    std::vector<ConstructorType> constructors;
-    std::unique_ptr<DestructorType> destructor;
-    std::vector<std::string> vtable;
+    std::vector<MethodType> methods{};
+    std::vector<ConstructorType> constructors{};
+    std::unique_ptr<DestructorType> destructor{};
+    std::vector<std::string> vtable{};
     bool isPolymorphic = false;
     bool isAbstract = false;
     bool isClassType = false;

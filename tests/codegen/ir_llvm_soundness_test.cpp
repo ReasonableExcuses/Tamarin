@@ -1232,3 +1232,93 @@ TAMARIN_TEST(IRLLVMSoundness, Wave2_VariadicExternCAndPromotions) {
     EXPECT_EQ(exitCode, 0);
     return true;
 }
+
+TAMARIN_TEST(IRLLVMSoundness, MilestoneA_SliceLenPtrLibcNoEscapeAndDebugInfo) {
+    // 1. ArrayView and Array .len / .length / .ptr + verified libc no-escape on local stack buffer
+    const std::string sliceSrc =
+        "extern \"C\" int snprintf(*u8 buf, u64 cap, *const u8 fmt, ...);\n"
+        "int checkSlice(const u8[] s) {\n"
+        "    if (s.len != 5 || s.length != 5) return 1;\n"
+        "    *const u8 p = s.ptr;\n"
+        "    if (p == null) return 2;\n"
+        "    return 0;\n"
+        "}\n"
+        "int main() {\n"
+        "    const u8[] msg = \"hello\";\n"
+        "    if (checkSlice(msg) != 0) return 1;\n"
+        "    u8 localBuf[32];\n"
+        "    u8 localWord[3] = { 111, 107, 0 };\n"
+        "    if (localBuf.len != 32 || localWord.length != 3) return 2;\n"
+        "    int n = snprintf(localBuf.ptr, localBuf.len, \"%s\", localWord.ptr);\n"
+        "    if (n != 2 || localBuf[0] != 111 || localBuf[1] != 107 || localBuf[2] != 0) return 3;\n"
+        "    return 0;\n"
+        "}\n";
+    int exitCode = -1;
+    EXPECT_TRUE(compileAndRunSoundness(sliceSrc, 1, exitCode));
+    EXPECT_EQ(exitCode, 0);
+
+    // 2. Unknown/unsafe external functions (e.g. free) still reject safe stack buffers
+    EXPECT_FALSE(checkValid(
+        "extern \"C\" void free(int* p);\n"
+        "int main() {\n"
+        "    int stack_arr[8];\n"
+        "    stack_arr[0] = 1;\n"
+        "    free(stack_arr);\n"
+        "    return 0;\n"
+        "}\n"));
+
+    // 3. -g debug info emits valid LLVM DI metadata and compiles cleanly with CodeView/DWARF
+    const std::string dbgSrc =
+        "int helper(int a) {\n"
+        "    int b = a + 1;\n"
+        "    return b * 2;\n"
+        "}\n"
+        "int main() {\n"
+        "    return helper(20) == 42 ? 0 : 1;\n"
+        "}\n";
+    tamarin::SourceManager sm;
+    auto fid = sm.addSource("dbg_sample.tmn", dbgSrc);
+    std::ostringstream errs;
+    tamarin::DiagnosticEngine diag(sm, errs);
+    tamarin::lexer::Lexer lex(sm, fid, diag);
+    tamarin::parser::Parser p(lex, diag);
+    auto prog = p.parseProgram();
+    EXPECT_FALSE(diag.hasErrors());
+    tamarin::sema::Sema sema(diag);
+    EXPECT_TRUE(sema.analyze(prog));
+    tamarin::ir::IRBuilder builder(sema.checker());
+    auto mod = builder.buildModule(prog, "dbg_sample");
+    EXPECT_TRUE(mod != nullptr);
+    mod->sourceFile = "dbg_sample.tmn";
+
+    tamarin::backend::LLVMCodeGen cg(*mod, diag);
+    cg.setDebugInfo(true, "dbg_sample.tmn");
+    std::ostringstream irOs;
+    EXPECT_TRUE(cg.emitLLVMIR(irOs));
+    std::string irText = irOs.str();
+    EXPECT_TRUE(irText.find("!llvm.dbg.cu") != std::string::npos);
+    EXPECT_TRUE(irText.find("!DICompileUnit(") != std::string::npos);
+    EXPECT_TRUE(irText.find("!DIFile(") != std::string::npos);
+    EXPECT_TRUE(irText.find("!DISubprogram(") != std::string::npos);
+    EXPECT_TRUE(irText.find("!DILocation(") != std::string::npos);
+    EXPECT_TRUE(irText.find("!dbg !") != std::string::npos);
+
+    auto tempDir = std::filesystem::temp_directory_path() / "tamarin_dbg_smoke";
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+    std::filesystem::create_directories(tempDir, ec);
+    auto llPath = tempDir / "dbg_sample.ll";
+    auto exePath = tempDir / ("dbg_sample" + cg.getTargetTriple().executableExtension());
+    EXPECT_TRUE(cg.emitLLVMIRToFile(llPath));
+    EXPECT_TRUE(cg.compileToExecutable(llPath, exePath, 0));
+    EXPECT_TRUE(std::filesystem::exists(exePath));
+#ifdef _WIN32
+    auto pdbPath = tempDir / "dbg_sample.pdb";
+    EXPECT_TRUE(std::filesystem::exists(pdbPath));
+    EXPECT_TRUE(std::filesystem::file_size(pdbPath) > 0);
+#endif
+    int dbgExit = runCommand("\"" + exePath.string() + "\"");
+    EXPECT_EQ(dbgExit, 0);
+    std::filesystem::remove_all(tempDir, ec);
+    return true;
+}

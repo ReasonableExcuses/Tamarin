@@ -122,6 +122,10 @@ Instruction& IRBuilder::emit(Opcode op, const sema::Type* type) {
 }
 
 Instruction& IRBuilder::emit(Instruction inst) {
+    if (inst.line == 0 && currentLine_ > 0) {
+        inst.line = currentLine_;
+        inst.column = currentColumn_;
+    }
     if (currentBlock_ && !currentBlock_->hasTerminator()) {
         currentBlock_->instructions.push_back(std::move(inst));
         return currentBlock_->instructions.back();
@@ -1857,6 +1861,19 @@ void IRBuilder::lowerFunction(FunctionDecl& fn) {
     irFn->linkage = fn.linkage;
     irFn->isExported = fn.isExported;
     irFn->isVariadic = fn.isVariadic;
+    irFn->line = fn.loc.line;
+    irFn->column = fn.loc.column;
+    uint32_t prevLine = currentLine_;
+    uint32_t prevCol = currentColumn_;
+    currentLine_ = fn.loc.line;
+    currentColumn_ = fn.loc.column;
+    struct FnLocRestore {
+        uint32_t& curL;
+        uint32_t& curC;
+        uint32_t oldL;
+        uint32_t oldC;
+        ~FnLocRestore() { curL = oldL; curC = oldC; }
+    } locGuard{currentLine_, currentColumn_, prevLine, prevCol};
 
     if (!fn.body) {
         for (auto& p : fn.params) {
@@ -2153,6 +2170,20 @@ void IRBuilder::lowerStmt(Stmt& stmt) {
         int& d;
         ~StmtDepthScope() { --d; }
     } scope{stmtDepth_};
+
+    uint32_t prevLine = currentLine_;
+    uint32_t prevCol = currentColumn_;
+    if (stmt.loc.line > 0) {
+        currentLine_ = stmt.loc.line;
+        currentColumn_ = stmt.loc.column;
+    }
+    struct StmtLocRestore {
+        uint32_t& curL;
+        uint32_t& curC;
+        uint32_t oldL;
+        uint32_t oldC;
+        ~StmtLocRestore() { curL = oldL; curC = oldC; }
+    } locGuard{currentLine_, currentColumn_, prevLine, prevCol};
 
     switch (stmt.kind) {
         case StmtKind::Block:    lowerBlock(static_cast<BlockStmt&>(stmt)); break;
@@ -3105,7 +3136,10 @@ ValueId IRBuilder::lowerMatchImpl(Expr& targetExpr,
                 bindStore.op2    = targetVal;
                 emit(bindStore);
 
-                setBinding(bName, Binding{ bindSlot.result, targetTy });
+                Binding b{};
+                b.ptr = bindSlot.result;
+                b.type = targetTy;
+                setBinding(bName, std::move(b));
             }
         } else if (pat.kind == MatchPatternKind::Variant && targetTy->isEnum()) {
             int vIdx = targetTy->getVariantIndex(pat.variantName);
@@ -3164,7 +3198,9 @@ ValueId IRBuilder::lowerMatchImpl(Expr& targetExpr,
                         storeSub.op2    = extractedVal;
                         emit(storeSub);
 
-                        Binding b{ subSlot.result, pTy };
+                        Binding b{};
+                        b.ptr = subSlot.result;
+                        b.type = pTy;
                         if (pTy && pTy->hasNonTrivialDestructor()) {
                             b.dropFlag = createDropFlag(true);
                             pendingNonTrivial.push_back({ subSlot.result, pTy });
@@ -8827,6 +8863,38 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
                 emit(ext);
                 return ext.result;
             }
+            if (baseTy && (baseTy->isArrayView() || baseTy->isArray())) {
+                auto arrVal = lowerExpr(*fe.object);
+                if (fe.fieldName == "len" || fe.fieldName == "length") {
+                    Instruction lenInst;
+                    lenInst.opcode = Opcode::GetLen;
+                    lenInst.result = nextValueId();
+                    lenInst.op1    = arrVal;
+                    lenInst.type   = checker_.context().getU64();
+                    emit(lenInst);
+                    return lenInst.result;
+                }
+                if (fe.fieldName == "ptr") {
+                    auto retTy = checker_.getExprType(&expr);
+                    if (baseTy->isArrayView()) {
+                        Instruction castPtr;
+                        castPtr.opcode = Opcode::Cast;
+                        castPtr.result = nextValueId();
+                        castPtr.op1    = arrVal;
+                        castPtr.type   = retTy;
+                        emit(castPtr);
+                        return castPtr.result;
+                    }
+                    Instruction gep;
+                    gep.opcode = Opcode::GetArrayElemPtr;
+                    gep.result = nextValueId();
+                    gep.op1    = arrVal;
+                    gep.op2    = emitIntConstant(0, checker_.context().getI64());
+                    gep.type   = retTy;
+                    emit(gep);
+                    return gep.result;
+                }
+            }
             if (baseTy && baseTy->isHandle()) {
                 auto hVal = lowerExpr(*fe.object);
                 auto retTy = checker_.getExprType(&expr);
@@ -8939,7 +9007,7 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
                 } else {
                     int userOffset = structTy->isPolymorphic ? 1 : 0;
                     fIdx = static_cast<int>(i) + userOffset;
-                    if (fIdx < structTy->structFields.size()) sft = &structTy->structFields[fIdx];
+                    if (fIdx >= 0 && static_cast<size_t>(fIdx) < structTy->structFields.size()) sft = &structTy->structFields[fIdx];
                 }
                 if (fIdx < 0 || !sft) continue;
 

@@ -53,6 +53,12 @@ public:
     void setTargetCPU(std::string cpu) { targetCPU_ = std::move(cpu); }
     const std::string& getTargetCPU() const { return targetCPU_; }
 
+    void setDebugInfo(bool enable, std::string sourceFile = "") {
+        debugInfo_ = enable;
+        debugSourceFile_ = std::move(sourceFile);
+    }
+    bool getDebugInfo() const { return debugInfo_; }
+
     /// Emit LLVM IR assembly (.ll) to the given output stream.
     bool emitLLVMIR(std::ostream& os);
 
@@ -177,6 +183,15 @@ private:
     uint32_t callOpId_ = 0;
     bool enableMemoryStats_{false};
     bool fastMath_{false};
+    bool debugInfo_{false};
+    std::string debugSourceFile_;
+    int32_t debugFileId_ = -1;
+    int32_t debugCUId_ = -1;
+    int32_t debugSubTypeId_ = -1;
+    int32_t debugCurrentSPId_ = -1;
+    int32_t nextDebugMetaId_ = 100000;
+    std::vector<std::string> debugMetadataNodes_;
+    std::map<std::tuple<uint32_t, uint32_t, int32_t>, int32_t> debugLocCache_;
     CrtLinkage crtLinkage_{CrtLinkage::Dynamic};
     target::TargetTriple targetTriple_ = target::TargetTriple::getHost();
     std::string targetCPU_;
