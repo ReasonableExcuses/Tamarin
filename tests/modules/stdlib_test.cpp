@@ -1821,3 +1821,48 @@ TAMARIN_TEST(Stdlib, FileNulPaddedSeekBinaryStringAndAlgo) {
     EXPECT_TRUE(trapStrGet != 0);
     return true;
 }
+
+TAMARIN_TEST(Stdlib, Wave1_PathTimeEnvAndContextualKeywords) {
+    auto tempDir = std::filesystem::temp_directory_path() / "tamarin_test_wave1_stdlib";
+    int ret = -1;
+    bool ok = compileAndRunStdlibSnippet(tempDir, "wave1_stdlib",
+        "import std.path as path;\n"
+        "import std.time as time;\n"
+        "import std.env as env;\n"
+        "int main() {\n"
+        "    // Contextual keywords demoted to normal identifiers\n"
+        "    int tag = 7;\n"
+        "    int span = 3;\n"
+        "    int min = 1;\n"
+        "    int max = 10;\n"
+        "    if (tag + span != max || min != 1) return 1;\n"
+        "    // reduction(min:)/reduction(max:) still work contextually\n"
+        "    int vals[4]; vals[0] = 9; vals[1] = 2; vals[2] = 15; vals[3] = 4;\n"
+        "    int lo = 100;\n"
+        "    int hi = -100;\n"
+        "    parallel (reduction(min: lo), reduction(max: hi)) for (int i = 0; i < 4; i++) {\n"
+        "        if (vals[i] < lo) lo = vals[i];\n"
+        "        if (vals[i] > hi) hi = vals[i];\n"
+        "    }\n"
+        "    if (lo != 2 || hi != 15) return 2;\n"
+        "    // std.path\n"
+        "    if (!path::is_absolute(\"C:/foo/bar.tmn\")) return 3;\n"
+        "    if (path::is_absolute(\"foo/bar.tmn\")) return 4;\n"
+        "    if (path::file_name(\"dir/sub/app.tmn\") != \"app.tmn\") return 5;\n"
+        "    if (path::parent(\"dir/sub/app.tmn\") != \"dir/sub\") return 6;\n"
+        "    if (!path::has_extension(\"dir/sub/app.tmn\", \"tmn\")) return 7;\n"
+        "    if (path::stem(\"dir/sub/app.tmn\") != \"app\") return 8;\n"
+        "    // std.time\n"
+        "    i64 t0 = time::now_ns();\n"
+        "    time::sleep_ms(5u32);\n"
+        "    i64 t1 = time::now_ns();\n"
+        "    if (t0 <= 0i64 || t1 < t0) return 9;\n"
+        "    if (time::elapsed_ms(t0, t1) < 0.0) return 10;\n"
+        "    // std.env\n"
+        "    if (!env::has_var(\"PATH\") && !env::has_var(\"HOME\")) return 11;\n"
+        "    return 0;\n"
+        "}\n", ret);
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(ret, 0);
+    return true;
+}

@@ -1,0 +1,82 @@
+// ============================================================================
+// std.time - Cross-Platform Monotonic Clock and Sleep Utilities for TAMARIN
+// ============================================================================
+
+@cfg(target_os = "windows")
+extern "C" {
+    int QueryPerformanceCounter(*i64 count);
+    int QueryPerformanceFrequency(*i64 freq);
+    void Sleep(u32 ms);
+}
+
+@cfg(not(target_os = "windows"))
+@c_layout
+struct TimeSpec {
+    long tv_sec;
+    long tv_nsec;
+};
+
+@cfg(not(target_os = "windows"))
+extern "C" {
+    int clock_gettime(int clk_id, *TimeSpec tp);
+    int usleep(u32 usec);
+}
+
+@cfg(target_os = "windows")
+public i64 now_ns() {
+    i64 freq = 0i64;
+    i64 counter = 0i64;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&counter);
+    if (freq <= 0i64) {
+        return 0i64;
+    }
+    i64 sec = counter / freq;
+    i64 rem = counter - sec * freq;
+    return sec * 1000000000i64 + (rem * 1000000000i64) / freq;
+}
+
+@cfg(target_os = "macos")
+public i64 now_ns() {
+    TimeSpec ts;
+    ts.tv_sec = 0L;
+    ts.tv_nsec = 0L;
+    // CLOCK_MONOTONIC on Darwin is 6
+    clock_gettime(6, &ts);
+    return ts.tv_sec * 1000000000i64 + ts.tv_nsec;
+}
+
+@cfg(target_os = "linux")
+public i64 now_ns() {
+    TimeSpec ts;
+    ts.tv_sec = 0L;
+    ts.tv_nsec = 0L;
+    // CLOCK_MONOTONIC on Linux is 1
+    clock_gettime(1, &ts);
+    return ts.tv_sec * 1000000000i64 + ts.tv_nsec;
+}
+
+public double now_ms() {
+    return (double)now_ns() / 1000000.0;
+}
+
+public double elapsed_ms(i64 startNs, i64 endNs) {
+    return (double)(endNs - startNs) / 1000000.0;
+}
+
+@cfg(target_os = "windows")
+public void sleep_ms(u32 ms) {
+    Sleep(ms);
+}
+
+@cfg(not(target_os = "windows"))
+public void sleep_ms(u32 ms) {
+    u32 remaining = ms;
+    while (remaining > 1000u32) {
+        usleep(1000000u32);
+        remaining = remaining - 1000u32;
+    }
+    if (remaining > 0u32) {
+        usleep(remaining * 1000u32);
+    }
+}

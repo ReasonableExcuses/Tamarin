@@ -1,0 +1,107 @@
+// ============================================================================
+// std.path - Cross-Platform Path Slice Utilities for TAMARIN
+// ============================================================================
+
+public bool is_sep(char c) {
+    return c == 47 || c == 92; // '/' or '\\'
+}
+
+@cfg(target_os = "windows")
+public char separator() {
+    return 92; // '\\'
+}
+
+@cfg(not(target_os = "windows"))
+public char separator() {
+    return 47; // '/'
+}
+
+public bool is_absolute(const char p[]) {
+    int n = (int)p.len;
+    if (n <= 0) {
+        return false;
+    }
+    if (is_sep(p[0])) {
+        return true;
+    }
+    if (n >= 3 && p[1] == 58 && is_sep(p[2])) {
+        char d = p[0];
+        bool isUpper = d >= 65 && d <= 90;
+        bool isLower = d >= 97 && d <= 122;
+        return isUpper || isLower;
+    }
+    return false;
+}
+
+public const char[] file_name(const char p[]) {
+    int n = (int)p.len;
+    while (n > 0 && is_sep(p[n - 1])) {
+        n = n - 1;
+    }
+    if (n <= 0) {
+        return "";
+    }
+    int i = n - 1;
+    while (i >= 0 && !is_sep(p[i])) {
+        i = i - 1;
+    }
+    return p[(i + 1)..n];
+}
+
+public const char[] parent(const char p[]) {
+    int n = (int)p.len;
+    while (n > 0 && is_sep(p[n - 1])) {
+        n = n - 1;
+    }
+    if (n <= 0) {
+        return "";
+    }
+    int i = n - 1;
+    while (i >= 0 && !is_sep(p[i])) {
+        i = i - 1;
+    }
+    if (i < 0) {
+        return "";
+    }
+    if (i == 0) {
+        return p[0..1];
+    }
+    while (i > 0 && is_sep(p[i - 1])) {
+        i = i - 1;
+    }
+    if (i == 0) {
+        return p[0..1];
+    }
+    return p[0..i];
+}
+
+public const char[] extension(const char p[]) {
+    const char[] name = file_name(p);
+    int n = (int)name.len;
+    int i = n - 1;
+    while (i > 0) {
+        if (name[i] == 46) { // '.'
+            return name[(i + 1)..n];
+        }
+        i = i - 1;
+    }
+    return "";
+}
+
+public const char[] stem(const char p[]) {
+    const char[] name = file_name(p);
+    int n = (int)name.len;
+    int i = n - 1;
+    while (i > 0) {
+        if (name[i] == 46) { // '.'
+            return name[0..i];
+        }
+        i = i - 1;
+    }
+    return name;
+}
+
+public bool has_extension(const char p[], const char ext[]) {
+    const char[] actual = extension(p);
+    return actual == ext;
+}
