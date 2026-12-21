@@ -5375,7 +5375,7 @@ void IRBuilder::lowerParallelFor(ParallelForStmt& stmt) {
             return emitIntConstant(0, ty);
         };
 
-        auto loadCtxSlot = [&](size_t idx) -> ValueId {
+        auto loadCtxSlot = [&](size_t idx, const sema::Type* outTy = nullptr) -> ValueId {
             Instruction gepPtr;
             gepPtr.opcode = Opcode::GetArrayElemPtr;
             gepPtr.result = nextValueId();
@@ -5388,14 +5388,17 @@ void IRBuilder::lowerParallelFor(ParallelForStmt& stmt) {
             loadPtr.opcode = Opcode::Load;
             loadPtr.result = nextValueId();
             loadPtr.op1    = gepPtr.result;
-            loadPtr.type   = ptrTy;
+            loadPtr.type   = outTy ? outTy : ptrTy;
             emit(loadPtr);
             return loadPtr.result;
         };
 
         // Unpack context in worker
         for (size_t k = 0; k < capturedNames.size(); ++k) {
-            ValueId outerPtr = loadCtxSlot(k);
+            const sema::Type* capTy = capturedBindings[k].type;
+            const sema::Type* slotPtrTy =
+                (capTy && capTy->isArray()) ? checker_.context().getReference(capTy) : ptrTy;
+            ValueId outerPtr = loadCtxSlot(k, slotPtrTy);
 
             auto itRed = redMap.find(capturedNames[k]);
             if (itRed != redMap.end()) {

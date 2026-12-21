@@ -1418,3 +1418,50 @@ TAMARIN_TEST(RuntimeConcurrency, SharedLibraryUnloadAndShutdownSafe) {
     std::filesystem::remove(dllPath, ec);
     return true;
 }
+
+TAMARIN_TEST(RuntimeConcurrency, SoAArrayInParallelFor) {
+    // Regression test: captured @layout(scan) SoA array inside parallel for
+    // must keep Reference<Array> type instead of decaying to *void.
+    std::string src =
+        "@layout(scan)\n"
+        "struct Vec2SoA { float x; float y; };\n"
+        "int main() {\n"
+        "    Vec2SoA pts[64];\n"
+        "    parallel for (int i = 0; i < 64; i++) {\n"
+        "        pts[i].x = (float)i * 2.0f;\n"
+        "        pts[i].y = (float)i + 1.0f;\n"
+        "    }\n"
+        "    int sum = 0;\n"
+        "    for (int i = 0; i < 64; ++i) {\n"
+        "        sum += (int)pts[i].x + (int)pts[i].y;\n"
+        "    }\n"
+        "    return (sum == 6112) ? 0 : 1;\n"
+        "}\n";
+
+    tamarin::SourceManager sm;
+    auto fileId = sm.addSource("test_soa_pfor.tmn", src);
+    std::ostringstream errs;
+    tamarin::DiagnosticEngine diag(sm, errs);
+    tamarin::lexer::Lexer lex(sm, fileId, diag);
+    tamarin::parser::Parser p(lex, diag);
+    auto prog = p.parseProgram();
+    EXPECT_FALSE(diag.hasErrors());
+    tamarin::sema::Sema sema(diag);
+    EXPECT_TRUE(sema.analyze(prog));
+    tamarin::ir::IRBuilder irBuilder(sema.checker());
+    auto mod = irBuilder.buildModule(prog, "test_soa_pfor");
+    EXPECT_TRUE(mod != nullptr);
+
+    tamarin::backend::LLVMCodeGen codegen(*mod, diag);
+    auto tempDir = std::filesystem::temp_directory_path();
+    auto llPath = tempDir / "tamarin_soa_pfor.ll";
+    auto exePath = tempDir / ("tamarin_soa_pfor" + std::string(codegen.getTargetTriple().executableExtension()));
+    EXPECT_TRUE(codegen.emitLLVMIRToFile(llPath));
+    EXPECT_TRUE(codegen.compileToExecutable(llPath, exePath, 2));
+    int rc = std::system(("\"" + exePath.string() + "\"").c_str());
+    std::error_code ec;
+    std::filesystem::remove(llPath, ec);
+    std::filesystem::remove(exePath, ec);
+    EXPECT_EQ(rc, 0);
+    return true;
+}

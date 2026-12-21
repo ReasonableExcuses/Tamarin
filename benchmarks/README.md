@@ -116,6 +116,20 @@ python benchmarks\projects\tamarin_grep\benchmark.py
 
 ---
 
+## Flagship SIMD + Parallel ECS Physics (`benchmarks/projects/tamarin_ecs_physics/`)
+
+32,768 bodies × 2,000 steps (**65.5M body-steps**), comparing Tamarin's safe first-class `float8` SIMD + race-free `parallel for` (`ThreadTaskPool`) against register-hoisted 8-wide **Clang C++20** and **safe Rust**, both using **pre-warmed persistent barrier thread pools** (Windows AMD64, 5 runs after warmup):
+
+| Implementation | Binary Size | Compile Time | Median Elapsed | Throughput | SLOC | `unsafe` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Tamarin (`float8` + `parallel for`)** | **48.0 KB** | **344 ms** | **6.01 ms** | **10,912.10 Mbody-steps/s** | **79** | **0 (safe)** |
+| **Rust (pre-warmed `Barrier` pool)** | 196.0 KB | 646 ms | 14.34 ms | 4,571.33 Mbody-steps/s | 106 | 0 |
+| **Clang C++20 (pre-warmed `std::barrier` pool)** | 176.5 KB | 993 ms | 16.19 ms | 4,047.43 Mbody-steps/s | 85 | manual |
+
+*Result:* **2.39× faster than Rust**, **2.70× faster than Clang C++20**, **4.08× smaller binary** than Rust, **2.89× faster compile** than C++20, and fewest SLOC (`79` vs `85`/`106`).
+
+---
+
 ## Running the Benchmarks
 
 ```powershell

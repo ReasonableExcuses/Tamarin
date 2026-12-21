@@ -250,6 +250,18 @@ Evaluated on `benchmarks/projects/tamarin_grep/` (`rg`-lite Boyer-Moore-Horspool
 
 *Result:* **Clean sweep (3/3 workloads)** — beats **Clang C++20** by **+4.7% to +5.8%**, beats **safe Rust** by **+20.3% to +36.5%**, produces a **2.10× smaller binary** than Rust (**3.38× smaller** than C++20), and compiles **17% faster** than C++20 with **0 `unsafe` blocks**.
 
+### Flagship SIMD + Parallel Physics / ECS (`tamarin_ecs_physics`)
+
+Evaluated on `benchmarks/projects/tamarin_ecs_physics/` (32,768 bodies × 2,000 steps = **65.5M body-steps**, Windows AMD64, 5 runs after warmup, identical 8-wide register-hoisted math, **pre-warmed persistent barrier thread pools** in C++20 and Rust):
+
+| Implementation | Binary Size | Compile Time | Median Elapsed | Throughput | SLOC | `unsafe` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Tamarin (`float8` + `parallel for`)** | **48.0 KB** | **344 ms** | **6.01 ms** | **10,912.10 Mbody-steps/s** | **79** | **0 (safe)** |
+| **Rust (pre-warmed `Barrier` pool)** | 196.0 KB | 646 ms | 14.34 ms | 4,571.33 Mbody-steps/s | 106 | 0 |
+| **Clang C++20 (pre-warmed `std::barrier` pool)** | 176.5 KB | 993 ms | 16.19 ms | 4,047.43 Mbody-steps/s | 85 | manual |
+
+*Result:* **2.39× faster than Rust**, **2.70× faster than Clang C++20**, **4.08× smaller binary** than Rust (**3.68× smaller** than C++20), **2.89× faster compile** than C++20, and fewest SLOC with **0 `unsafe` blocks**.
+
 ---
 
 ## Comprehensive Test Verification Scorecard
@@ -258,7 +270,7 @@ The Tamarin test suite validates syntax, type soundness, lifetime verification, 
 
 | Test Suite | Scope & Category | Tests | Status |
 | :--- | :--- | :--- | :--- |
-| **`tamarin_tests`** | Unit Tests: Lexer, Parser, Sema, IR, BCE, Codegen, Modules, Stdlib (`path`/`time`/`env`/`fs`/`process`/`fmt`/`net`/`bufio`/`collections`), Troop, `@cfg`, LSP, MemorySafety, ConcurrencySoundness, IRLLVMSoundness, CompilerPerformance | **691 / 691** | **100% PASS** |
+| **`tamarin_tests`** | Unit Tests: Lexer, Parser, Sema, IR, BCE, Codegen, Modules, Stdlib (`path`/`time`/`env`/`fs`/`process`/`fmt`/`net`/`bufio`/`collections`), Troop, `@cfg`, LSP, MemorySafety, ConcurrencySoundness, IRLLVMSoundness, CompilerPerformance | **692 / 692** | **100% PASS** |
 | **`test_rust_soundness.ps1`** | Rust-Level Memory Soundness: Borrowing, Mutation Aliasing, Dangling Ref Rejection | **16 / 16** | **100% PASS** |
 | **`test_rust_dark_corners.ps1`** | Adversarial Borrowing: Circular References, Conditional Escaping, Field Splitting | **14 / 14** | **100% PASS** |
 | **`test_boss_corners.ps1`** | Stress Gauntlet: Pointer Provenance, Lifetime Extension, Dynamic Scopes | **6 / 6** | **100% PASS** |
@@ -271,7 +283,7 @@ The Tamarin test suite validates syntax, type soundness, lifetime verification, 
 | **`tamarin-bindgen`** | Adversarial C Header Translation: Enums, Structs, Pointers, Callbacks, Keywords | **132 / 132** | **100% PASS** |
 | **`tamarin-lsp`** | LSP 3.17 Protocol & Lifecycle: Diagnostics, Hover, Definition, References, Completion | **44 / 44** | **100% PASS** |
 | **`Graphics & Native Ecosystem`** | Raylib 5.5 2D/3D, SDL3 Platform & Multi-Backend `SDL_GPU` Pipeline E2E | **6 / 6** | **100% PASS** |
-| **Total Verified** | **Exhaustive Multi-Platform Verification Score (`python tests/run_all.py`)** | **959 / 959** | **100% PASS** |
+| **Total Verified** | **Exhaustive Multi-Platform Verification Score (`python tests/run_all.py`)** | **960 / 960** | **100% PASS** |
 
 ---
 

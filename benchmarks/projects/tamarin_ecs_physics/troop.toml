@@ -1,0 +1,4 @@
+[package]
+name = "tamarin_ecs_physics"
+version = "0.1.0"
+entry = "src/main.tmn"

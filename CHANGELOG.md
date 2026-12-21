@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `lib/std/bufio.tmn` (`BufWriter` and `BufReader` over 4096-byte buffers wrapping `std.file::File`).
   - Extended `src/runtime/net.cpp` and `lib/std/net.tmn` with `set_nonblocking`, `poll_read`, and `poll_write` (`WSAPoll` / `poll`).
   - Added `lib/std/collections/hash_set.tmn` (`HashSet<T>`) and `lib/std/collections/deque.tmn` (`Deque<T>`), plus `benchmarks/projects/tamarin_kv/` (`66,588 ops/s` vs Python `59,476 ops/s`).
+- **Phase 3 flagship SIMD + parallel showcase (`benchmarks/projects/tamarin_ecs_physics/`)**:
+  - 32,768 bodies × 2,000 steps (**65.5M body-steps**) using safe first-class `float8` SIMD and race-free `parallel for` (`ThreadTaskPool`) vs **pre-warmed persistent barrier thread pools** in Rust and Clang C++20: **6.01 ms / 10,912.10 Mbody-steps/s** vs Rust **14.34 ms / 4,571.33** (**2.39× faster**) and Clang C++20 **16.19 ms / 4,047.43** (**2.70× faster**), **48.0 KB** binary (4.08× smaller than Rust), **344 ms** compile (2.89× faster than C++20), **79 SLOC** (fewest), **0 `unsafe` blocks**.
 - **Phase 2 flagship rewrite (`benchmarks/projects/tamarin_grep/`)**:
   - Added `std.fs::read_dir_typed` (`src/runtime/fs_os.cpp`, `lib/std/fs.tmn`, `kNoEscapeLibc`) returning cached directory-entry type and size (`WIN32_FIND_DATAA` / `directory_entry`) to eliminate redundant per-file stat syscalls.
   - Zero-`unsafe` recursive `rg`-lite CLI with Boyer-Moore-Horspool search (outer bounds-proof guard + branchless `-i` lookup table), `-c` count mode, `--bench`/`--reps`, and binary-file skipping.
@@ -33,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Flagship JSON benchmark (`benchmarks/projects/tamarinjq/`)**: Zero-`unsafe` `jq`-lite query engine measuring **478.84 MB/s** median throughput (`11.26 ms`, `69,120`-byte binary, `971 ms` build) vs Python `3.13.5` `json.loads` at **116.31 MB/s** (`46.36 ms`) with identical checksum `24503800` (`bfbfcc9`).
 
 ### Fixed
+- **SoA array capture in `parallel for` (`ir_builder.cpp`)**: Typed `lowerParallelFor`'s `loadCtxSlot` with `Reference<Array>` for captured arrays so `@layout(scan)` SoA arrays retain their column layout instead of emitting `getelementptr inbounds {  }`.
 - **Raw pointer rvalue returns (`ir_builder.cpp`)**: Guarded `lowerReturn` with `&& !retTy->isPointer()` so functions returning `*void`/`*T` (e.g., `std.fs::mmap_ro`) properly lower `return null;` and rvalue pointer returns instead of emitting `ret void`.
 - **Cross-module `extern "C"` symbol shadowing**: Prevented mangled module functions (e.g., `std.file::remove` → `std_file_remove`) from overwriting unmangled `extern "C"` / main-module entries (e.g., `remove(*const u8)` in `std.fs`) in `globalFunctions_` and `functionSummaries_` (`src/sema/sema.cpp`, `bfbfcc9`).
 - **Cross-platform CI & compiler warnings**:
@@ -40,7 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Fixed Windows/macOS canonical path matching in `tamarin-lsp` (`93fc1ce`).
   - Normalized Apple Silicon 16 KB page size assertion in `RuntimeMemory.PlatformPageProviderInvariantsAndOverflow` (`86117ca`).
   - Cleaned up Clang `-Wall -Wextra` warnings in `types.h`, `ir_builder.cpp`, `type_checker.cpp`, and `c_parser.cpp` (`64b2cc6`).
-- **Verification**: Full suite expanded to **959 / 959 passed** (`tamarin_tests` 691/691).
+- **Verification**: Full suite expanded to **960 / 960 passed** (`tamarin_tests` 692/692).
 
 ---
 

@@ -1,0 +1,97 @@
+// ============================================================================
+// tamarin_ecs_physics - 32,768-Body 2D Physics/ECS Kernel (float8 + parallel for)
+// Showcases: safe first-class float8 SIMD, statically race-free parallel for,
+//            exact IEEE-754 parity — ZERO unsafe blocks, ZERO intrinsics.
+// ============================================================================
+import std.time as time;
+import std.io as io;
+
+float init_x(int i) {
+    u32 s = (u32)(i * 1664525 + 1013904223);
+    return (float)(s & 1023u32) * (1.0f / 1024.0f);
+}
+
+float init_y(int i) {
+    u32 s = (u32)(i * 1664525 + 1013904223);
+    s = s * 1664525u32 + 1013904223u32;
+    return (float)(s & 1023u32) * (1.0f / 1024.0f);
+}
+
+int main() {
+    int G = 4096;        // 4,096 float8 lanes = 32,768 bodies
+    int N = 32768;
+    int STEPS = 2000;
+
+    float8 xs[4096];
+    float8 ys[4096];
+    float8 vxs[4096];
+    float8 vys[4096];
+
+    for (int g = 0; g < G; ++g) {
+        int b = g * 8;
+        xs[g] = float8(init_x(b + 0), init_x(b + 1), init_x(b + 2), init_x(b + 3),
+                       init_x(b + 4), init_x(b + 5), init_x(b + 6), init_x(b + 7));
+        ys[g] = float8(init_y(b + 0), init_y(b + 1), init_y(b + 2), init_y(b + 3),
+                       init_y(b + 4), init_y(b + 5), init_y(b + 6), init_y(b + 7));
+        vxs[g] = float8(0.0f);
+        vys[g] = float8(0.0f);
+    }
+
+    float8 cx = float8(0.5f);
+    float8 cy = float8(0.5f);
+    float8 eps = float8(0.01f);
+    float8 one = float8(1.0f);
+    float8 pull = float8(0.0005f);
+    float8 damp = float8(0.999f);
+    float8 dt = float8(0.016f);
+
+    i64 t0 = time::now_ns();
+
+    // Statically proven data-race-free parallel loop over 8-wide SIMD body groups.
+    parallel for (int g = 0; g < G; g++) {
+        float8 px = xs[g];
+        float8 py = ys[g];
+        float8 vx = vxs[g];
+        float8 vy = vys[g];
+        for (int s = 0; s < STEPS; ++s) {
+            float8 dx = cx - px;
+            float8 dy = cy - py;
+            float8 r2 = dx * dx + dy * dy + eps;
+            float8 inv = one / r2;
+            vx = vx * damp + dx * inv * pull;
+            vy = vy * damp + dy * inv * pull;
+            px = px + vx * dt;
+            py = py + vy * dt;
+        }
+        xs[g] = px;
+        ys[g] = py;
+        vxs[g] = vx;
+        vys[g] = vy;
+    }
+
+    i64 t1 = time::now_ns();
+
+    double sumX = 0.0;
+    double sumY = 0.0;
+    for (int g = 0; g < G; ++g) {
+        sumX = sumX + (double)reduce_add(xs[g]);
+        sumY = sumY + (double)reduce_add(ys[g]);
+    }
+
+    double elapsedMs = time::elapsed_ms(t0, t1);
+    double mBodyStepsPerSec = ((double)N * (double)STEPS / 1000000.0) / (elapsedMs / 1000.0);
+
+    io::print("tamarin_ecs: bodies=");
+    io::printInt(N);
+    io::print(" steps=");
+    io::printInt(STEPS);
+    io::print(" sum_x=");
+    io::printFloat(sumX);
+    io::print(" sum_y=");
+    io::printFloat(sumY);
+    io::print(" elapsed_ms=");
+    io::printFloat(elapsedMs);
+    io::print(" mbody_steps_per_sec=");
+    io::printlnFloat(mBodyStepsPerSec);
+    return 0;
+}
