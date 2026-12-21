@@ -1,6 +1,6 @@
 # Tamarin Technical Roadmap: Towards Version 1.0 GA
 
-**Current Version:** 0.18.5 (v1.0.0 Feature-Complete — Ready for Release Candidate)  
+**Current Version:** 1.0.0 GA  
 **Target Milestone:** 1.0.0 General Availability  
 **Document Classification:** Systems Engineering & Compiler Architecture Plan  
 
@@ -43,7 +43,7 @@ Tamarin **ships `v1.0.0` on its hardened C++23 compiler** — prioritizing real-
   [ Milestone D ] ──────► sizeof/defer/typedef/do-while/static/switch, tamarin fmt,
           │               tests/compat/, Release Workflow, Practical Guides [COMPLETED]
           ▼
-  [ v1.0.0 GA ] ────────► v1.0.0-rc1 dry-run -> Version Sync -> Tag & Publish v1.0.0 [NEXT]
+  [ v1.0.0 GA ] ────────► Published on C++23 Compiler (Linux x86_64, macOS arm64, Windows x86_64) [RELEASED]
           │
           ▼
   [ v2.0 (Deferred) ] ──► Self-Hosting Compiler (Tamarin written in Tamarin)

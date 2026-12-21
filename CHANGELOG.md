@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+---
+
+## [1.0.0] - 2026-12-22
+
 ### Added — Milestones A & B (Debuggability, Stdlib Wave 1, `tamarinjq`)
 - **Source-level debug info (`-g`)**: Emits DWARF debug metadata on Linux/macOS and CodeView/PDB metadata on Windows (`64b2cc6`).
 - **Slice ergonomics**: Exposed `.len`, `.length`, and `.ptr` on `ArrayView` and `Array` (`64b2cc6`).

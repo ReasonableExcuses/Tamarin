@@ -3,7 +3,7 @@
 // ============================================================================
 #pragma once
 
-#define TROOP_VERSION_MAJOR 0
-#define TROOP_VERSION_MINOR 18
-#define TROOP_VERSION_PATCH 5
-#define TROOP_VERSION_STRING "0.18.5"
+#define TROOP_VERSION_MAJOR 1
+#define TROOP_VERSION_MINOR 0
+#define TROOP_VERSION_PATCH 0
+#define TROOP_VERSION_STRING "1.0.0"

@@ -31,7 +31,7 @@ Install the official extension located in `editors/vscode`:
 cd editors/vscode
 npm install
 npx @vscode/vsce package
-code --install-extension tamarin-vscode-0.18.5.vsix
+code --install-extension tamarin-vscode-1.0.0.vsix
 ```
 
 Or configure custom server paths in `settings.json`:

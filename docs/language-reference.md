@@ -1,6 +1,6 @@
 # Tamarin Language Reference Specification
 
-**Version:** 0.18.5 (v1.0 Release Candidate Surface)  
+**Version:** 1.0.0  
 **Target:** LLVM 19+ / C99 ABI (`Windows x86_64`, `Linux x86_64`, `macOS arm64`)  
 **Classification:** Systems Programming Language Specification  
 
