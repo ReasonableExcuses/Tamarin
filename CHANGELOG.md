@@ -25,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `lib/std/bufio.tmn` (`BufWriter` and `BufReader` over 4096-byte buffers wrapping `std.file::File`).
   - Extended `src/runtime/net.cpp` and `lib/std/net.tmn` with `set_nonblocking`, `poll_read`, and `poll_write` (`WSAPoll` / `poll`).
   - Added `lib/std/collections/hash_set.tmn` (`HashSet<T>`) and `lib/std/collections/deque.tmn` (`Deque<T>`), plus `benchmarks/projects/tamarin_kv/` (`66,588 ops/s` vs Python `59,476 ops/s`).
+- **Phase 4 release readiness & developer polish**:
+  - Added `tamarin fmt` (`include/tamarin/fmt/formatter.h`, `src/fmt/formatter.cpp`, `tests/fmt/fmt_test.cpp`): deterministic, idempotent, comment- and string-preserving formatter supporting `--check`, `-w`/`--write`, `--indent <n>`, and recursive directory formatting (6 new unit tests + verified idempotency across 24 real `.tmn` files).
+  - Added `tests/compat/` (`c_abi_freeze.tmn`, `lang_freeze.tmn`, `README.md`) locking `@c_layout`/`@export`/`--emit-header` and core `1.x` language surface, plus `scripts/check_version_sync.py` checking `CMakeLists.txt`, `troop/include/troop/version.h`, `tests/run_all.py`, and `editors/vscode/package.json` (wired as Suite 14 in `tests/run_all.py`).
+  - Added `.github/workflows/release.yml` (prebuilt Linux/macOS/Windows archives + SHA-256 checksums on `v*` tags) and one-command installers (`scripts/install.sh`, `scripts/install.ps1`).
+  - Added practical guides: `docs/getting-started.md`, `docs/migrating-from-cpp.md`, and `docs/migrating-from-rust.md`.
 - **Phase 4 flagship codec & fuzz gauntlet (`benchmarks/projects/tamarin_qoi/`)**:
   - Spec-compliant zero-`unsafe` QOI lossless image encoder/decoder (14-byte header, `OP_INDEX`/`OP_DIFF`/`OP_LUMA`/`OP_RUN`/`OP_RGB`/`OP_RGBA`, overflow-safe `u64` dimension validation, 8-byte end marker) with a **1,006-case malformed-input + pseudorandom fuzz gauntlet** (`fuzz=1006/1006`).
   - Full 64-bit FNV-1a parity (`bytes=2212597`, `fnv1a=a79b4118563e639b`) on 1024×1024 RGBA × 10 reps (40 MB raw pixels): **decode 25.12 ms / 1,592.58 MB/s** vs Rust **26.50 ms / 1,509.59** (**+5.5%**) and Clang C++20 **31.31 ms / 1,277.74** (**+24.6%**); **encode 33.97 ms / 1,177.62 MB/s** vs Rust **36.48 ms / 1,096.60** (**+7.4%**) and Clang C++20 **33.54 ms / 1,192.61** (within 1.3%); **49.5 KB** binary (**3.24× smaller** than Rust, **3.00× smaller** than C++20); **636 ms** compile (**31% faster** than C++20).
@@ -47,7 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Fixed Windows/macOS canonical path matching in `tamarin-lsp` (`93fc1ce`).
   - Normalized Apple Silicon 16 KB page size assertion in `RuntimeMemory.PlatformPageProviderInvariantsAndOverflow` (`86117ca`).
   - Cleaned up Clang `-Wall -Wextra` warnings in `types.h`, `ir_builder.cpp`, `type_checker.cpp`, and `c_parser.cpp` (`64b2cc6`).
-- **Verification**: Full suite expanded to **960 / 960 passed** (`tamarin_tests` 692/692).
+- **Verification**: Full suite expanded to **970 / 970 passed** (`tamarin_tests` 698/698, 14 suites including `Compat & ABI Freeze`).
 
 ---
 

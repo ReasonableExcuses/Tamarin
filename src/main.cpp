@@ -4,13 +4,18 @@
 
 #include "tamarin/driver/driver.h"
 #include "tamarin/config.h"
+#include "tamarin/fmt/formatter.h"
 #include "tamarin/target/target_triple.h"
 #include "troop/cli.h"
 #include "bindgen/cli.h"
 #include "lsp/cli.h"
 
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string_view>
+#include <vector>
 
 static void printVersion() {
     std::cout << "Tamarin compiler version " << TAMARIN_VERSION_STRING
@@ -24,6 +29,7 @@ static void printHelp() {
               << "  check   <file>   Validate source syntax and types without code generation\n"
               << "  build   <file>   Compile source file to a native executable\n"
               << "  run     <file>   Compile and immediately run the executable\n"
+              << "  fmt     [opts] <paths...> Format Tamarin source files (--check, -w/--write, --indent <n>)\n"
               << "  troop   <args>   Invoke the Troop package manager\n"
               << "  bindgen <args>   Generate Tamarin FFI bindings from C headers\n"
               << "  lsp     <args>   Invoke the Tamarin Language Server (tamarin-lsp)\n\n"
@@ -78,6 +84,99 @@ int main(int argc, char* argv[]) {
 
     if (std::string_view(argv[1]) == "lsp") {
         return tamarin::lsp::cliMain(argc - 1, argv + 1);
+    }
+
+    if (std::string_view(argv[1]) == "fmt") {
+        bool checkOnly = false;
+        bool writeInPlace = false;
+        tamarin::fmt::FormatOptions fmtOpts;
+        std::vector<std::filesystem::path> inputs;
+
+        for (int i = 2; i < argc; ++i) {
+            std::string_view arg = argv[i];
+            if (arg == "--check") {
+                checkOnly = true;
+            } else if (arg == "-w" || arg == "--write") {
+                writeInPlace = true;
+            } else if (arg == "--indent" && i + 1 < argc) {
+                fmtOpts.indentWidth = std::atoi(argv[++i]);
+                if (fmtOpts.indentWidth < 1 || fmtOpts.indentWidth > 16) {
+                    std::cerr << "tamarin fmt: error: --indent must be between 1 and 16\n";
+                    return 1;
+                }
+            } else if (arg == "--help" || arg == "-h") {
+                std::cout << "Usage: tamarin fmt [--check | -w|--write] [--indent <n>] <file-or-dir...>\n";
+                return 0;
+            } else if (arg.starts_with("-")) {
+                std::cerr << "tamarin fmt: unknown option: " << arg << "\n";
+                return 1;
+            } else {
+                inputs.emplace_back(arg);
+            }
+        }
+
+        if (inputs.empty()) {
+            std::cerr << "tamarin fmt: error: no input files specified\n";
+            return 1;
+        }
+
+        std::vector<std::filesystem::path> files;
+        for (const auto& p : inputs) {
+            std::error_code ec;
+            if (std::filesystem::is_directory(p, ec)) {
+                for (const auto& entry : std::filesystem::recursive_directory_iterator(p, ec)) {
+                    if (entry.is_regular_file(ec) && entry.path().extension() == ".tmn") {
+                        files.push_back(entry.path());
+                    }
+                }
+            } else if (std::filesystem::is_regular_file(p, ec)) {
+                files.push_back(p);
+            } else {
+                std::cerr << "tamarin fmt: error: path not found: " << p.string() << "\n";
+                return 1;
+            }
+        }
+
+        bool needsFormat = false;
+        for (const auto& file : files) {
+            std::ifstream in(file, std::ios::binary);
+            if (!in) {
+                std::cerr << "tamarin fmt: error: cannot read " << file.string() << "\n";
+                return 1;
+            }
+            std::ostringstream ss;
+            ss << in.rdbuf();
+            std::string original = ss.str();
+            std::string formatted = tamarin::fmt::formatSource(original, fmtOpts);
+
+            // Compare ignoring CRLF vs LF so Windows checkouts don't report false diffs.
+            auto stripCr = [](std::string_view s) {
+                std::string r;
+                r.reserve(s.size());
+                for (char ch : s) if (ch != '\r') r.push_back(ch);
+                return r;
+            };
+            bool changed = (stripCr(original) != formatted);
+
+            if (checkOnly) {
+                if (changed) {
+                    std::cerr << "unformatted: " << file.string() << "\n";
+                    needsFormat = true;
+                }
+            } else if (writeInPlace) {
+                if (changed) {
+                    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+                    if (!out) {
+                        std::cerr << "tamarin fmt: error: cannot write " << file.string() << "\n";
+                        return 1;
+                    }
+                    out.write(formatted.data(), static_cast<std::streamsize>(formatted.size()));
+                }
+            } else {
+                std::cout.write(formatted.data(), static_cast<std::streamsize>(formatted.size()));
+            }
+        }
+        return (checkOnly && needsFormat) ? 1 : 0;
     }
 
     tamarin::driver::DriverOptions opts;

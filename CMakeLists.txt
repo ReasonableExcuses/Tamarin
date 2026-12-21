@@ -157,6 +157,7 @@ add_library(tamarin_lib STATIC
     src/backend/llvm_codegen.cpp
     src/backend/llvm_verifier.cpp
     src/backend/c_header_generator.cpp
+    src/fmt/formatter.cpp
     src/driver/module_graph.cpp
     src/driver/driver.cpp
 )
@@ -256,6 +257,7 @@ add_executable(tamarin_tests
     tests/modules/stdlib_test.cpp
     troop/tests/troop_test.cpp
     tests/lsp/lsp_test.cpp
+    tests/fmt/fmt_test.cpp
 )
 
 target_include_directories(tamarin_tests PRIVATE

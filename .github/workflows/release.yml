@@ -1,0 +1,148 @@
+name: Tamarin Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    name: Package ${{ matrix.artifact }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact: tamarin-linux-x86_64
+            os: ubuntu-24.04
+            cmake_gen: "-G Ninja"
+            ext: "tar.gz"
+          - artifact: tamarin-macos-arm64
+            os: macos-15
+            cmake_gen: "-G Ninja"
+            ext: "tar.gz"
+          - artifact: tamarin-windows-x86_64
+            os: windows-2025
+            cmake_gen: "-A x64"
+            ext: "zip"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify version synchronization
+        run: python scripts/check_version_sync.py
+
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+            ninja-build clang llvm-dev libclang-dev
+          LLVM_DIR=$(llvm-config --cmakedir 2>/dev/null || llvm-config-18 --cmakedir 2>/dev/null || llvm-config-19 --cmakedir 2>/dev/null)
+          echo "LLVM_DIR=$LLVM_DIR" >> "$GITHUB_ENV"
+          echo "CC=clang" >> "$GITHUB_ENV"
+          echo "CXX=clang++" >> "$GITHUB_ENV"
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm ninja
+          LLVM_PREFIX="$(brew --prefix llvm)"
+          echo "LLVM_DIR=$LLVM_PREFIX/lib/cmake/llvm" >> "$GITHUB_ENV"
+          echo "SDKROOT=$(xcrun --show-sdk-path)" >> "$GITHUB_ENV"
+          echo "$LLVM_PREFIX/bin" >> "$GITHUB_PATH"
+          echo "CC=/usr/bin/clang" >> "$GITHUB_ENV"
+          echo "CXX=/usr/bin/clang++" >> "$GITHUB_ENV"
+
+      - name: Install dependencies (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $hasClang = Test-Path "C:/Program Files/LLVM/bin/clang.exe"
+          $hasLibclang = (Test-Path "C:/Program Files/LLVM/lib/libclang.lib") -and (Test-Path "C:/Program Files/LLVM/include/clang-c/Index.h")
+          if (-not ($hasClang -and $hasLibclang)) {
+            choco install llvm --version=19.1.5 --allow-downgrade --no-progress -y
+          }
+          if (Test-Path "C:/Program Files/LLVM/lib/cmake/llvm") {
+            echo "LLVM_DIR=C:/Program Files/LLVM/lib/cmake/llvm" >> $env:GITHUB_ENV
+          }
+          echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+
+      - name: Initialize MSVC Developer Command Prompt
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Configure & Build (POSIX)
+        if: runner.os != 'Windows'
+        run: |
+          cmake -B build ${{ matrix.cmake_gen }} -DCMAKE_BUILD_TYPE=Release -DLLVM_DIR="${{ env.LLVM_DIR }}"
+          cmake --build build --config Release --parallel
+          cmake --install build --prefix "dist/${{ matrix.artifact }}"
+          cp -R lib "dist/${{ matrix.artifact }}/lib"
+          cp README.md LICENSE "dist/${{ matrix.artifact }}/"
+
+      - name: Configure & Build (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          if ($env:LLVM_DIR) {
+            cmake -B build ${{ matrix.cmake_gen }} -DCMAKE_BUILD_TYPE=Release -DLLVM_DIR="$env:LLVM_DIR"
+          } else {
+            cmake -B build ${{ matrix.cmake_gen }} -DCMAKE_BUILD_TYPE=Release
+          }
+          cmake --build build --config Release --parallel
+          cmake --install build --config Release --prefix "dist/${{ matrix.artifact }}"
+          Copy-Item -Recurse lib "dist/${{ matrix.artifact }}/lib"
+          Copy-Item README.md, LICENSE "dist/${{ matrix.artifact }}/"
+
+      - name: Package & Checksum (POSIX)
+        if: runner.os != 'Windows'
+        run: |
+          cd dist
+          tar -czf "${{ matrix.artifact }}.tar.gz" "${{ matrix.artifact }}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${{ matrix.artifact }}.tar.gz" > "${{ matrix.artifact }}.tar.gz.sha256"
+          else
+            shasum -a 256 "${{ matrix.artifact }}.tar.gz" > "${{ matrix.artifact }}.tar.gz.sha256"
+          fi
+
+      - name: Package & Checksum (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          Compress-Archive -Path "dist/${{ matrix.artifact }}" -DestinationPath "dist/${{ matrix.artifact }}.zip" -Force
+          $hash = (Get-FileHash "dist/${{ matrix.artifact }}.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  ${{ matrix.artifact }}.zip" | Out-File -Encoding ascii "dist/${{ matrix.artifact }}.zip.sha256"
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            dist/${{ matrix.artifact }}.${{ matrix.ext }}
+            dist/${{ matrix.artifact }}.${{ matrix.ext }}.sha256
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-release
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/*.tar.gz
+            release-assets/*.zip
+            release-assets/*.sha256

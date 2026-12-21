@@ -1,0 +1,38 @@
+// ============================================================================
+// c_abi_freeze.tmn - Backward-compatibility lock for @c_layout & @export ABI
+// ============================================================================
+
+@c_layout
+struct CompatVec2 {
+    int x;
+    int y;
+};
+
+@c_layout
+struct CompatHeader {
+    u32 magic;
+    u16 version;
+    u16 flags;
+    u64 length;
+};
+
+@export
+int tamarin_compat_add_vec2(CompatVec2 a, CompatVec2 b) {
+    return (a.x + b.x) * 10 + (a.y + b.y);
+}
+
+@export
+u64 tamarin_compat_header_tag(CompatHeader h) {
+    return h.length + (u64)h.version;
+}
+
+int main() {
+    CompatVec2 a = { 3, 4 };
+    CompatVec2 b = { 5, 2 };
+    int sum = tamarin_compat_add_vec2(a, b);
+    CompatHeader h = { 0x544D4E31, 1, 0, 15 };
+    u64 tag = tamarin_compat_header_tag(h);
+    if (sum != 86) { return 1; }
+    if (tag != 16) { return 2; }
+    return 0;
+}

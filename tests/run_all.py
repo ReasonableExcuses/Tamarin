@@ -888,6 +888,55 @@ int main() { return add(20, 22); }
                 self.record(suite_name, "Modern Multi-Backend SDL_GPU Pipeline Demo", False, str(e))
 
     # -------------------------------------------------------------------------
+    # Suite 14: Compat, ABI Freeze, Formatter & Version Sync
+    # -------------------------------------------------------------------------
+    def run_compat_and_freeze(self):
+        suite_name = "Compat & ABI Freeze"
+        self.banner("14. COMPATIBILITY, ABI FREEZE, FORMATTER & VERSION SYNC")
+
+        def run_cmd(cmd):
+            return subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True)
+
+        # 1. Version sync check
+        ver_script = REPO_ROOT / "scripts" / "check_version_sync.py"
+        if ver_script.exists():
+            res = run_cmd([sys.executable, str(ver_script)])
+            self.record(suite_name, "Version Sync Across Manifests", res.returncode == 0, res.stdout.strip() or res.stderr.strip())
+
+        # 2. C ABI Freeze + --emit-header
+        c_abi = REPO_ROOT / "tests" / "compat" / "c_abi_freeze.tmn"
+        if c_abi.exists():
+            with tempfile.TemporaryDirectory(prefix="tamarin_compat_") as tmp:
+                hdr_path = pathlib.Path(tmp) / "compat.h"
+                exe_path = pathlib.Path(tmp) / f"c_abi_freeze{EXE_EXT}"
+                res_b = run_cmd([str(self.tamarin_bin), "build", "-O2", f"--emit-header={hdr_path}", str(c_abi), "-o", str(exe_path)])
+                if res_b.returncode != 0:
+                    self.record(suite_name, "C ABI Freeze Build & Header Emit", False, res_b.stderr.strip())
+                else:
+                    hdr_ok = hdr_path.exists() and "tamarin_compat_add_vec2" in hdr_path.read_text(encoding="utf-8", errors="ignore")
+                    res_r = run_cmd([str(exe_path)])
+                    self.record(suite_name, "C ABI Freeze (@c_layout + @export + header)", hdr_ok and res_r.returncode == 0, f"hdr_ok={hdr_ok}, exit={res_r.returncode}")
+
+        # 3. Core 1.x Language Freeze
+        lang_freeze = REPO_ROOT / "tests" / "compat" / "lang_freeze.tmn"
+        if lang_freeze.exists():
+            with tempfile.TemporaryDirectory(prefix="tamarin_lang_compat_") as tmp:
+                exe_path = pathlib.Path(tmp) / f"lang_freeze{EXE_EXT}"
+                res = run_cmd([str(self.tamarin_bin), "run", "-O2", "-I", str(REPO_ROOT / "lib"), str(lang_freeze), "-o", str(exe_path)])
+                ok = res.returncode == 0 and "COMPAT_OK" in res.stdout
+                self.record(suite_name, "Core 1.x Language Surface Freeze", ok, res.stdout.strip() or res.stderr.strip())
+
+        # 4. tamarin fmt CLI check & idempotency
+        with tempfile.TemporaryDirectory(prefix="tamarin_fmt_") as tmp:
+            sample = pathlib.Path(tmp) / "sample.tmn"
+            sample.write_text("int f(int a,int b){\nif(a>b){return a;}else{return b;}\n}", encoding="utf-8")
+            r_chk_before = run_cmd([str(self.tamarin_bin), "fmt", "--check", str(sample)])
+            r_write = run_cmd([str(self.tamarin_bin), "fmt", "-w", str(sample)])
+            r_chk_after = run_cmd([str(self.tamarin_bin), "fmt", "--check", str(sample)])
+            ok = (r_chk_before.returncode == 1) and (r_write.returncode == 0) and (r_chk_after.returncode == 0)
+            self.record(suite_name, "tamarin fmt (--check / -w / idempotent)", ok, f"before={r_chk_before.returncode}, write={r_write.returncode}, after={r_chk_after.returncode}")
+
+    # -------------------------------------------------------------------------
     # Final Scorecard
     # -------------------------------------------------------------------------
     def print_scorecard(self):
@@ -1012,6 +1061,8 @@ def main():
         harness.run_lsp_e2e()
     if should_run("graphics"):
         harness.run_graphics_e2e()
+    if should_run("compat"):
+        harness.run_compat_and_freeze()
 
     elapsed = time.time() - start_time
     harness.print_scorecard()

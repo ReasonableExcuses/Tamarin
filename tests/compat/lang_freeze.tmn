@@ -1,0 +1,65 @@
+// ============================================================================
+// lang_freeze.tmn - Backward-compatibility lock for core Tamarin 1.x surface
+// ============================================================================
+import std.io;
+
+@layout(scan)
+struct CompatParticle {
+    float x;
+    float vx;
+};
+
+enum CompatStatus {
+    Ok(int),
+    Fail
+}
+
+int compute_tag_span(int tag, int span, int min, int max) {
+    return (tag + span) + (max - min);
+}
+
+int slice_len_check(const u8[] data) {
+    return (int)data.len;
+}
+
+int main() {
+    // 1. Contextual keywords usable as ordinary identifiers
+    int kw = compute_tag_span(10, 5, 2, 7); // 15 + 5 = 20
+    if (kw != 20) { return 1; }
+
+    // 2. Slice .len property
+    u8 buf[4];
+    buf[0] = 65; buf[1] = 66; buf[2] = 67; buf[3] = 68;
+    if (slice_len_check(buf) != 4) { return 2; }
+
+    // 3. @layout(scan) SoA array + parallel for
+    CompatParticle ps[64];
+    parallel for (int i = 0; i < 64; i++) {
+        ps[i].x = (float)i;
+        ps[i].vx = 1.0f;
+    }
+    parallel for (int i = 0; i < 64; i++) {
+        ps[i].x = ps[i].x + ps[i].vx;
+    }
+    if ((int)ps[63].x != 64) { return 3; }
+
+    // 4. First-class float8 SIMD
+    float8 a = float8(1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f);
+    float8 b = float8(8.0f, 7.0f, 6.0f, 5.0f, 4.0f, 3.0f, 2.0f, 1.0f);
+    float8 c = a + b;
+    if ((int)(c[0] + c[7]) != 18) { return 4; }
+
+    // 5. Enum + exhaustive match
+    CompatStatus st = CompatStatus::Ok(kw + 22);
+    match (st) {
+        CompatStatus::Ok(v) => {
+            if (v != 42) { return 5; }
+        }
+        CompatStatus::Fail => {
+            return 6;
+        }
+    }
+
+    println("COMPAT_OK");
+    return 0;
+}

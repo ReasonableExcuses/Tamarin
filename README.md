@@ -282,7 +282,7 @@ The Tamarin test suite validates syntax, type soundness, lifetime verification, 
 
 | Test Suite | Scope & Category | Tests | Status |
 | :--- | :--- | :--- | :--- |
-| **`tamarin_tests`** | Unit Tests: Lexer, Parser, Sema, IR, BCE, Codegen, Modules, Stdlib (`path`/`time`/`env`/`fs`/`process`/`fmt`/`net`/`bufio`/`collections`), Troop, `@cfg`, LSP, MemorySafety, ConcurrencySoundness, IRLLVMSoundness, CompilerPerformance | **692 / 692** | **100% PASS** |
+| **`tamarin_tests`** | Unit Tests: Lexer, Parser, Sema, IR, BCE, Codegen, Modules, Stdlib (`path`/`time`/`env`/`fs`/`process`/`fmt`/`net`/`bufio`/`collections`), Troop, `@cfg`, LSP, Fmt, MemorySafety, ConcurrencySoundness, IRLLVMSoundness, CompilerPerformance | **698 / 698** | **100% PASS** |
 | **`test_rust_soundness.ps1`** | Rust-Level Memory Soundness: Borrowing, Mutation Aliasing, Dangling Ref Rejection | **16 / 16** | **100% PASS** |
 | **`test_rust_dark_corners.ps1`** | Adversarial Borrowing: Circular References, Conditional Escaping, Field Splitting | **14 / 14** | **100% PASS** |
 | **`test_boss_corners.ps1`** | Stress Gauntlet: Pointer Provenance, Lifetime Extension, Dynamic Scopes | **6 / 6** | **100% PASS** |
@@ -295,12 +295,16 @@ The Tamarin test suite validates syntax, type soundness, lifetime verification, 
 | **`tamarin-bindgen`** | Adversarial C Header Translation: Enums, Structs, Pointers, Callbacks, Keywords | **132 / 132** | **100% PASS** |
 | **`tamarin-lsp`** | LSP 3.17 Protocol & Lifecycle: Diagnostics, Hover, Definition, References, Completion | **44 / 44** | **100% PASS** |
 | **`Graphics & Native Ecosystem`** | Raylib 5.5 2D/3D, SDL3 Platform & Multi-Backend `SDL_GPU` Pipeline E2E | **6 / 6** | **100% PASS** |
-| **Total Verified** | **Exhaustive Multi-Platform Verification Score (`python tests/run_all.py`)** | **960 / 960** | **100% PASS** |
+| **`Compat & ABI Freeze`** | Version Sync Check, `@c_layout`/`@export` + Header Freeze, Core `1.x` Language Freeze, `tamarin fmt` CLI | **4 / 4** | **100% PASS** |
+| **Total Verified** | **Exhaustive Multi-Platform Verification Score (`python tests/run_all.py`)** | **970 / 970** | **100% PASS** |
 
 ---
 
 ## Documentation Index
 
+- [Getting Started in 15 Minutes](docs/getting-started.md): Install prebuilt binaries, create a `troop` project, format with `tamarin fmt`, build, and debug with `-g`.
+- [Migrating from C / C++](docs/migrating-from-cpp.md): Syntax mapping, borrows, `@layout(scan)`, `tamarin-bindgen`, and contextual keywords.
+- [Migrating from Rust](docs/migrating-from-rust.md): Mapping ownership, `parallel for`, safe `float8` SIMD, `troop`, and `tamarin fmt`.
 - [Language Reference](docs/language-reference.md): Grammar, types, `@layout(scan)`, SIMD vectors, enums, closures, and async.
 - [Memory Safety & Concurrency](docs/memory-and-concurrency.md): Provenance sets, active borrows, destructive moves, affine loop injectivity, and regions.
 - [Compiler Architecture](docs/compiler-architecture.md): Frontend, TIR intermediate representation, optimization passes, LLVM lowering, and Troop internals.
