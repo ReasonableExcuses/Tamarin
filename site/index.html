@@ -1,228 +1,293 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Tamarin — C Syntax. Zero-Cost Memory Safety. Native Speed.</title>
-  <meta name="description" content="Tamarin is a systems programming language with idiomatic C syntax, compile-time borrow/move/data-race safety, first-class float8 SIMD, @layout(scan) SoA, and LLVM-native binaries.">
-  <link rel="icon" type="image/svg+xml" href="assets/icon_white.svg">
+  <title>Tamarin programming language</title>
+  <meta name="description" content="Tamarin is a compiled systems programming language with C syntax, compile-time memory and concurrency checks, native SIMD types, and an LLVM backend.">
+  <link rel="icon" type="image/svg+xml" href="assets/icon_black.svg" media="(prefers-color-scheme: light)">
+  <link rel="icon" type="image/svg+xml" href="assets/icon_white.svg" media="(prefers-color-scheme: dark)">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-  <header class="nav">
-    <div class="container nav-inner">
+  <div class="page">
+    <header>
       <a class="brand" href="#">
-        <img class="logo logo-dark" src="assets/icon_white.svg" alt="Tamarin logo" width="28" height="28">
-        <img class="logo logo-light" src="assets/icon_black.svg" alt="Tamarin logo" width="28" height="28">
+        <img class="logo logo-light" src="assets/icon_black.svg" alt="" width="24" height="24">
+        <img class="logo logo-dark" src="assets/icon_white.svg" alt="" width="24" height="24">
         <span>Tamarin</span>
       </a>
-      <nav class="nav-links">
+      <nav>
+        <a href="#install">Install</a>
+        <a href="#examples">Examples</a>
         <a href="#benchmarks">Benchmarks</a>
-        <a href="#showcase">Showcase</a>
-        <a href="#features">Features</a>
         <a href="#docs">Docs</a>
-        <a href="https://github.com/ReasonableExcuses/Tamarin" target="_blank" rel="noopener">GitHub</a>
-        <button id="themeToggle" class="icon-btn" type="button" aria-label="Toggle theme" title="Toggle theme">◐</button>
+        <a href="https://github.com/ReasonableExcuses/Tamarin">GitHub</a>
       </nav>
-    </div>
-  </header>
+    </header>
 
-  <main>
-    <section class="hero container">
-      <div class="badge">v0.18.5 &middot; v1.0.0 Feature-Complete &middot; Tier 1: Windows x86_64 &middot; Linux x86_64 &middot; macOS arm64</div>
-      <h1>C syntax.<br>Zero-cost memory safety.<br><span class="accent">Actually faster.</span></h1>
-      <p class="subtitle">
-        A compiled systems language powered by LLVM with compile-time borrow, affine move, and data-race verification,
-        first-class safe <code>float8</code> SIMD, automatic <code>@layout(scan)</code> SoA, and tiny zero-<code>unsafe</code> binaries.
-      </p>
+    <main>
+      <section class="intro">
+        <h1>Tamarin</h1>
+        <p>
+          Tamarin is a compiled systems programming language with C syntax, compile-time borrow,
+          move, and data-race checks, native SIMD types, and an LLVM backend. It compiles to
+          standalone native binaries with no garbage collector and no runtime reference counting.
+        </p>
+        <p class="meta">
+          Version 0.18.5 &middot; MIT License &middot;
+          <a href="https://github.com/ReasonableExcuses/Tamarin/releases">Releases</a> &middot;
+          <a href="https://github.com/ReasonableExcuses/Tamarin/blob/main/CHANGELOG.md">Changelog</a>
+        </p>
+      </section>
 
-      <div class="cta-row">
-        <a class="btn btn-primary" href="#install">Get Started</a>
-        <a class="btn btn-secondary" href="https://github.com/ReasonableExcuses/Tamarin/blob/main/docs/getting-started.md" target="_blank" rel="noopener">15-Min Tutorial</a>
-        <a class="btn btn-ghost" href="https://github.com/ReasonableExcuses/Tamarin" target="_blank" rel="noopener">View Source &rarr;</a>
-      </div>
+      <section id="install">
+        <h2>Install</h2>
+        <p>Requires <code>clang</code> on <code>PATH</code> for backend lowering and linking. Release archives include SHA-256 checksums.</p>
 
-      <div id="install" class="install-box">
-        <div class="tab-bar" role="tablist" aria-label="Install platform">
-          <button class="tab active" data-install="ps" type="button">Windows (PowerShell)</button>
-          <button class="tab" data-install="sh" type="button">Linux x86_64 / macOS arm64</button>
-          <button class="tab" data-install="troop" type="button">First Project</button>
+        <h3>Windows (PowerShell)</h3>
+        <pre><code>irm https://raw.githubusercontent.com/ReasonableExcuses/Tamarin/main/scripts/install.ps1 | iex</code></pre>
+
+        <h3>Linux x86_64 / macOS arm64</h3>
+        <pre><code>curl -fsSL https://raw.githubusercontent.com/ReasonableExcuses/Tamarin/main/scripts/install.sh | sh</code></pre>
+
+        <h3>Build from source</h3>
+        <pre><code>git clone https://github.com/ReasonableExcuses/Tamarin.git
+cd Tamarin
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release --parallel</code></pre>
+
+        <p>Create and run a project with <code>troop</code>:</p>
+        <pre><code>troop new hello --bin
+cd hello
+troop run --release</code></pre>
+      </section>
+
+      <section id="examples">
+        <h2>Examples</h2>
+
+        <h3>Data-oriented layout, SIMD, and parallel loops</h3>
+        <pre><code>@layout(scan)
+struct Body {
+    float x;
+    float y;
+    float vx;
+    float vy;
+};
+
+void step(float8 xs[4096], float8 ys[4096],
+          float8 vxs[4096], float8 vys[4096], float dt) {
+    float8 vdt = float8(dt);
+    parallel for (int g = 0; g &lt; 4096; g++) {
+        xs[g] = xs[g] + vxs[g] * vdt;
+        ys[g] = ys[g] + vys[g] * vdt;
+    }
+}</code></pre>
+
+        <h3>C-style layout, compile-time <code>sizeof</code>, <code>defer</code>, and non-fallthrough <code>switch</code></h3>
+        <pre><code>typedef u32 Magic;
+
+@c_layout
+struct PacketHeader {
+    Magic magic;
+    u16 version;
+    u16 flags;
+    u64 length;
+};
+
+int handle_packet(int kind) {
+    u8 buf[sizeof(PacketHeader)]; // 16 bytes
+    defer cleanup(buf);
+
+    switch (kind) {
+        case 1: return 100;
+        case 2: return 200;
+        default: return -1;
+    }
+}</code></pre>
+
+        <h3>C ABI export with generated header</h3>
+        <pre><code>@c_layout
+public struct Vec2 {
+    float x;
+    float y;
+};
+
+@export
+public float vec2_dot(Vec2 a, Vec2 b) {
+    return a.x * b.x + a.y * b.y;
+}
+
+// tamarin build -O3 --shared --emit-header=vec.h vec.tmn -o libvec.dll</code></pre>
+      </section>
+
+      <section id="benchmarks">
+        <h2>Benchmarks</h2>
+        <p>
+          Measured on Windows 11 (AMD Ryzen 7 7840HS, 16 GB DDR5), 5 runs after warmup, with
+          output parity checked across implementations. All Tamarin programs below use zero
+          <code>unsafe</code> blocks.
+          Full scripts and raw tables are in
+          <a href="https://github.com/ReasonableExcuses/Tamarin/blob/main/benchmarks/README.md">benchmarks/README.md</a>.
+        </p>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Workload</th>
+                <th>Tamarin</th>
+                <th>Clang C++20</th>
+                <th>Rust</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><a href="https://github.com/ReasonableExcuses/Tamarin/tree/main/benchmarks/projects/tamarin_ecs_physics">ECS physics</a> (65.5M body-steps)</td>
+                <td>6.31 ms (10,392.5 M/s)</td>
+                <td>17.44 ms (3,757.2 M/s)</td>
+                <td>14.44 ms (4,537.1 M/s)</td>
+              </tr>
+              <tr>
+                <td><a href="https://github.com/ReasonableExcuses/Tamarin/tree/main/benchmarks/projects/tamarin_qoi">QOI decode</a> (40 MB RGBA)</td>
+                <td>25.12 ms (1,592.6 MB/s)</td>
+                <td>31.31 ms (1,277.7 MB/s)</td>
+                <td>26.50 ms (1,509.6 MB/s)</td>
+              </tr>
+              <tr>
+                <td><a href="https://github.com/ReasonableExcuses/Tamarin/tree/main/benchmarks/projects/tamarin_qoi">QOI encode</a> (40 MB RGBA)</td>
+                <td>33.97 ms (1,177.6 MB/s)</td>
+                <td>33.54 ms (1,192.6 MB/s)</td>
+                <td>36.48 ms (1,096.6 MB/s)</td>
+              </tr>
+              <tr>
+                <td><a href="https://github.com/ReasonableExcuses/Tamarin/tree/main/benchmarks/projects/tamarin_grep">grep</a> (<code>src</code>, <code>isReference</code>)</td>
+                <td>25.74 ms (670.8 MB/s)</td>
+                <td>25.21 ms (685.0 MB/s)</td>
+                <td>33.65 ms (513.2 MB/s)</td>
+              </tr>
+              <tr>
+                <td><a href="https://github.com/ReasonableExcuses/Tamarin/tree/main/benchmarks/projects/tamarin_grep">grep</a> (<code>src</code>, <code>-i provenance</code>)</td>
+                <td>13.26 ms (651.3 MB/s)</td>
+                <td>13.43 ms (642.8 MB/s)</td>
+                <td>16.99 ms (508.2 MB/s)</td>
+              </tr>
+              <tr>
+                <td><a href="https://github.com/ReasonableExcuses/Tamarin/tree/main/benchmarks/projects/tamarin_grep">grep</a> (497-file repo)</td>
+                <td>219.48 ms (192.9 MB/s)</td>
+                <td>230.95 ms (183.3 MB/s)</td>
+                <td>299.05 ms (141.5 MB/s)</td>
+              </tr>
+            </tbody>
+          </table>
         </div>
-        <div class="cmd-row">
-          <code id="installCmd">irm https://raw.githubusercontent.com/ReasonableExcuses/Tamarin/main/scripts/install.ps1 | iex</code>
-          <button id="copyBtn" class="copy-btn" type="button">Copy</button>
+
+        <p>Binary sizes for the same builds:</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Program</th>
+                <th>Tamarin</th>
+                <th>Clang C++20</th>
+                <th>Rust</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>tamarin_ecs_physics</code></td>
+                <td>46.5 KB</td>
+                <td>176.5 KB</td>
+                <td>196.0 KB</td>
+              </tr>
+              <tr>
+                <td><code>tamarin_qoi</code></td>
+                <td>49.5 KB</td>
+                <td>148.5 KB</td>
+                <td>160.5 KB</td>
+              </tr>
+              <tr>
+                <td><code>tamarin_grep</code></td>
+                <td>80.5 KB</td>
+                <td>316.0 KB</td>
+                <td>196.0 KB</td>
+              </tr>
+            </tbody>
+          </table>
         </div>
-        <p class="install-note">Requires <code>clang</code> on <code>PATH</code>. Releases include SHA-256 checksums. <em>(Linux/Windows arm64 packaging is post-v1.0.)</em></p>
-      </div>
-    </section>
 
-    <section id="benchmarks" class="section container">
-      <div class="section-head">
-        <h2>Verified Benchmarks vs Clang C++20 &amp; Safe Rust</h2>
-        <p>Windows AMD64 &middot; 5 runs after warmup &middot; bit-exact parity &middot; <strong>0 <code>unsafe</code> blocks</strong> in every Tamarin flagship.</p>
-      </div>
+        <p>
+          Additional benchmarks against CPython 3.13:
+          <a href="https://github.com/ReasonableExcuses/Tamarin/tree/main/benchmarks/projects/tamarinjq"><code>tamarinjq</code></a>
+          parses JSON at 478.84 MB/s (vs 116.31 MB/s), and
+          <a href="https://github.com/ReasonableExcuses/Tamarin/tree/main/benchmarks/projects/tamarin_kv"><code>tamarin_kv</code></a>
+          sustains 66,588 ops/s over TCP loopback (vs 59,476 ops/s).
+          <code>tamarin_qoi</code> also includes a 1,006-case malformed-input and fuzz check.
+        </p>
+      </section>
 
-      <div class="bench-grid">
-        <article class="card">
-          <div class="card-head">
-            <h3>ECS Physics (65.5M body-steps)</h3>
-            <span class="pill">2.29&times; vs Rust &middot; 2.76&times; vs C++20</span>
-          </div>
-          <p class="card-meta">32,768 bodies &times; 2,000 steps. Pre-warmed barrier pools in Rust &amp; C++20; <code>float8</code> + <code>parallel for</code> in Tamarin.</p>
-          <div class="bars">
-            <div class="bar-row">
-              <span>Tamarin</span>
-              <div class="track"><div class="fill fill-tam" style="width:100%"></div></div>
-              <strong>10,392.5 M/s <small>(6.31 ms)</small></strong>
-            </div>
-            <div class="bar-row">
-              <span>Rust</span>
-              <div class="track"><div class="fill fill-rs" style="width:43.7%"></div></div>
-              <strong>4,537.1 M/s <small>(14.44 ms)</small></strong>
-            </div>
-            <div class="bar-row">
-              <span>C++20</span>
-              <div class="track"><div class="fill fill-cpp" style="width:36.2%"></div></div>
-              <strong>3,757.2 M/s <small>(17.44 ms)</small></strong>
-            </div>
-          </div>
-        </article>
+      <section id="overview">
+        <h2>Included</h2>
+        <ul>
+          <li><strong>Safety checks:</strong> compile-time borrow and provenance checking, affine <code>move(x)</code> with stack drop flags, bounds-checked slices with BCE, and affine index injectivity checks on <code>parallel for</code>.</li>
+          <li><strong>Language features:</strong> C-style declarations, <code>struct</code>/<code>enum</code>/<code>match</code>, generics, stack-allocated closures, <code>async</code>/<code>await</code>, <code>@layout(scan)</code> SoA, <code>float4</code>/<code>float8</code>/<code>int4</code>/<code>int8</code>/<code>int16</code>, <code>sizeof</code>, <code>typedef</code>, <code>defer</code>, <code>do-while</code>, non-fallthrough <code>switch</code>, <code>static</code> linkage, <code>region</code> arenas, and <code>@cfg(...)</code>.</li>
+          <li><strong>Standard library:</strong> <code>Vec</code>, Swiss Table <code>HashMap</code> and <code>HashSet</code>, <code>Deque</code>, <code>BinaryHeap</code>/<code>MaxHeap</code>, <code>BitSet</code>, <code>BTreeMap</code>, streaming <code>std.json</code>, <code>std.fs</code> (<code>read_dir_typed</code>, metadata, <code>sync_file</code>, <code>mmap_ro</code>), <code>std.bufio</code>, <code>std.net</code> (TCP/UDP, non-blocking, <code>poll</code>), <code>std.path</code>, <code>std.time</code>, <code>std.env</code>, <code>std.process</code>, <code>std.fmt</code>, <code>std.sync</code> (<code>Atomic</code>, <code>SpinLock</code>, <code>Channel</code>), and <code>std.bits</code>.</li>
+          <li><strong>Tools:</strong> <code>troop</code> package manager, <code>tamarin-lsp</code> (LSP 3.17) and VS Code extension, <code>tamarin-bindgen</code> (<code>libclang</code>), <code>tamarin fmt</code>, and <code>-g</code> debug info (DWARF on POSIX, CodeView/PDB on Windows).</li>
+        </ul>
 
-        <article class="card">
-          <div class="card-head">
-            <h3>QOI Image Decode (40 MB RGBA)</h3>
-            <span class="pill">Fastest &middot; 1,006/1,006 Fuzz</span>
-          </div>
-          <p class="card-meta">Spec-compliant lossless QOI codec. Full 64-bit FNV-1a parity (<code>a79b4118563e639b</code>).</p>
-          <div class="bars">
-            <div class="bar-row">
-              <span>Tamarin</span>
-              <div class="track"><div class="fill fill-tam" style="width:100%"></div></div>
-              <strong>1,592.6 MB/s <small>(25.12 ms)</small></strong>
-            </div>
-            <div class="bar-row">
-              <span>Rust</span>
-              <div class="track"><div class="fill fill-rs" style="width:94.8%"></div></div>
-              <strong>1,509.6 MB/s <small>(26.50 ms)</small></strong>
-            </div>
-            <div class="bar-row">
-              <span>C++20</span>
-              <div class="track"><div class="fill fill-cpp" style="width:80.2%"></div></div>
-              <strong>1,277.7 MB/s <small>(31.31 ms)</small></strong>
-            </div>
-          </div>
-        </article>
-
-        <article class="card">
-          <div class="card-head">
-            <h3>tamarin-grep (497-File Repo)</h3>
-            <span class="pill">Beats C++20 &amp; Rust</span>
-          </div>
-          <p class="card-meta">Boyer-Moore-Horspool recursive searcher with cached OS dir-entry metadata and exact order-independent parity.</p>
-          <div class="bars">
-            <div class="bar-row">
-              <span>Tamarin</span>
-              <div class="track"><div class="fill fill-tam" style="width:100%"></div></div>
-              <strong>192.86 MB/s <small>(219.5 ms)</small></strong>
-            </div>
-            <div class="bar-row">
-              <span>C++20</span>
-              <div class="track"><div class="fill fill-cpp" style="width:95.0%"></div></div>
-              <strong>183.28 MB/s <small>(231.0 ms)</small></strong>
-            </div>
-            <div class="bar-row">
-              <span>Rust</span>
-              <div class="track"><div class="fill fill-rs" style="width:73.4%"></div></div>
-              <strong>141.54 MB/s <small>(299.1 ms)</small></strong>
-            </div>
-          </div>
-        </article>
-
-        <article class="card">
-          <div class="card-head">
-            <h3>Stripped Binary Size (Smaller Wins)</h3>
-            <span class="pill">2.4&times;&ndash;4.2&times; Smaller</span>
-          </div>
-          <p class="card-meta">No unwinding or heavy formatting runtime bloat.</p>
-          <div class="bars bars-compact">
-            <div class="size-label">ECS Physics</div>
-            <div class="bar-row"><span>Tamarin</span><div class="track"><div class="fill fill-tam" style="width:23.7%"></div></div><strong>46.5 KB</strong></div>
-            <div class="bar-row"><span>C++20</span><div class="track"><div class="fill fill-cpp" style="width:90.1%"></div></div><strong>176.5 KB</strong></div>
-            <div class="bar-row"><span>Rust</span><div class="track"><div class="fill fill-rs" style="width:100%"></div></div><strong>196.0 KB</strong></div>
-            <div class="size-label">tamarin-grep</div>
-            <div class="bar-row"><span>Tamarin</span><div class="track"><div class="fill fill-tam" style="width:25.5%"></div></div><strong>80.5 KB</strong></div>
-            <div class="bar-row"><span>Rust</span><div class="track"><div class="fill fill-rs" style="width:62.0%"></div></div><strong>196.0 KB</strong></div>
-            <div class="bar-row"><span>C++20</span><div class="track"><div class="fill fill-cpp" style="width:100%"></div></div><strong>316.0 KB</strong></div>
-          </div>
-        </article>
-      </div>
-
-      <div class="mini-stats">
-        <div class="stat"><strong>478.84 MB/s</strong><span><code>tamarinjq</code> JSON query (4.12&times; vs Python <code>json.loads</code>)</span></div>
-        <div class="stat"><strong>66,588 ops/s</strong><span><code>tamarin_kv</code> TCP loopback (15.02 &mu;s/op)</span></div>
-        <div class="stat"><strong>696 / 696</strong><span>C++ unit tests passing (968 total across 14 suites)</span></div>
-        <div class="stat"><strong>0 <code>unsafe</code></strong><span>Across all flagship benchmarks &amp; Raylib GUI app</span></div>
-      </div>
-
-      <p class="center-link">
-        <a href="https://github.com/ReasonableExcuses/Tamarin/blob/main/benchmarks/README.md" target="_blank" rel="noopener">Read full methodology &amp; reproduce every benchmark &rarr;</a>
-      </p>
-    </section>
-
-    <section id="showcase" class="section container">
-      <div class="section-head">
-        <h2>Idiomatic C Feel, Modern Safety</h2>
-        <p>Write clean, predictable systems code with no lifetime annotations and no manual SIMD intrinsics.</p>
-      </div>
-
-      <div class="code-shell">
-        <div class="tab-bar" role="tablist" aria-label="Code examples">
-          <button class="tab active" data-code="simd" type="button">SIMD + parallel for</button>
-          <button class="tab" data-code="ergonomics" type="button">sizeof, defer, switch</button>
-          <button class="tab" data-code="cabi" type="button">Zero-Glue C ABI</button>
+        <h3>Platform status</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Platform</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Windows <code>x86_64</code> (MSVC)</td>
+                <td>Built and tested in CI</td>
+              </tr>
+              <tr>
+                <td>Linux <code>x86_64</code> (Ubuntu 24.04)</td>
+                <td>Built and tested in CI</td>
+              </tr>
+              <tr>
+                <td>macOS <code>arm64</code> (Apple Silicon)</td>
+                <td>Built and tested in CI</td>
+              </tr>
+              <tr>
+                <td>Linux <code>arm64</code> / Windows <code>arm64</code></td>
+                <td>Not yet tested or packaged (LLVM backend supports AArch64)</td>
+              </tr>
+            </tbody>
+          </table>
         </div>
-        <pre><code id="codeDisplay"></code></pre>
-      </div>
-    </section>
+      </section>
 
-    <section id="features" class="section container">
-      <div class="section-head">
-        <h2>Built for Production Systems Work</h2>
-        <p>Everything needed to build, debug, format, package, and ship native executables.</p>
-      </div>
-
-      <div class="feature-grid">
-        <div class="card"><h3>Zero-Cost Memory Safety</h3><p>Compile-time borrow checking (<code>ProvenanceSet</code>, <code>ActiveBorrow</code>), affine <code>move(x)</code> with stack drop flags, bounds-checked slices with BCE, and no GC.</p></div>
-        <div class="card"><h3>Data-Oriented &amp; SIMD</h3><p>Transparent <code>@layout(scan)</code> SoA column storage, safe first-class <code>float4</code>/<code>float8</code>/<code>int4</code>/<code>int8</code>/<code>int16</code> vectors, and race-free <code>parallel for</code>.</p></div>
-        <div class="card"><h3>Complete Systems Stdlib</h3><p><code>Vec</code>, Swiss Table <code>HashMap</code>/<code>HashSet</code>, <code>Deque</code>, <code>BinaryHeap</code>, <code>BitSet</code>, columnar <code>BTreeMap</code>, zero-alloc <code>std.json</code>, <code>std.fs</code> (<code>mmap_ro</code>, <code>read_dir_typed</code>), <code>std.net</code>, <code>std.bufio</code>, <code>std.sync</code>.</p></div>
-        <div class="card"><h3>Batteries-Included Tooling</h3><p><code>troop</code> package manager with lockfiles &amp; templates, <code>tamarin-lsp</code> (LSP 3.17) + VS Code extension, <code>tamarin-bindgen</code> (<code>libclang</code>), and <code>tamarin fmt</code>.</p></div>
-        <div class="card"><h3>Source-Level Debugging</h3><p><code>-g</code> emits native DWARF debug info on Linux/macOS and CodeView/PDB on Windows so you step through <code>.tmn</code> lines directly in GDB, LLDB, or VS Code.</p></div>
-        <div class="card"><h3>Native Graphics &amp; C99 ABI</h3><p>Direct <code>@c_layout</code> &amp; <code>@export</code> with automated <code>--emit-header</code>. Zero-glue Raylib 5.5, SDL3, and multi-backend <code>SDL_GPU</code> templates included.</p></div>
-      </div>
-    </section>
-
-    <section id="docs" class="section container">
-      <div class="section-head">
+      <section id="docs">
         <h2>Documentation</h2>
-        <p>Concise guides written to get you productive fast.</p>
-      </div>
-      <div class="docs-grid">
-        <a class="doc-link" href="https://github.com/ReasonableExcuses/Tamarin/blob/main/docs/getting-started.md" target="_blank" rel="noopener"><strong>Getting Started (15 min)</strong><span>Install, scaffold, format, build, debug</span></a>
-        <a class="doc-link" href="https://github.com/ReasonableExcuses/Tamarin/blob/main/docs/language-reference.md" target="_blank" rel="noopener"><strong>Language Reference</strong><span>Types, SIMD, defer, sizeof, switch, stdlib</span></a>
-        <a class="doc-link" href="https://github.com/ReasonableExcuses/Tamarin/blob/main/docs/migrating-from-cpp.md" target="_blank" rel="noopener"><strong>Migrating from C / C++</strong><span>Side-by-side syntax &amp; safety mapping</span></a>
-        <a class="doc-link" href="https://github.com/ReasonableExcuses/Tamarin/blob/main/docs/migrating-from-rust.md" target="_blank" rel="noopener"><strong>Migrating from Rust</strong><span>Borrows, move(x), parallel for, troop</span></a>
-        <a class="doc-link" href="https://github.com/ReasonableExcuses/Tamarin/blob/main/docs/memory-and-concurrency.md" target="_blank" rel="noopener"><strong>Memory &amp; Concurrency</strong><span>Provenance, drop flags, injectivity</span></a>
-        <a class="doc-link" href="https://github.com/ReasonableExcuses/Tamarin/blob/main/docs/c-abi-interop.md" target="_blank" rel="noopener"><strong>C ABI Interop</strong><span>@c_layout, @export, --emit-header, HFA</span></a>
-        <a class="doc-link" href="https://github.com/ReasonableExcuses/Tamarin/blob/main/docs/graphics.md" target="_blank" rel="noopener"><strong>Graphics &amp; Native Ecosystem</strong><span>Raylib 5.5, SDL3, and SDL_GPU</span></a>
-        <a class="doc-link" href="https://github.com/ReasonableExcuses/Tamarin/blob/main/docs/roadmap.md" target="_blank" rel="noopener"><strong>Roadmap</strong><span>v1.0.0 GA status &amp; v2.0 plans</span></a>
-      </div>
-    </section>
-  </main>
+        <ul class="doc-list">
+          <li><a href="https://github.com/ReasonableExcuses/Tamarin/blob/main/docs/getting-started.md">Getting Started</a> &mdash; install, create a project, format, build, and debug with <code>-g</code></li>
+          <li><a href="https://github.com/ReasonableExcuses/Tamarin/blob/main/docs/language-reference.md">Language Reference</a> &mdash; syntax, types, SIMD, control flow, and stdlib overview</li>
+          <li><a href="https://github.com/ReasonableExcuses/Tamarin/blob/main/docs/memory-and-concurrency.md">Memory and Concurrency</a> &mdash; borrows, moves, drop flags, <code>defer</code>, and <code>parallel for</code></li>
+          <li><a href="https://github.com/ReasonableExcuses/Tamarin/blob/main/docs/migrating-from-cpp.md">Migrating from C / C++</a> &mdash; syntax and ownership differences</li>
+          <li><a href="https://github.com/ReasonableExcuses/Tamarin/blob/main/docs/migrating-from-rust.md">Migrating from Rust</a> &mdash; mapping borrows, moves, SIMD, and <code>troop</code></li>
+          <li><a href="https://github.com/ReasonableExcuses/Tamarin/blob/main/docs/c-abi-interop.md">C ABI Interoperability</a> &mdash; <code>@c_layout</code>, <code>@export</code>, and <code>--emit-header</code></li>
+          <li><a href="https://github.com/ReasonableExcuses/Tamarin/blob/main/docs/graphics.md">Graphics Ecosystem</a> &mdash; Raylib 5.5, SDL3, and <code>SDL_GPU</code></li>
+          <li><a href="https://github.com/ReasonableExcuses/Tamarin/blob/main/docs/lsp.md">Editor Setup (<code>tamarin-lsp</code>)</a> &mdash; VS Code, Neovim, Helix, Sublime Text</li>
+          <li><a href="https://github.com/ReasonableExcuses/Tamarin/blob/main/docs/compiler-architecture.md">Compiler Architecture</a> &mdash; frontend, TIR, optimizer, LLVM backend</li>
+          <li><a href="https://github.com/ReasonableExcuses/Tamarin/blob/main/docs/roadmap.md">Roadmap</a> &mdash; status toward v1.0.0 and deferred v2.0 work</li>
+        </ul>
+      </section>
+    </main>
 
-  <footer class="footer container">
-    <p>Tamarin is open-source under the <a href="https://github.com/ReasonableExcuses/Tamarin/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a> &middot; <a href="https://github.com/ReasonableExcuses/Tamarin/releases" target="_blank" rel="noopener">Releases</a> &middot; <a href="https://github.com/ReasonableExcuses/Tamarin/blob/main/CHANGELOG.md" target="_blank" rel="noopener">Changelog</a></p>
-  </footer>
-
-  <script src="app.js"></script>
+    <footer>
+      <a href="https://github.com/ReasonableExcuses/Tamarin/blob/main/LICENSE">MIT License</a> &middot;
+      <a href="https://github.com/ReasonableExcuses/Tamarin">Source</a> &middot;
+      <a href="https://github.com/ReasonableExcuses/Tamarin/releases">Releases</a>
+    </footer>
+  </div>
 </body>
 </html>

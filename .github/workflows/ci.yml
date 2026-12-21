@@ -3,8 +3,14 @@ name: Tamarin CI
 on:
   push:
     branches: [ main, master, "feat/**", "audit*" ]
+    paths-ignore:
+      - "site/**"
+      - ".github/workflows/pages.yml"
   pull_request:
     branches: [ main, master, "feat/**", "audit*" ]
+    paths-ignore:
+      - "site/**"
+      - ".github/workflows/pages.yml"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
