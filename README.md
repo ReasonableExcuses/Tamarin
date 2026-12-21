@@ -12,6 +12,8 @@
   <a href="https://github.com/ReasonableExcuses/Tamarin/actions/workflows/ci.yml">
     <img src="https://github.com/ReasonableExcuses/Tamarin/actions/workflows/ci.yml/badge.svg" alt="Tamarin CI Status">
   </a>
+  &nbsp;
+  <a href="https://reasonableexcuses.github.io/Tamarin/">Website &amp; Benchmarks</a>
 </p>
 
 <p align="center">
