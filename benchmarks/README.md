@@ -102,13 +102,13 @@ Median speedup: **1.12×** with exact parity (`ops=15000`, `checksum=24657500`);
 
 ## Flagship CLI Rewrite: `tamarin-grep` (`benchmarks/projects/tamarin_grep/`)
 
-Zero-`unsafe` recursive file searcher (`rg`-lite) using Boyer-Moore-Horspool literal search, `std.fs::read_dir`/`is_dir`/`is_file`/`metadata_size`, `std.env::argc`/`arg`, and a reusable RAII `ByteBuf`, benchmarked head-to-head against equivalent **Clang C++20** and **safe Rust** (Windows AMD64, 5 runs, warm cache, exact order-independent parity):
+Zero-`unsafe` recursive file searcher (`rg`-lite) using Boyer-Moore-Horspool literal search, cached-metadata `std.fs::read_dir_typed`, `std.env::argc`/`arg`, branchless `-i` lookup table, and a reusable RAII `ByteBuf`, benchmarked strictly apples-to-apples against **Clang C++20** (also using cached `entry.file_size`) and **safe Rust** (Windows AMD64, 5 runs, warm cache, exact order-independent parity):
 
-| Implementation | Binary Size | Compile Time | `src` (`isReference`, 10×) | `src` (`-i provenance`, 5×) | `.` repo (485 files, 5×) | `unsafe` |
+| Implementation | Binary Size | Compile Time | `src` (`isReference`, 10×) | `src` (`-i provenance`, 5×) | `.` repo (486 files, 5×) | `unsafe` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Tamarin (`-O3 -I lib`)** | **91.0 KB** | **1,123 ms** | **465.06 MB/s** (`37.06 ms`) | **446.57 MB/s** (`19.30 ms`) | **132.39 MB/s** (`317.15 ms`) | **0 (safe)** |
-| **Rust (`-C opt-level=3`)** | 196.0 KB | 609 ms | 431.57 MB/s (`39.94 ms`) | 444.30 MB/s (`19.40 ms`) | 132.62 MB/s (`316.60 ms`) | 0 |
-| **Clang C++20 (`-O3`)** | 315.5 KB | 1,585 ms | 531.19 MB/s (`32.45 ms`) | 537.17 MB/s (`16.04 ms`) | 165.10 MB/s (`254.32 ms`) | manual |
+| **Tamarin (`-O3 -I lib`)** | **93.5 KB** | **1,885 ms** | **361.82 MB/s** (`47.72 ms`) | **352.80 MB/s** (`24.47 ms`) | **102.45 MB/s** (`410.43 ms`) | **0 (safe)** |
+| **Clang C++20 (`-O3 -march=native`)** | 316.0 KB | 2,283 ms | 345.46 MB/s (`49.98 ms`) | 333.50 MB/s (`25.89 ms`) | 96.89 MB/s (`434.00 ms`) | manual |
+| **Rust (`-C opt-level=3 -C target-cpu=native`)** | 196.0 KB | 814 ms | 295.01 MB/s (`58.53 ms`) | 293.34 MB/s (`29.43 ms`) | 75.04 MB/s (`560.37 ms`) | 0 |
 
 ```powershell
 python benchmarks\projects\tamarin_grep\benchmark.py

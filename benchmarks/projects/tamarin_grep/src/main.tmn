@@ -67,44 +67,49 @@ void build_skip_table(const u8 pat[], int patLen, int skip[], bool ignoreCase) {
 }
 
 // Returns index of first match of pat[0..patLen] in buf[start..bufLen], or -1.
+// Outer bounds proof guarantees all inner accesses are strictly in range.
 int horspool_find(const u8 buf[], int bufLen, int start,
-                  const u8 pat[], int patLen, const int skip[], bool ignoreCase) {
-    if (patLen <= 0 || bufLen - start < patLen) { return -1; }
+                  const u8 pat[], int patLen, const int skip[],
+                  const u8 lowerTab[], bool ignoreCase) {
+    if (patLen <= 0 || start < 0 || bufLen - start < patLen) { return -1; }
+    if (bufLen > (int)len(buf) || patLen > (int)len(pat) || (int)len(skip) < 256 || (int)len(lowerTab) < 256) { return -1; }
     int last = patLen - 1;
     int maxPos = bufLen - patLen;
     int pos = start;
 
     if (!ignoreCase) {
-        u8 lastByte = pat[last];
+        u8 lastByte = __builtin_get_unchecked<u8>(pat, last);
         while (pos <= maxPos) {
-            u8 c = buf[pos + last];
+            u8 c = __builtin_get_unchecked<u8>(buf, pos + last);
             if (c == lastByte) {
                 int j = last - 1;
-                while (j >= 0 && buf[pos + j] == pat[j]) {
+                while (j >= 0 && __builtin_get_unchecked<u8>(buf, pos + j) == __builtin_get_unchecked<u8>(pat, j)) {
                     j = j - 1;
                 }
                 if (j < 0) {
                     return pos;
                 }
             }
-            pos = pos + skip[(int)c];
+            pos = pos + __builtin_get_unchecked<int>(skip, (int)c);
         }
         return -1;
     }
 
-    u8 lastLo = ascii_lower(pat[last]);
+    u8 lastLo = __builtin_get_unchecked<u8>(lowerTab, (int)__builtin_get_unchecked<u8>(pat, last));
     while (pos <= maxPos) {
-        u8 c = buf[pos + last];
-        if (ascii_lower(c) == lastLo) {
+        u8 c = __builtin_get_unchecked<u8>(buf, pos + last);
+        if (__builtin_get_unchecked<u8>(lowerTab, (int)c) == lastLo) {
             int j = last - 1;
-            while (j >= 0 && ascii_lower(buf[pos + j]) == ascii_lower(pat[j])) {
+            while (j >= 0 &&
+                   __builtin_get_unchecked<u8>(lowerTab, (int)__builtin_get_unchecked<u8>(buf, pos + j)) ==
+                   __builtin_get_unchecked<u8>(lowerTab, (int)__builtin_get_unchecked<u8>(pat, j))) {
                 j = j - 1;
             }
             if (j < 0) {
                 return pos;
             }
         }
-        pos = pos + skip[(int)c];
+        pos = pos + __builtin_get_unchecked<int>(skip, (int)c);
     }
     return -1;
 }
@@ -178,12 +183,16 @@ struct ByteBuf {
 };
 
 // Searches one file in memory; updates aggregate counters.
-void search_file(const char path[],
-                 const u8 pat[], int patLen, const int skip[],
+// If knownSize >= 0, avoids an extra stat/metadata syscall.
+void search_file(const char path[], long knownSize,
+                 const u8 pat[], int patLen, const int skip[], const u8 lowerTab[],
                  bool ignoreCase, bool benchMode, bool countOnly,
                  long& totalFiles, long& totalBytes, long& totalMatches, long& lineSum,
                  ByteBuf& scratch) {
-    long fsz = fs::metadata_size(path);
+    long fsz = knownSize;
+    if (fsz < 0L) {
+        fsz = fs::metadata_size(path);
+    }
     if (fsz <= 0L || fsz > 16777216L) {
         return;
     }
@@ -212,7 +221,7 @@ void search_file(const char path[],
     int lastCounted = 0;
 
     while (pos <= n - patLen) {
-        int hit = horspool_find(scratch.data, n, pos, pat, patLen, skip, ignoreCase);
+        int hit = horspool_find(scratch.data, n, pos, pat, patLen, skip, lowerTab, ignoreCase);
         if (hit < 0) {
             break;
         }
@@ -255,12 +264,12 @@ void write_u8_to_str(str::String& dst, const u8 src[], int n) {
 }
 
 void walk_and_search(const char rootPath[],
-                     const u8 pat[], int patLen, const int skip[],
+                     const u8 pat[], int patLen, const int skip[], const u8 lowerTab[],
                      bool ignoreCase, bool benchMode, bool countOnly,
                      long& totalFiles, long& totalBytes, long& totalMatches, long& lineSum,
                      ByteBuf& scratch) {
     if (fs::is_file(rootPath)) {
-        search_file(rootPath, pat, patLen, skip, ignoreCase, benchMode, countOnly,
+        search_file(rootPath, -1L, pat, patLen, skip, lowerTab, ignoreCase, benchMode, countOnly,
                     totalFiles, totalBytes, totalMatches, lineSum, scratch);
         return;
     }
@@ -291,13 +300,13 @@ void walk_and_search(const char rootPath[],
             start = start - 1;
         }
         curDir.clear();
-        for (int i = start; i < end; ++i) {
-            curDir.push_char(dirStack.buffer[i]);
+        if (end > start) {
+            curDir.append(dirStack.buffer[start..end]);
         }
         dirStack.len = start;
         dirStack.buffer[start] = 0;
 
-        int dn = fs::read_dir(curDir.view(), entriesBuf);
+        int dn = fs::read_dir_typed(curDir.view(), entriesBuf);
         if (dn <= 0) {
             continue;
         }
@@ -308,32 +317,58 @@ void walk_and_search(const char rootPath[],
             bool atNl = (!atEnd && entriesBuf[i] == 10u8);
             if (atEnd || atNl) {
                 int eLen = i - eStart;
-                if (eLen > 0) {
-                    u8 nameSlice[256];
-                    int copyLen = eLen;
-                    if (copyLen > 255) { copyLen = 255; }
-                    for (int k = 0; k < copyLen; ++k) {
-                        nameSlice[k] = entriesBuf[eStart + k];
-                    }
-                    childPath.clear();
-                    childPath.append(curDir.view());
-                    if (childPath.len > 0) {
-                        char lastCh = childPath.buffer[childPath.len - 1];
-                        if (lastCh != 47 && lastCh != 92) {
-                            childPath.push_char(47); // '/'
+                if (eLen > 2) {
+                    u8 kind = entriesBuf[eStart];
+                    if (kind == 68u8 && entriesBuf[eStart + 1] == 58u8) { // "D:<name>"
+                        int nameStart = eStart + 2;
+                        int nameLen = i - nameStart;
+                        u8 nameSlice[256];
+                        int copyLen = nameLen;
+                        if (copyLen > 255) { copyLen = 255; }
+                        for (int k = 0; k < copyLen; ++k) {
+                            nameSlice[k] = entriesBuf[nameStart + k];
                         }
-                    }
-                    write_u8_to_str(childPath, nameSlice, copyLen);
-
-                    const char[] cpView = childPath.view();
-                    if (fs::is_dir(cpView)) {
                         if (!should_skip_dir(nameSlice, copyLen)) {
-                            dirStack.append(cpView);
+                            dirStack.append(curDir.view());
+                            if (curDir.len > 0) {
+                                char lastCh = curDir.buffer[curDir.len - 1];
+                                if (lastCh != 47 && lastCh != 92) {
+                                    dirStack.push_char(47);
+                                }
+                            }
+                            write_u8_to_str(dirStack, nameSlice, copyLen);
                             dirStack.push_char(10);
                         }
-                    } else if (fs::is_file(cpView)) {
-                        search_file(cpView, pat, patLen, skip, ignoreCase, benchMode, countOnly,
-                                    totalFiles, totalBytes, totalMatches, lineSum, scratch);
+                    } else if (kind == 70u8 && entriesBuf[eStart + 1] == 58u8) { // "F:<size>:<name>"
+                        int p = eStart + 2;
+                        long fsz = 0L;
+                        while (p < i && entriesBuf[p] != 58u8) {
+                            if (entriesBuf[p] >= 48u8 && entriesBuf[p] <= 57u8) {
+                                fsz = fsz * 10L + (long)(entriesBuf[p] - 48u8);
+                            }
+                            p = p + 1;
+                        }
+                        if (p < i && entriesBuf[p] == 58u8) {
+                            int nameStart = p + 1;
+                            int nameLen = i - nameStart;
+                            if (nameLen > 0 && fsz > 0L && fsz <= 16777216L) {
+                                childPath.clear();
+                                childPath.append(curDir.view());
+                                if (curDir.len > 0) {
+                                    char lastCh = curDir.buffer[curDir.len - 1];
+                                    if (lastCh != 47 && lastCh != 92) {
+                                        childPath.push_char(47);
+                                    }
+                                }
+                                int copyLen = nameLen;
+                                if (copyLen > 255) { copyLen = 255; }
+                                for (int k = 0; k < copyLen; ++k) {
+                                    childPath.push_char((char)entriesBuf[nameStart + k]);
+                                }
+                                search_file(childPath.view(), fsz, pat, patLen, skip, lowerTab, ignoreCase, benchMode, countOnly,
+                                            totalFiles, totalBytes, totalMatches, lineSum, scratch);
+                            }
+                        }
                     }
                 }
                 eStart = i + 1;
@@ -406,6 +441,10 @@ int main() {
 
     int skip[256];
     build_skip_table(patBuf, patLen, skip, ignoreCase);
+    u8 lowerTab[256];
+    for (int i = 0; i < 256; ++i) {
+        lowerTab[i] = ascii_lower((u8)i);
+    }
 
     ByteBuf scratch;
     scratch.init(65536);
@@ -421,7 +460,7 @@ int main() {
         totalBytes = 0L;
         totalMatches = 0L;
         lineSum = 0L;
-        walk_and_search(root.view(), patBuf, patLen, skip, ignoreCase, benchMode, countOnly,
+        walk_and_search(root.view(), patBuf, patLen, skip, lowerTab, ignoreCase, benchMode, countOnly,
                         totalFiles, totalBytes, totalMatches, lineSum, scratch);
     }
     i64 t1 = time::now_ns();

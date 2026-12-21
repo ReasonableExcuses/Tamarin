@@ -6133,7 +6133,7 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
             "tamarin_tcp_recv", "tamarin_udp_bind", "tamarin_udp_send_to",
             "tamarin_udp_recv_from",
             "tamarin_fs_is_dir", "tamarin_fs_is_file", "tamarin_fs_file_size",
-            "tamarin_fs_mtime_sec", "tamarin_fs_read_dir", "tamarin_fs_sync",
+            "tamarin_fs_mtime_sec", "tamarin_fs_read_dir", "tamarin_fs_read_dir_typed", "tamarin_fs_sync",
             "tamarin_fs_mmap_ro", "tamarin_env_cwd", "tamarin_env_set_cwd",
             "tamarin_env_argv",
             "atoi", "atof", "strtol",

@@ -3,6 +3,7 @@
 // ============================================================================
 
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
@@ -144,6 +145,90 @@ int tamarin_fs_read_dir(const char* path, uint8_t* outBuf, int bufCap) {
     }
     outBuf[pos] = 0;
     return pos;
+}
+
+// Writes typed records separated by '\n':
+//   "D:<name>\n"          for directories
+//   "F:<size>:<name>\n"   for regular files (reusing cached directory-entry metadata where available)
+int tamarin_fs_read_dir_typed(const char* path, uint8_t* outBuf, int bufCap) {
+    if (!path || path[0] == '\0' || !outBuf || bufCap <= 0) return -1;
+#ifdef _WIN32
+    std::string pattern(path);
+    if (pattern.back() != '\\' && pattern.back() != '/') {
+        pattern.push_back('\\');
+    }
+    pattern.push_back('*');
+    WIN32_FIND_DATAA ffd {};
+    HANDLE hFind = FindFirstFileA(pattern.c_str(), &ffd);
+    if (hFind == INVALID_HANDLE_VALUE) return -1;
+    int pos = 0;
+    do {
+        const char* name = ffd.cFileName;
+        if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
+            continue;
+        }
+        size_t nameLen = std::strlen(name);
+        if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (pos + 2 + static_cast<int>(nameLen) + 2 > bufCap) {
+                FindClose(hFind);
+                return -1;
+            }
+            outBuf[pos++] = 'D';
+            outBuf[pos++] = ':';
+            std::memcpy(outBuf + pos, name, nameLen);
+            pos += static_cast<int>(nameLen);
+            outBuf[pos++] = '\n';
+        } else {
+            uint64_t sz = (static_cast<uint64_t>(ffd.nFileSizeHigh) << 32) |
+                          static_cast<uint64_t>(ffd.nFileSizeLow);
+            char header[32];
+            int hlen = std::snprintf(header, sizeof(header), "F:%llu:", static_cast<unsigned long long>(sz));
+            if (hlen <= 0 || pos + hlen + static_cast<int>(nameLen) + 2 > bufCap) {
+                FindClose(hFind);
+                return -1;
+            }
+            std::memcpy(outBuf + pos, header, static_cast<size_t>(hlen));
+            pos += hlen;
+            std::memcpy(outBuf + pos, name, nameLen);
+            pos += static_cast<int>(nameLen);
+            outBuf[pos++] = '\n';
+        }
+    } while (FindNextFileA(hFind, &ffd) != 0);
+    FindClose(hFind);
+    outBuf[pos] = 0;
+    return pos;
+#else
+    std::error_code ec;
+    std::filesystem::directory_iterator it(std::filesystem::path(path), ec);
+    if (ec) return -1;
+    int pos = 0;
+    for (const auto& entry : it) {
+        std::string name = entry.path().filename().string();
+        if (name.empty()) continue;
+        std::error_code tec;
+        if (entry.is_directory(tec)) {
+            if (pos + 2 + static_cast<int>(name.size()) + 2 > bufCap) return -1;
+            outBuf[pos++] = 'D';
+            outBuf[pos++] = ':';
+            std::memcpy(outBuf + pos, name.data(), name.size());
+            pos += static_cast<int>(name.size());
+            outBuf[pos++] = '\n';
+        } else if (entry.is_regular_file(tec)) {
+            auto sz = entry.file_size(tec);
+            if (tec) sz = 0;
+            char header[32];
+            int hlen = std::snprintf(header, sizeof(header), "F:%llu:", static_cast<unsigned long long>(sz));
+            if (hlen <= 0 || pos + hlen + static_cast<int>(name.size()) + 2 > bufCap) return -1;
+            std::memcpy(outBuf + pos, header, static_cast<size_t>(hlen));
+            pos += hlen;
+            std::memcpy(outBuf + pos, name.data(), name.size());
+            pos += static_cast<int>(name.size());
+            outBuf[pos++] = '\n';
+        }
+    }
+    outBuf[pos] = 0;
+    return pos;
+#endif
 }
 
 int tamarin_fs_sync(const char* path) {

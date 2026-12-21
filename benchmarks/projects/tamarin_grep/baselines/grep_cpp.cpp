@@ -89,15 +89,14 @@ static int count_newlines(const uint8_t* buf, int from, int to) {
     return count;
 }
 
-static void search_file(const fs::path& p, const std::string& pat,
+static void search_file(const fs::path& p, uint64_t knownSize, const std::string& pat,
                         const std::array<int, 256>& skip,
                         bool ignoreCase, bool benchMode, bool countOnly,
                         int64_t& totalFiles, int64_t& totalBytes,
                         int64_t& totalMatches, int64_t& lineSum,
                         std::vector<uint8_t>& scratch) {
-    std::error_code ec;
-    auto fsz = fs::file_size(p, ec);
-    if (ec || fsz == 0 || fsz > 16777216ULL) return;
+    uint64_t fsz = knownSize;
+    if (fsz == 0 || fsz > 16777216ULL) return;
     if (scratch.size() < fsz) {
         size_t cap = std::max<size_t>(scratch.size(), 65536);
         while (cap < fsz) cap *= 2;
@@ -149,8 +148,9 @@ static void walk_and_search(const fs::path& root, const std::string& pat,
                             std::vector<uint8_t>& scratch) {
     std::error_code ec;
     if (fs::is_regular_file(root, ec)) {
-        search_file(root, pat, skip, ignoreCase, benchMode, countOnly,
-                    totalFiles, totalBytes, totalMatches, lineSum, scratch);
+        auto sz = fs::file_size(root, ec);
+        if (!ec) search_file(root, sz, pat, skip, ignoreCase, benchMode, countOnly,
+                             totalFiles, totalBytes, totalMatches, lineSum, scratch);
         return;
     }
     if (!fs::is_directory(root, ec)) return;
@@ -167,8 +167,9 @@ static void walk_and_search(const fs::path& root, const std::string& pat,
             if (entry.is_directory(tec)) {
                 if (!should_skip_dir(name)) stack.push_back(entry.path());
             } else if (entry.is_regular_file(tec)) {
-                search_file(entry.path(), pat, skip, ignoreCase, benchMode, countOnly,
-                            totalFiles, totalBytes, totalMatches, lineSum, scratch);
+                auto sz = entry.file_size(tec);
+                if (!tec) search_file(entry.path(), sz, pat, skip, ignoreCase, benchMode, countOnly,
+                                      totalFiles, totalBytes, totalMatches, lineSum, scratch);
             }
         }
     }
