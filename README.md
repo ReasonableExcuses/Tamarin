@@ -67,7 +67,7 @@ The Tamarin compilation pipeline translates high-level semantic guarantees direc
 - **Zero-Cost Memory Safety**: Compile-time reader-writer lock tracking (`ActiveBorrow`), pointer provenance roots (`ProvenanceSet`), and linear resource consumption (`move(x)`) with zero garbage collector or runtime overhead.
 - **Data-Oriented `@layout(scan)`**: Transparently transforms arrays of structs into contiguous Structure-of-Arrays (SoA) column buffers, streaming data through CPU cache lines and auto-vectorizing with AVX2/AVX-512.
 - **Compile-Time Data-Race Freedom**: Proves affine index injectivity $f(i) = c_1 \cdot i + c_2$ ($c_1 \ne 0$) on `parallel for` loops, guaranteeing disjoint memory writes across worker threads.
-- **High-Performance Standard Library**: Google Abseil-style Swiss Table `HashMap<K, V>` with 16-way SIMD/group probing, zero-allocation streaming `std.json` with contiguous tape AST representation, cross-platform `std.fs`, `std.path`, `std.time`, `std.env`, `std.process`, and `std.fmt`, and hardware-accelerated bit-twiddling intrinsics (`std.bits`).
+- **High-Performance Standard Library**: Google Abseil-style Swiss Table `HashMap<K, V>` and `HashSet<T>`, ring-buffer `Deque<T>`, zero-allocation streaming `std.json` with contiguous tape AST representation, cross-platform `std.fs` (incl. `read_dir`, metadata, `sync_file`, `mmap_ro`), `std.net` (TCP/UDP, non-blocking, `poll`), `std.bufio`, `std.path`, `std.time`, `std.env` (`cwd`, `argc`/`arg`), `std.process`, `std.fmt`, and hardware-accelerated bit-twiddling intrinsics (`std.bits`).
 - **Source-Level Debugging (`-g`)**: Emits DWARF debug info on Linux/macOS and CodeView/PDB debug info on Windows via LLVM metadata (`!DICompileUnit`, `!DIFile`, `!DISubprogram`, `!DILocation`).
 - **Native C99 ABI & Header Generation**: Direct `@c_layout` struct alignment, `@export` un-mangled calling conventions, and automated C99 `.h` emission via `--emit-header`.
 - **Automated C Binding Generator (`tamarin-bindgen`)**: `libclang`-powered tool that translates arbitrary C/C++ header files into idiomatic Tamarin bindings with zero manual boilerplate.
@@ -246,7 +246,7 @@ The Tamarin test suite validates syntax, type soundness, lifetime verification, 
 
 | Test Suite | Scope & Category | Tests | Status |
 | :--- | :--- | :--- | :--- |
-| **`tamarin_tests`** | Unit Tests: Lexer, Parser, Sema, IR, BCE, Codegen, Modules, Stdlib (`path`/`time`/`env`/`fs`/`process`/`fmt`), Troop, `@cfg`, LSP, MemorySafety, ConcurrencySoundness, IRLLVMSoundness, CompilerPerformance | **688 / 688** | **100% PASS** |
+| **`tamarin_tests`** | Unit Tests: Lexer, Parser, Sema, IR, BCE, Codegen, Modules, Stdlib (`path`/`time`/`env`/`fs`/`process`/`fmt`/`net`/`bufio`/`collections`), Troop, `@cfg`, LSP, MemorySafety, ConcurrencySoundness, IRLLVMSoundness, CompilerPerformance | **691 / 691** | **100% PASS** |
 | **`test_rust_soundness.ps1`** | Rust-Level Memory Soundness: Borrowing, Mutation Aliasing, Dangling Ref Rejection | **16 / 16** | **100% PASS** |
 | **`test_rust_dark_corners.ps1`** | Adversarial Borrowing: Circular References, Conditional Escaping, Field Splitting | **14 / 14** | **100% PASS** |
 | **`test_boss_corners.ps1`** | Stress Gauntlet: Pointer Provenance, Lifetime Extension, Dynamic Scopes | **6 / 6** | **100% PASS** |
@@ -259,7 +259,7 @@ The Tamarin test suite validates syntax, type soundness, lifetime verification, 
 | **`tamarin-bindgen`** | Adversarial C Header Translation: Enums, Structs, Pointers, Callbacks, Keywords | **132 / 132** | **100% PASS** |
 | **`tamarin-lsp`** | LSP 3.17 Protocol & Lifecycle: Diagnostics, Hover, Definition, References, Completion | **44 / 44** | **100% PASS** |
 | **`Graphics & Native Ecosystem`** | Raylib 5.5 2D/3D, SDL3 Platform & Multi-Backend `SDL_GPU` Pipeline E2E | **6 / 6** | **100% PASS** |
-| **Total Verified** | **Exhaustive Multi-Platform Verification Score (`python tests/run_all.py`)** | **956 / 956** | **100% PASS** |
+| **Total Verified** | **Exhaustive Multi-Platform Verification Score (`python tests/run_all.py`)** | **959 / 959** | **100% PASS** |
 
 ---
 

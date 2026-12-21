@@ -1,0 +1,213 @@
+// ============================================================================
+// std.bufio - Buffered File Reader and Writer for TAMARIN (built on std.file)
+// ============================================================================
+import std.file as file;
+
+public struct BufWriter {
+    file::File handle;
+    u8 buf[4096];
+    int pos;
+    bool open_ok;
+
+    void init() {
+        this.pos = 0;
+        this.open_ok = false;
+    }
+
+    bool open(const char path[]) {
+        this.pos = 0;
+        this.open_ok = this.handle.open(path, "wb");
+        return this.open_ok;
+    }
+
+    bool is_open() const {
+        return this.open_ok;
+    }
+
+    bool flush() {
+        if (!this.open_ok) { return false; }
+        if (this.pos > 0) {
+            int written = this.handle.write_bytes(this.buf[0..this.pos]);
+            if (written != this.pos) {
+                return false;
+            }
+            this.pos = 0;
+        }
+        this.handle.flush();
+        return true;
+    }
+
+    bool write_byte(u8 b) {
+        if (!this.open_ok) { return false; }
+        if (this.pos >= 4096) {
+            if (!this.flush()) { return false; }
+        }
+        this.buf[this.pos] = b;
+        this.pos = this.pos + 1;
+        return true;
+    }
+
+    bool write_bytes(const u8 data[]) {
+        if (!this.open_ok) { return false; }
+        int n = (int)len(data);
+        int off = 0;
+        while (off < n) {
+            int avail = 4096 - this.pos;
+            int rem = n - off;
+            int take = rem;
+            if (take > avail) { take = avail; }
+            for (int i = 0; i < take; ++i) {
+                this.buf[this.pos + i] = data[off + i];
+            }
+            this.pos = this.pos + take;
+            off = off + take;
+            if (this.pos >= 4096) {
+                if (!this.flush()) { return false; }
+            }
+        }
+        return true;
+    }
+
+    bool write_str(const char text[]) {
+        if (!this.open_ok) { return false; }
+        int n = (int)len(text);
+        int off = 0;
+        while (off < n) {
+            int avail = 4096 - this.pos;
+            int rem = n - off;
+            int take = rem;
+            if (take > avail) { take = avail; }
+            for (int i = 0; i < take; ++i) {
+                this.buf[this.pos + i] = (u8)text[off + i];
+            }
+            this.pos = this.pos + take;
+            off = off + take;
+            if (this.pos >= 4096) {
+                if (!this.flush()) { return false; }
+            }
+        }
+        return true;
+    }
+
+    bool write_line(const char text[]) {
+        if (!this.write_str(text)) { return false; }
+        return this.write_byte(10u8);
+    }
+
+    void close() {
+        if (this.open_ok) {
+            this.flush();
+            this.handle.close();
+            this.open_ok = false;
+        }
+    }
+};
+
+public struct BufReader {
+    file::File handle;
+    u8 buf[4096];
+    int pos;
+    int end_pos;
+    bool open_ok;
+
+    void init() {
+        this.pos = 0;
+        this.end_pos = 0;
+        this.open_ok = false;
+    }
+
+    bool open(const char path[]) {
+        this.pos = 0;
+        this.end_pos = 0;
+        this.open_ok = this.handle.open(path, "rb");
+        return this.open_ok;
+    }
+
+    bool is_open() const {
+        return this.open_ok;
+    }
+
+    int refill() {
+        if (!this.open_ok) { return -1; }
+        this.pos = 0;
+        int n = this.handle.read_bytes(this.buf, 4096);
+        if (n < 0) {
+            this.end_pos = 0;
+            return -1;
+        }
+        this.end_pos = n;
+        return n;
+    }
+
+    // Reads up to maxBytes into dst; returns bytes read, 0 on EOF, or -1 on error.
+    int read_bytes(u8 dst[], int maxBytes) {
+        if (!this.open_ok) { return -1; }
+        int cap = (int)len(dst);
+        int limit = maxBytes;
+        if (limit > cap) { limit = cap; }
+        if (limit <= 0) { return 0; }
+        int total = 0;
+        while (total < limit) {
+            if (this.pos >= this.end_pos) {
+                int r = this.refill();
+                if (r < 0) {
+                    if (total > 0) { return total; }
+                    return -1;
+                }
+                if (r == 0) { break; }
+            }
+            int avail = this.end_pos - this.pos;
+            int need = limit - total;
+            int take = need;
+            if (take > avail) { take = avail; }
+            for (int i = 0; i < take; ++i) {
+                dst[total + i] = this.buf[this.pos + i];
+            }
+            this.pos = this.pos + take;
+            total = total + take;
+        }
+        return total;
+    }
+
+    // Reads one line (stripping trailing '\n' and optional '\r') into dst.
+    // Returns bytes stored (0 for empty line), or -1 on EOF / error.
+    int read_line(u8 dst[]) {
+        if (!this.open_ok) { return -1; }
+        int cap = (int)len(dst);
+        if (cap <= 0) { return -1; }
+        int out = 0;
+        bool sawAny = false;
+        while (true) {
+            if (this.pos >= this.end_pos) {
+                int r = this.refill();
+                if (r <= 0) {
+                    if (!sawAny) { return -1; }
+                    break;
+                }
+            }
+            u8 c = this.buf[this.pos];
+            this.pos = this.pos + 1;
+            sawAny = true;
+            if (c == 10u8) { // '\n'
+                break;
+            }
+            if (c == 13u8) { // '\r'
+                continue;
+            }
+            if (out < cap) {
+                dst[out] = c;
+                out = out + 1;
+            }
+        }
+        return out;
+    }
+
+    void close() {
+        if (this.open_ok) {
+            this.handle.close();
+            this.open_ok = false;
+            this.pos = 0;
+            this.end_pos = 0;
+        }
+    }
+};

@@ -4457,7 +4457,7 @@ void IRBuilder::lowerReturn(ReturnStmt& stmt) {
         }
         ValueId val = InvalidValue;
         auto retTy = currentFunction_->returnType;
-        if (retTy && retTy->isReference()) {
+        if (retTy && retTy->isReference() && !retTy->isPointer()) {
             auto [ptr, _] = getLValuePointer(*stmt.value);
             val = ptr;
         } else {

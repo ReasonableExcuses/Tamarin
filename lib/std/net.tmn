@@ -14,6 +14,9 @@ extern "C" {
     int tamarin_udp_recv_from(long sock, *u8 buf, int maxLen);
     int tamarin_net_local_port(long sock);
     int tamarin_net_set_recv_timeout_ms(long sock, int ms);
+    int tamarin_net_set_nonblocking(long sock, int nonblocking);
+    int tamarin_net_poll_read(long sock, int timeoutMs);
+    int tamarin_net_poll_write(long sock, int timeoutMs);
     void tamarin_net_close(long sock);
 }
 
@@ -99,6 +102,23 @@ public int local_port(long sock) {
 
 public int set_recv_timeout_ms(long sock, int ms) {
     return tamarin_net_set_recv_timeout_ms(sock, ms);
+}
+
+public int set_nonblocking(long sock, bool nonblocking) {
+    if (nonblocking) {
+        return tamarin_net_set_nonblocking(sock, 1);
+    }
+    return tamarin_net_set_nonblocking(sock, 0);
+}
+
+// Returns 1 if readable, 0 on timeout, -1 on error.
+public int poll_read(long sock, int timeoutMs) {
+    return tamarin_net_poll_read(sock, timeoutMs);
+}
+
+// Returns 1 if writable, 0 on timeout, -1 on error.
+public int poll_write(long sock, int timeoutMs) {
+    return tamarin_net_poll_write(sock, timeoutMs);
 }
 
 public void close_socket(long sock) {

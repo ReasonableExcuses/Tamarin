@@ -19,17 +19,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `lib/std/fs.tmn`: cross-platform `exists`, `path_exists`, `file_size`, `remove_file`, `rename_file`, `create_dir`, and `create_dir_all`.
   - `lib/std/process.tmn`: cross-platform `run` and `capture` (stdout capture via `_popen`/`popen`).
   - `lib/std/fmt.tmn`: lightweight formatting helpers (`append_bool`, `append_line`, `pad_left_int`, `format_str`, `format_int`, `format_str2`, `format_str_int`, `println_*`) built on `std.string`.
-- **Expanded no-escape libc contracts**: Added `popen`, `_popen`, `pclose`, `_pclose`, `system`, `access`, `_access`, `mkdir`, and `_mkdir` to `kNoEscapeLibc` in `src/sema/type_checker.cpp`.
+- **Phase 1 flagship prerequisites**:
+  - Added `src/runtime/fs_os.cpp` (wired into `tamarin_runtime` and `tamarin_runtime_static`): cross-platform `is_dir`, `is_file`, `file_size`, `mtime_sec`, `read_dir`, `sync` (`FlushFileBuffers`/`fsync`), `mmap_ro`/`munmap`, `env_cwd`/`set_cwd`, and `env_argc`/`env_argv`.
+  - Extended `lib/std/fs.tmn` (`is_dir`, `is_file`, `metadata_size`, `mtime_sec`, `read_dir`, `sync_file`, `mmap_ro`, `munmap`) and `lib/std/env.tmn` (`cwd`, `set_cwd`, `argc`, `arg`).
+  - Added `lib/std/bufio.tmn` (`BufWriter` and `BufReader` over 4096-byte buffers wrapping `std.file::File`).
+  - Extended `src/runtime/net.cpp` and `lib/std/net.tmn` with `set_nonblocking`, `poll_read`, and `poll_write` (`WSAPoll` / `poll`).
+  - Added `lib/std/collections/hash_set.tmn` (`HashSet<T>`) and `lib/std/collections/deque.tmn` (`Deque<T>`), plus `benchmarks/projects/tamarin_kv/` (`66,588 ops/s` vs Python `59,476 ops/s`).
+- **Expanded no-escape libc contracts**: Added `popen`, `_popen`, `pclose`, `_pclose`, `system`, `access`, `_access`, `mkdir`, `_mkdir`, and the scalar-returning `tamarin_tcp_*`, `tamarin_udp_*`, `tamarin_fs_*`, and `tamarin_env_*` runtime shims to `kNoEscapeLibc` in `src/sema/type_checker.cpp`.
 - **Flagship JSON benchmark (`benchmarks/projects/tamarinjq/`)**: Zero-`unsafe` `jq`-lite query engine measuring **478.84 MB/s** median throughput (`11.26 ms`, `69,120`-byte binary, `971 ms` build) vs Python `3.13.5` `json.loads` at **116.31 MB/s** (`46.36 ms`) with identical checksum `24503800` (`bfbfcc9`).
 
 ### Fixed
+- **Raw pointer rvalue returns (`ir_builder.cpp`)**: Guarded `lowerReturn` with `&& !retTy->isPointer()` so functions returning `*void`/`*T` (e.g., `std.fs::mmap_ro`) properly lower `return null;` and rvalue pointer returns instead of emitting `ret void`.
 - **Cross-module `extern "C"` symbol shadowing**: Prevented mangled module functions (e.g., `std.file::remove` → `std_file_remove`) from overwriting unmangled `extern "C"` / main-module entries (e.g., `remove(*const u8)` in `std.fs`) in `globalFunctions_` and `functionSummaries_` (`src/sema/sema.cpp`, `bfbfcc9`).
 - **Cross-platform CI & compiler warnings**:
   - Fixed macOS Apple libc++ deleted `std::from_chars(..., double)` in `lsp/src/json.cpp` (`9e6499c`).
   - Fixed Windows/macOS canonical path matching in `tamarin-lsp` (`93fc1ce`).
   - Normalized Apple Silicon 16 KB page size assertion in `RuntimeMemory.PlatformPageProviderInvariantsAndOverflow` (`86117ca`).
   - Cleaned up Clang `-Wall -Wextra` warnings in `types.h`, `ir_builder.cpp`, `type_checker.cpp`, and `c_parser.cpp` (`64b2cc6`).
-- **Verification**: Full suite expanded to **955 / 955 passed** (`tamarin_tests` 687/687).
+- **Verification**: Full suite expanded to **959 / 959 passed** (`tamarin_tests` 691/691).
 
 ---
 

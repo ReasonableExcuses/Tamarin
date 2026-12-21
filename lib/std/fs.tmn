@@ -23,6 +23,14 @@ extern "C" {
     int fclose(*void stream);
     int remove(*const u8 path);
     int rename(*const u8 oldPath, *const u8 newPath);
+    int tamarin_fs_is_dir(*const u8 path);
+    int tamarin_fs_is_file(*const u8 path);
+    long tamarin_fs_file_size(*const u8 path);
+    long tamarin_fs_mtime_sec(*const u8 path);
+    int tamarin_fs_read_dir(*const u8 path, *u8 outBuf, int bufCap);
+    int tamarin_fs_sync(*const u8 path);
+    *void tamarin_fs_mmap_ro(*const u8 path, *long outLen);
+    void tamarin_fs_munmap(*void ptr, long len);
 }
 
 @cfg(target_os = "windows")
@@ -181,4 +189,78 @@ public bool create_dir_all(const char path[]) {
         }
     }
     return fs_access((*const u8)&buf[0]) == 0;
+}
+
+public bool is_dir(const char path[]) {
+    int n = (int)path.len;
+    if (n <= 0 || n >= 512) { return false; }
+    u8 buf[512];
+    for (int i = 0; i < n; ++i) { buf[i] = (u8)path[i]; }
+    buf[n] = 0u8;
+    return tamarin_fs_is_dir((*const u8)&buf[0]) != 0;
+}
+
+public bool is_file(const char path[]) {
+    int n = (int)path.len;
+    if (n <= 0 || n >= 512) { return false; }
+    u8 buf[512];
+    for (int i = 0; i < n; ++i) { buf[i] = (u8)path[i]; }
+    buf[n] = 0u8;
+    return tamarin_fs_is_file((*const u8)&buf[0]) != 0;
+}
+
+public long metadata_size(const char path[]) {
+    int n = (int)path.len;
+    if (n <= 0 || n >= 512) { return -1L; }
+    u8 buf[512];
+    for (int i = 0; i < n; ++i) { buf[i] = (u8)path[i]; }
+    buf[n] = 0u8;
+    return tamarin_fs_file_size((*const u8)&buf[0]);
+}
+
+// Returns modification time in Unix epoch seconds, or -1 on error.
+public long mtime_sec(const char path[]) {
+    int n = (int)path.len;
+    if (n <= 0 || n >= 512) { return -1L; }
+    u8 buf[512];
+    for (int i = 0; i < n; ++i) { buf[i] = (u8)path[i]; }
+    buf[n] = 0u8;
+    return tamarin_fs_mtime_sec((*const u8)&buf[0]);
+}
+
+// Writes newline-separated directory entry names (UTF-8, NUL-terminated) into outBuf.
+// Returns bytes written, or -1 on error / insufficient buffer.
+public int read_dir(const char path[], u8 outBuf[]) {
+    int n = (int)path.len;
+    int cap = (int)len(outBuf);
+    if (n <= 0 || n >= 512 || cap <= 0) { return -1; }
+    u8 buf[512];
+    for (int i = 0; i < n; ++i) { buf[i] = (u8)path[i]; }
+    buf[n] = 0u8;
+    return tamarin_fs_read_dir((*const u8)&buf[0], (*u8)&outBuf[0], cap);
+}
+
+// Flushes modified file data/metadata to durable storage (FlushFileBuffers / fsync).
+public bool sync_file(const char path[]) {
+    int n = (int)path.len;
+    if (n <= 0 || n >= 512) { return false; }
+    u8 buf[512];
+    for (int i = 0; i < n; ++i) { buf[i] = (u8)path[i]; }
+    buf[n] = 0u8;
+    return tamarin_fs_sync((*const u8)&buf[0]) == 0;
+}
+
+// Read-only memory mapping; returns null on empty/missing/error.
+// Pair every non-null return with munmap(ptr, outLen).
+public *void mmap_ro(const char path[], long& outLen) {
+    int n = (int)path.len;
+    if (n <= 0 || n >= 512) { return null; }
+    u8 buf[512];
+    for (int i = 0; i < n; ++i) { buf[i] = (u8)path[i]; }
+    buf[n] = 0u8;
+    return tamarin_fs_mmap_ro((*const u8)&buf[0], &outLen);
+}
+
+public void munmap(*void ptr, long length) {
+    tamarin_fs_munmap(ptr, length);
 }

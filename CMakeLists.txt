@@ -98,6 +98,7 @@ add_library(tamarin_runtime STATIC
     src/runtime/page_provider.cpp
     src/runtime/concurrency.cpp
     src/runtime/net.cpp
+    src/runtime/fs_os.cpp
 )
 target_include_directories(tamarin_runtime PUBLIC
     ${CMAKE_SOURCE_DIR}/include
@@ -116,6 +117,7 @@ add_library(tamarin_runtime_static STATIC
     src/runtime/page_provider.cpp
     src/runtime/concurrency.cpp
     src/runtime/net.cpp
+    src/runtime/fs_os.cpp
 )
 target_include_directories(tamarin_runtime_static PUBLIC
     ${CMAKE_SOURCE_DIR}/include

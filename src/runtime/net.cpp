@@ -20,8 +20,10 @@
   using SockLen = int;
 #else
   #include <arpa/inet.h>
+  #include <fcntl.h>
   #include <netdb.h>
   #include <netinet/in.h>
+  #include <poll.h>
   #include <sys/socket.h>
   #include <sys/time.h>
   #include <sys/types.h>
@@ -212,6 +214,49 @@ int tamarin_net_set_recv_timeout_ms(int64_t sock, int ms) {
     return setsockopt(static_cast<TamarinSock>(sock), SOL_SOCKET, SO_RCVTIMEO,
                       &tv, sizeof(tv));
 #endif
+}
+
+int tamarin_net_set_nonblocking(int64_t sock, int nonblocking) {
+    if (sock < 0) return -1;
+#ifdef _WIN32
+    u_long mode = nonblocking ? 1UL : 0UL;
+    return (ioctlsocket(static_cast<TamarinSock>(sock), FIONBIO, &mode) == 0) ? 0 : -1;
+#else
+    int fd = static_cast<int>(sock);
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) return -1;
+    flags = nonblocking ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK);
+    return (fcntl(fd, F_SETFL, flags) == 0) ? 0 : -1;
+#endif
+}
+
+static int pollSocketEvent(int64_t sock, short eventMask, int timeoutMs) {
+    if (sock < 0) return -1;
+#ifdef _WIN32
+    WSAPOLLFD pfd {};
+    pfd.fd = static_cast<SOCKET>(sock);
+    pfd.events = eventMask;
+    int rc = WSAPoll(&pfd, 1, timeoutMs);
+    if (rc <= 0) return rc;
+    if (pfd.revents & (POLLERR | POLLNVAL)) return -1;
+    return (pfd.revents & (eventMask | POLLHUP)) ? 1 : 0;
+#else
+    struct pollfd pfd {};
+    pfd.fd = static_cast<int>(sock);
+    pfd.events = eventMask;
+    int rc = poll(&pfd, 1, timeoutMs);
+    if (rc <= 0) return rc;
+    if (pfd.revents & (POLLERR | POLLNVAL)) return -1;
+    return (pfd.revents & (eventMask | POLLHUP)) ? 1 : 0;
+#endif
+}
+
+int tamarin_net_poll_read(int64_t sock, int timeoutMs) {
+    return pollSocketEvent(sock, POLLIN, timeoutMs);
+}
+
+int tamarin_net_poll_write(int64_t sock, int timeoutMs) {
+    return pollSocketEvent(sock, POLLOUT, timeoutMs);
 }
 
 void tamarin_net_close(int64_t sock) {

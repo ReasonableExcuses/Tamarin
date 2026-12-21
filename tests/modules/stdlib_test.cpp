@@ -2070,3 +2070,90 @@ TAMARIN_TEST(Stdlib, Wave3_NetTcpLoopbackAndUdp) {
     EXPECT_EQ(ret, 0);
     return true;
 }
+
+TAMARIN_TEST(Stdlib, Phase1_FsEnvBufioAndNetPoll) {
+    auto tempDir = std::filesystem::temp_directory_path() / "tamarin_test_phase1_prereqs";
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+    std::filesystem::create_directories(tempDir, ec);
+
+    std::string subDir = (tempDir / "dir").generic_string();
+    std::string filePath = (tempDir / "dir" / "data.txt").generic_string();
+    std::string code =
+        "import std.fs as fs;\n"
+        "import std.env as env;\n"
+        "import std.bufio as bufio;\n"
+        "import std.net as net;\n"
+        "int main() {\n"
+        "    // std.env: argc, arg(0), cwd\n"
+        "    if (env::argc() < 1) return 1;\n"
+        "    u8 argBuf[512];\n"
+        "    if (env::arg(0, argBuf) <= 0) return 2;\n"
+        "    u8 cwdBuf[512];\n"
+        "    if (env::cwd(cwdBuf) <= 0) return 3;\n"
+        "\n"
+        "    // std.fs + std.bufio\n"
+        "    if (!fs::create_dir_all(\"" + subDir + "\")) return 4;\n"
+        "    if (!fs::is_dir(\"" + subDir + "\") || fs::is_file(\"" + subDir + "\")) return 5;\n"
+        "    bufio::BufWriter bw;\n"
+        "    bw.init();\n"
+        "    if (!bw.open(\"" + filePath + "\")) return 6;\n"
+        "    if (!bw.write_line(\"alpha\")) return 7;\n"
+        "    if (!bw.write_line(\"beta\")) return 8;\n"
+        "    bw.close();\n"
+        "    if (!fs::is_file(\"" + filePath + "\") || fs::is_dir(\"" + filePath + "\")) return 9;\n"
+        "    if (fs::metadata_size(\"" + filePath + "\") != 11L) return 10;\n"
+        "    if (fs::mtime_sec(\"" + filePath + "\") <= 0L) return 11;\n"
+        "    if (!fs::sync_file(\"" + filePath + "\")) return 12;\n"
+        "\n"
+        "    // std.fs::read_dir\n"
+        "    u8 dirBuf[512];\n"
+        "    int dn = fs::read_dir(\"" + subDir + "\", dirBuf);\n"
+        "    if (dn < 8) return 13;\n"
+        "\n"
+        "    // std.fs::mmap_ro\n"
+        "    long mlen = 0L;\n"
+        "    *void mp = fs::mmap_ro(\"" + filePath + "\", mlen);\n"
+        "    if (mp == null || mlen != 11L) return 14;\n"
+        "    fs::munmap(mp, mlen);\n"
+        "\n"
+        "    // std.bufio::BufReader\n"
+        "    bufio::BufReader br;\n"
+        "    br.init();\n"
+        "    if (!br.open(\"" + filePath + "\")) return 15;\n"
+        "    u8 lineBuf[64];\n"
+        "    int l1 = br.read_line(lineBuf);\n"
+        "    if (l1 != 5 || lineBuf[0] != 97u8 || lineBuf[4] != 97u8) return 16;\n"
+        "    int l2 = br.read_line(lineBuf);\n"
+        "    if (l2 != 4 || lineBuf[0] != 98u8 || lineBuf[3] != 97u8) return 17;\n"
+        "    if (br.read_line(lineBuf) != -1) return 18;\n"
+        "    br.close();\n"
+        "\n"
+        "    // std.net: nonblocking + poll_read/poll_write\n"
+        "    if (net::init() != 0) return 19;\n"
+        "    long listener = net::tcp_listen(\"127.0.0.1\", 0, 8);\n"
+        "    if (listener < 0L) return 20;\n"
+        "    int port = net::local_port(listener);\n"
+        "    long client = net::tcp_connect(\"127.0.0.1\", port);\n"
+        "    long server = net::tcp_accept(listener);\n"
+        "    if (client < 0L || server < 0L) return 21;\n"
+        "    if (net::set_nonblocking(server, true) != 0) return 22;\n"
+        "    if (net::poll_read(server, 0) != 0) return 23;\n"
+        "    if (net::poll_write(client, 50) != 1) return 24;\n"
+        "    if (net::tcp_send_str(client, \"ok\") != 2) return 25;\n"
+        "    if (net::poll_read(server, 200) != 1) return 26;\n"
+        "    u8 nb[16];\n"
+        "    if (net::tcp_recv_bytes(server, nb, 16) != 2 || nb[0] != 111u8) return 27;\n"
+        "    net::close_socket(server);\n"
+        "    net::close_socket(client);\n"
+        "    net::close_socket(listener);\n"
+        "    return 0;\n"
+        "}\n";
+
+    int ret = -1;
+    bool ok = compileAndRunStdlibSnippet(tempDir, "phase1_prereqs", code, ret);
+    std::filesystem::remove_all(tempDir, ec);
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(ret, 0);
+    return true;
+}
