@@ -32,9 +32,6 @@ public struct BitSet {
         if (numBits > 0) {
             nw = (numBits + 63) / 64;
         }
-        if (this.numWords > 0) {
-            __builtin_free(this.words);
-        }
         this.words = __builtin_alloc<u64>(nw);
         for (int i = 0; i < nw; ++i) {
             __builtin_set_unchecked<u64>(this.words, i, 0u64);

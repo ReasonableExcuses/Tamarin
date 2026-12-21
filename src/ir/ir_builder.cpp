@@ -8433,6 +8433,18 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
                 auto sVal = lowerExpr(*call.args[0]);
                 auto idxVal = lowerExpr(*call.args[1]);
                 auto valVal = lowerExpr(*call.args[2]);
+                const sema::Type* elemTy = nullptr;
+                if (!call.typeArgs.empty()) {
+                    elemTy = checker_.resolveType(*call.typeArgs[0]);
+                } else {
+                    auto arrTy = checker_.getExprType(call.args[0].get());
+                    if (arrTy && arrTy->isReference()) arrTy = arrTy->elementType;
+                    if (arrTy && arrTy->elementType) elemTy = arrTy->elementType;
+                }
+                auto valTy = checker_.getExprType(call.args[2].get());
+                if (elemTy && valTy && !(*elemTy == *valTy)) {
+                    valVal = emitCastIfNeeded(valVal, valTy, elemTy);
+                }
                 Instruction si;
                 si.opcode = Opcode::ArrayStore;
                 si.result = InvalidValue;

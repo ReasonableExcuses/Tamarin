@@ -21,9 +21,6 @@ public struct BTreeMap<K, V> {
 
     void init_with_node_cap(int cap) {
         if (cap < 4) { cap = 4; }
-        if (this.nodeCap > 0) {
-            this.release();
-        }
         this.keys = __builtin_alloc<K>(cap * 15);
         this.vals = __builtin_alloc<V>(cap * 15);
         this.children = __builtin_alloc<int>(cap * 16);

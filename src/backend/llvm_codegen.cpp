@@ -4035,6 +4035,17 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
             }
             std::string valStr = formatOperand(inst.op3, valTy);
             if (isValPtr && (valStr == "0" || valStr.empty())) valStr = "null";
+            if (!isValPtr && valTy && elemTy && valTy->isInteger() && elemTy->isInteger() && valTyStr != elemStr) {
+                std::string convTmp = "%arr_st_conv_" + std::to_string(gepId);
+                if (valTy->size() < elemTy->size()) {
+                    const char* op = valTy->isSignedInteger() ? "sext" : "zext";
+                    os << "  " << convTmp << " = " << op << " " << valTyStr << " " << valStr << " to " << elemStr << "\n";
+                } else {
+                    os << "  " << convTmp << " = trunc " << valTyStr << " " << valStr << " to " << elemStr << "\n";
+                }
+                valStr = convTmp;
+                valTyStr = elemStr;
+            }
             os << "  store " << valTyStr << " " << valStr
                << ", ptr %gep_store_" << gepId << ", align " << align << "\n";
             break;

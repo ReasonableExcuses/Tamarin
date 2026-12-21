@@ -18,9 +18,7 @@ public struct BinaryHeap<T> {
         while (cap < minCap) {
             cap = cap * 2;
         }
-        if (this.capacity > 0) {
-            __builtin_free(this.buffer);
-        }
+        if (cap < 8) { cap = 8; }
         this.buffer = __builtin_alloc<T>(cap);
         this.length = 0;
         this.capacity = cap;
@@ -173,9 +171,7 @@ public struct MaxHeap<T> {
         while (cap < minCap) {
             cap = cap * 2;
         }
-        if (this.capacity > 0) {
-            __builtin_free(this.buffer);
-        }
+        if (cap < 8) { cap = 8; }
         this.buffer = __builtin_alloc<T>(cap);
         this.length = 0;
         this.capacity = cap;
