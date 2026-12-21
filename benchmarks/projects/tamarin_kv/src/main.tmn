@@ -1,0 +1,153 @@
+// ============================================================================
+// tamarin_kv - Zero-Unsafe Redis-Lite TCP KV Loopback Benchmark
+// Showcases: std.net (TCP loopback), std.collections.hash_map, std.time, std.io
+// ============================================================================
+import std.net as net;
+import std.collections.hash_map as hm;
+import std.time as time;
+import std.io as io;
+
+int parse_int_slice(const u8 buf[], int start, int end) {
+    int v = 0;
+    int i = start;
+    while (i < end && buf[i] >= 48u8 && buf[i] <= 57u8) {
+        v = v * 10 + ((int)buf[i] - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+int write_u8_int(u8 dst[], int pos, int val) {
+    if (val == 0) {
+        dst[pos] = 48u8;
+        return pos + 1;
+    }
+    u8 tmp[16];
+    int n = 0;
+    int v = val;
+    while (v > 0) {
+        tmp[n] = (u8)(48 + (v % 10));
+        n = n + 1;
+        v = v / 10;
+    }
+    int p = pos;
+    for (int i = n - 1; i >= 0; --i) {
+        dst[p] = tmp[i];
+        p = p + 1;
+    }
+    return p;
+}
+
+// Handles one line protocol command:
+//   'P' -> PING  => +PONG\n
+//   'S' -> SET k v\n => +OK\n
+//   'G' -> GET k\n => <val>\n
+int handle_cmd(hm::HashMap<int, int>& store, const u8 req[], int rlen, u8 resp[]) {
+    if (rlen <= 0) { return 0; }
+    if (req[0] == 80u8) { // 'P'
+        resp[0] = 43u8; resp[1] = 80u8; resp[2] = 79u8; resp[3] = 78u8; resp[4] = 71u8; resp[5] = 10u8;
+        return 6;
+    }
+    if (req[0] == 83u8) { // 'S' -> "SET <k> <v>\n"
+        int p = 4;
+        int sp = p;
+        while (sp < rlen && req[sp] != 32u8) { sp = sp + 1; }
+        int k = parse_int_slice(req, p, sp);
+        int v = parse_int_slice(req, sp + 1, rlen);
+        store.insert(k, v);
+        resp[0] = 43u8; resp[1] = 79u8; resp[2] = 75u8; resp[3] = 10u8;
+        return 4;
+    }
+    if (req[0] == 71u8) { // 'G' -> "GET <k>\n"
+        int k = parse_int_slice(req, 4, rlen);
+        int v = store.get_or(k, -1);
+        int end = write_u8_int(resp, 0, v);
+        resp[end] = 10u8;
+        return end + 1;
+    }
+    return 0;
+}
+
+int main() {
+    if (net::init() != 0) { return 1; }
+    long listener = net::tcp_listen("127.0.0.1", 0, 16);
+    if (listener < 0L) { return 2; }
+    int port = net::local_port(listener);
+    long client = net::tcp_connect("127.0.0.1", port);
+    if (client < 0L) { net::close_socket(listener); return 3; }
+    long server = net::tcp_accept(listener);
+    if (server < 0L) { net::close_socket(client); net::close_socket(listener); return 4; }
+
+    hm::HashMap<int, int> store;
+    store.init_with_capacity(1024);
+
+    int rounds = 5000;
+    u8 reqBuf[64];
+    u8 srvBuf[64];
+    u8 respBuf[64];
+    u8 cliBuf[64];
+
+    i64 t0 = time::now_ns();
+    long checksum = 0L;
+
+    for (int i = 0; i < rounds; ++i) {
+        int key = i & 511;
+        int val = (i * 37 + 13) % 10000;
+
+        // 1. SET <key> <val>\n
+        reqBuf[0] = 83u8; reqBuf[1] = 69u8; reqBuf[2] = 84u8; reqBuf[3] = 32u8;
+        int p = write_u8_int(reqBuf, 4, key);
+        reqBuf[p] = 32u8;
+        p = write_u8_int(reqBuf, p + 1, val);
+        reqBuf[p] = 10u8;
+        net::tcp_send_bytes(client, reqBuf, p + 1);
+        int rn = net::tcp_recv_bytes(server, srvBuf, 64);
+        int wn = handle_cmd(store, srvBuf, rn, respBuf);
+        net::tcp_send_bytes(server, respBuf, wn);
+        int cn = net::tcp_recv_bytes(client, cliBuf, 64);
+        if (cn != 4) { return 5; }
+
+        // 2. GET <key>\n
+        reqBuf[0] = 71u8; reqBuf[1] = 69u8; reqBuf[2] = 84u8; reqBuf[3] = 32u8;
+        p = write_u8_int(reqBuf, 4, key);
+        reqBuf[p] = 10u8;
+        net::tcp_send_bytes(client, reqBuf, p + 1);
+        rn = net::tcp_recv_bytes(server, srvBuf, 64);
+        wn = handle_cmd(store, srvBuf, rn, respBuf);
+        net::tcp_send_bytes(server, respBuf, wn);
+        cn = net::tcp_recv_bytes(client, cliBuf, 64);
+        checksum = checksum + (long)parse_int_slice(cliBuf, 0, cn);
+
+        // 3. PING\n
+        net::tcp_send_str(client, "PING\n");
+        rn = net::tcp_recv_bytes(server, srvBuf, 64);
+        wn = handle_cmd(store, srvBuf, rn, respBuf);
+        net::tcp_send_bytes(server, respBuf, wn);
+        cn = net::tcp_recv_bytes(client, cliBuf, 64);
+        if (cn != 6) { return 6; }
+        checksum = checksum + 1L;
+    }
+
+    i64 t1 = time::now_ns();
+    double elapsedMs = time::elapsed_ms(t0, t1);
+    int totalOps = rounds * 3;
+    double opsPerSec = (double)totalOps / (elapsedMs / 1000.0);
+    double avgUs = (elapsedMs * 1000.0) / (double)totalOps;
+
+    io::print("tamarin_kv: ops=");
+    io::printInt(totalOps);
+    io::print(" checksum=");
+    io::print_i64(checksum);
+    io::print(" elapsed_ms=");
+    io::printFloat(elapsedMs);
+    io::print(" ops_per_sec=");
+    io::printFloat(opsPerSec);
+    io::print(" avg_us=");
+    io::printlnFloat(avgUs);
+
+    store.release();
+    net::close_socket(server);
+    net::close_socket(client);
+    net::close_socket(listener);
+    return 0;
+}

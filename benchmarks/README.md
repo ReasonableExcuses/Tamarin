@@ -87,6 +87,19 @@ python benchmarks\projects\tamarinjq\bench_py.py
 
 ---
 
+## Redis-Lite TCP KV Loopback Benchmark (`benchmarks/projects/tamarin_kv/`)
+
+Evaluates a zero-`unsafe` TCP line-protocol KV store (`SET`/`GET`/`PING`, 5,000 rounds = 15,000 round-trip commands) over `127.0.0.1` ephemeral sockets using `std.net`, Swiss Table `HashMap<int, int>`, and `std.time` (Windows AMD64, 3 runs):
+
+| Implementation | Binary Size | Compile Time | Median Elapsed | Median Throughput | Median Latency | Checksum |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`tamarin_kv` (`-O3 -I lib`)** | `245,760` bytes (240.0 KB) | `2,161 ms` | **225.27 ms** (221.38–255.86 ms) | **66,588 ops/s** | **15.02 µs/op** | `24657500` |
+| **`bench_py.py` (Python `3.13.5`)** | — | — | `252.20 ms` (246.76–252.69 ms) | `59,476 ops/s` | `16.81 µs/op` | `24657500` |
+
+Median speedup: **1.12×** with exact parity (`ops=15000`, `checksum=24657500`); dominated by OS TCP loopback syscall round-trip latency.
+
+---
+
 ## Running the Benchmarks
 
 ```powershell

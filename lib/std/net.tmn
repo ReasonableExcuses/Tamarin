@@ -49,6 +49,14 @@ public int tcp_send_str(long sock, const char data[]) {
     return tamarin_tcp_send(sock, (*const u8)&data[0], n);
 }
 
+public int tcp_send_bytes(long sock, const u8 data[], int count) {
+    int cap = (int)len(data);
+    if (count <= 0 || cap <= 0) { return 0; }
+    int actual = count;
+    if (actual > cap) { actual = cap; }
+    return tamarin_tcp_send(sock, (*const u8)&data[0], actual);
+}
+
 public int tcp_recv_bytes(long sock, u8 buf[], int maxLen) {
     int cap = (int)len(buf);
     if (maxLen <= 0 || cap <= 0) { return 0; }

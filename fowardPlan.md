@@ -2,7 +2,7 @@
 
 > A pragmatic, execution-first plan for taking Tamarin from **v0.18.5** to a battle-tested **v1.0.0** — prioritizing real-world proof, developer experience, and stdlib completeness over premature self-hosting or speculative language churn.
 >
-> **Status (2026-12-21):** Milestone A (`64b2cc6`) and Milestone B stdlib wave 1 (`std.path`, `std.time`, `std.env`, `std.fs` incl. `path_exists`/`create_dir_all`, `std.process`, `std.fmt`, contextual `tag`/`span`/`min`/`max`, `tamarinjq` benchmark at `478.84 MB/s` vs Python `116.31 MB/s`, cross-module symbol shadowing fix, expanded `kNoEscapeLibc`) are complete (**956/956** tests passing). Remaining Milestone B polish: `read_dir` and `metadata` (mtime) if needed by Milestone C's next rewrite.
+> **Status (2026-12-21):** Milestone A (`64b2cc6`), Milestone B (`a9a8771`, `bfbfcc9`, `890d3e3`), and Milestone C stdlib + network rewrite (`e887a02`: `HashSet<T>`, `Deque<T>`; `8cf144a`: cross-platform `std.net` TCP/UDP; `tamarin_kv` Redis-lite loopback benchmark at `66,588 ops/s` / `15.02 µs/op` vs Python `59,476 ops/s`) are complete (**958/958** tests passing). Next: Milestone D (`tamarin fmt`, ABI/language freeze + `tests/compat/`, prebuilt release archives, static `troop` index, docs).
 
 ---
 
