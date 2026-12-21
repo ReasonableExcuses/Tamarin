@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `lib/std/bufio.tmn` (`BufWriter` and `BufReader` over 4096-byte buffers wrapping `std.file::File`).
   - Extended `src/runtime/net.cpp` and `lib/std/net.tmn` with `set_nonblocking`, `poll_read`, and `poll_write` (`WSAPoll` / `poll`).
   - Added `lib/std/collections/hash_set.tmn` (`HashSet<T>`) and `lib/std/collections/deque.tmn` (`Deque<T>`), plus `benchmarks/projects/tamarin_kv/` (`66,588 ops/s` vs Python `59,476 ops/s`).
+- **Phase 2 flagship rewrite (`benchmarks/projects/tamarin_grep/`)**:
+  - Zero-`unsafe` recursive `rg`-lite CLI with Boyer-Moore-Horspool search, `-i` case-insensitive mode, `-c` count mode, `--bench`/`--reps`, and binary-file skipping using `std.fs`, `std.env`, `std.file`, and `std.string`.
+  - Parity benchmark script (`benchmark.py`) vs Clang C++20 and safe Rust: **91.0 KB** binary (2.15× smaller than Rust, 3.47× smaller than C++20), **1,123 ms** compile (29% faster than C++20), **465.06 MB/s** on `src` (+7.8% faster than Rust `431.57 MB/s`), and **132.39 MB/s** on the full 485-file repo (matching Rust `132.62 MB/s`).
 - **Expanded no-escape libc contracts**: Added `popen`, `_popen`, `pclose`, `_pclose`, `system`, `access`, `_access`, `mkdir`, `_mkdir`, and the scalar-returning `tamarin_tcp_*`, `tamarin_udp_*`, `tamarin_fs_*`, and `tamarin_env_*` runtime shims to `kNoEscapeLibc` in `src/sema/type_checker.cpp`.
 - **Flagship JSON benchmark (`benchmarks/projects/tamarinjq/`)**: Zero-`unsafe` `jq`-lite query engine measuring **478.84 MB/s** median throughput (`11.26 ms`, `69,120`-byte binary, `971 ms` build) vs Python `3.13.5` `json.loads` at **116.31 MB/s** (`46.36 ms`) with identical checksum `24503800` (`bfbfcc9`).
 

@@ -1,0 +1,452 @@
+// ============================================================================
+// tamarin-grep - Fast, Zero-Unsafe Parallel-Ready File Search CLI (rg-lite)
+// Showcases: std.fs (read_dir, is_dir, is_file, metadata_size), std.env (args),
+//            std.file, std.string, std.time, std.io — ZERO unsafe blocks.
+// ============================================================================
+import std.env as env;
+import std.fs as fs;
+import std.file as file;
+import std.string as str;
+import std.time as time;
+import std.io as io;
+
+u8 ascii_lower(u8 b) {
+    if (b >= 65u8 && b <= 90u8) {
+        return b + 32u8;
+    }
+    return b;
+}
+
+bool bytes_eq_str(const u8 a[], int aLen, const char b[]) {
+    int bLen = (int)b.len;
+    if (aLen != bLen) { return false; }
+    for (int i = 0; i < aLen; ++i) {
+        if (a[i] != (u8)b[i]) { return false; }
+    }
+    return true;
+}
+
+bool should_skip_dir(const u8 name[], int nLen) {
+    if (bytes_eq_str(name, nLen, ".git")) { return true; }
+    if (bytes_eq_str(name, nLen, "build")) { return true; }
+    if (bytes_eq_str(name, nLen, "node_modules")) { return true; }
+    if (bytes_eq_str(name, nLen, "target")) { return true; }
+    if (bytes_eq_str(name, nLen, ".vs")) { return true; }
+    if (bytes_eq_str(name, nLen, "__pycache__")) { return true; }
+    return false;
+}
+
+bool is_binary_prefix(const u8 buf[], int n) {
+    int limit = n;
+    if (limit > 1024) { limit = 1024; }
+    for (int i = 0; i < limit; ++i) {
+        if (buf[i] == 0u8) { return true; }
+    }
+    return false;
+}
+
+// Builds Boyer-Moore-Horspool skip table for pattern of length patLen.
+void build_skip_table(const u8 pat[], int patLen, int skip[], bool ignoreCase) {
+    for (int i = 0; i < 256; ++i) {
+        skip[i] = patLen;
+    }
+    int last = patLen - 1;
+    for (int i = 0; i < last; ++i) {
+        int shift = last - i;
+        u8 ch = pat[i];
+        if (ignoreCase) {
+            u8 lo = ascii_lower(ch);
+            skip[(int)lo] = shift;
+            if (lo >= 97u8 && lo <= 122u8) {
+                skip[(int)(lo - 32u8)] = shift;
+            }
+        } else {
+            skip[(int)ch] = shift;
+        }
+    }
+}
+
+// Returns index of first match of pat[0..patLen] in buf[start..bufLen], or -1.
+int horspool_find(const u8 buf[], int bufLen, int start,
+                  const u8 pat[], int patLen, const int skip[], bool ignoreCase) {
+    if (patLen <= 0 || bufLen - start < patLen) { return -1; }
+    int last = patLen - 1;
+    int maxPos = bufLen - patLen;
+    int pos = start;
+
+    if (!ignoreCase) {
+        u8 lastByte = pat[last];
+        while (pos <= maxPos) {
+            u8 c = buf[pos + last];
+            if (c == lastByte) {
+                int j = last - 1;
+                while (j >= 0 && buf[pos + j] == pat[j]) {
+                    j = j - 1;
+                }
+                if (j < 0) {
+                    return pos;
+                }
+            }
+            pos = pos + skip[(int)c];
+        }
+        return -1;
+    }
+
+    u8 lastLo = ascii_lower(pat[last]);
+    while (pos <= maxPos) {
+        u8 c = buf[pos + last];
+        if (ascii_lower(c) == lastLo) {
+            int j = last - 1;
+            while (j >= 0 && ascii_lower(buf[pos + j]) == ascii_lower(pat[j])) {
+                j = j - 1;
+            }
+            if (j < 0) {
+                return pos;
+            }
+        }
+        pos = pos + skip[(int)c];
+    }
+    return -1;
+}
+
+int count_newlines(const u8 buf[], int from, int to) {
+    int count = 0;
+    for (int i = from; i < to; ++i) {
+        if (buf[i] == 10u8) {
+            count = count + 1;
+        }
+    }
+    return count;
+}
+
+void print_match_line(const char path[], int lineNum, const u8 buf[], int bufLen, int matchPos) {
+    int lineStart = matchPos;
+    while (lineStart > 0 && buf[lineStart - 1] != 10u8) {
+        lineStart = lineStart - 1;
+    }
+    int lineEnd = matchPos;
+    while (lineEnd < bufLen && buf[lineEnd] != 10u8 && buf[lineEnd] != 13u8) {
+        lineEnd = lineEnd + 1;
+    }
+    int lineLen = lineEnd - lineStart;
+    if (lineLen > 240) { lineLen = 240; }
+
+    str::String out;
+    out.init();
+    out.append(path);
+    out.push_char(58); // ':'
+    out.append_int(lineNum);
+    out.push_char(58);
+    for (int i = 0; i < lineLen; ++i) {
+        out.push_char((char)buf[lineStart + i]);
+    }
+    io::println(out.view());
+    out.release();
+}
+
+struct ByteBuf {
+    u8 data[];
+    int cap;
+
+    void init(int initialCap) {
+        this.cap = initialCap;
+        this.data = __builtin_alloc<u8>(initialCap);
+    }
+
+    void ensure(int need) {
+        if (need <= this.cap) { return; }
+        int newCap = this.cap;
+        if (newCap < 65536) { newCap = 65536; }
+        while (newCap < need) {
+            newCap = newCap * 2;
+        }
+        this.data = __builtin_realloc<u8>(this.data, newCap);
+        this.cap = newCap;
+    }
+
+    void release() {
+        if (this.cap > 0) {
+            __builtin_free(this.data);
+            this.data = __builtin_alloc<u8>(0);
+            this.cap = 0;
+        }
+    }
+
+    ~ByteBuf() {
+        this.release();
+    }
+};
+
+// Searches one file in memory; updates aggregate counters.
+void search_file(const char path[],
+                 const u8 pat[], int patLen, const int skip[],
+                 bool ignoreCase, bool benchMode, bool countOnly,
+                 long& totalFiles, long& totalBytes, long& totalMatches, long& lineSum,
+                 ByteBuf& scratch) {
+    long fsz = fs::metadata_size(path);
+    if (fsz <= 0L || fsz > 16777216L) {
+        return;
+    }
+    int need = (int)fsz;
+    scratch.ensure(need);
+
+    file::File f;
+    if (!f.open(path, "rb")) {
+        return;
+    }
+    int n = f.read_bytes(scratch.data, need);
+    f.close();
+    if (n <= 0) {
+        return;
+    }
+    if (is_binary_prefix(scratch.data, n)) {
+        return;
+    }
+
+    totalFiles = totalFiles + 1L;
+    totalBytes = totalBytes + (long)n;
+
+    int fileMatches = 0;
+    int pos = 0;
+    int lineNum = 1;
+    int lastCounted = 0;
+
+    while (pos <= n - patLen) {
+        int hit = horspool_find(scratch.data, n, pos, pat, patLen, skip, ignoreCase);
+        if (hit < 0) {
+            break;
+        }
+        lineNum = lineNum + count_newlines(scratch.data, lastCounted, hit);
+        lastCounted = hit;
+        fileMatches = fileMatches + 1;
+        totalMatches = totalMatches + 1L;
+        lineSum = lineSum + (long)lineNum;
+
+        if (!benchMode && !countOnly) {
+            print_match_line(path, lineNum, scratch.data, n, hit);
+        }
+
+        // Advance to start of next line so each matching line counts once.
+        int nl = hit;
+        while (nl < n && scratch.data[nl] != 10u8) {
+            nl = nl + 1;
+        }
+        if (nl >= n) {
+            break;
+        }
+        pos = nl + 1;
+    }
+
+    if (!benchMode && countOnly && fileMatches > 0) {
+        str::String out;
+        out.init();
+        out.append(path);
+        out.push_char(58);
+        out.append_int(fileMatches);
+        io::println(out.view());
+        out.release();
+    }
+}
+
+void write_u8_to_str(str::String& dst, const u8 src[], int n) {
+    for (int i = 0; i < n; ++i) {
+        dst.push_char((char)src[i]);
+    }
+}
+
+void walk_and_search(const char rootPath[],
+                     const u8 pat[], int patLen, const int skip[],
+                     bool ignoreCase, bool benchMode, bool countOnly,
+                     long& totalFiles, long& totalBytes, long& totalMatches, long& lineSum,
+                     ByteBuf& scratch) {
+    if (fs::is_file(rootPath)) {
+        search_file(rootPath, pat, patLen, skip, ignoreCase, benchMode, countOnly,
+                    totalFiles, totalBytes, totalMatches, lineSum, scratch);
+        return;
+    }
+    if (!fs::is_dir(rootPath)) {
+        return;
+    }
+
+    // Iterative directory traversal stack stored as newline-separated paths in a String.
+    str::String dirStack;
+    dirStack.init();
+    dirStack.append(rootPath);
+    dirStack.push_char(10); // '\n'
+
+    u8 entriesBuf[65536];
+    str::String curDir;
+    curDir.init();
+    str::String childPath;
+    childPath.init();
+
+    while (dirStack.len > 0) {
+        // Pop last directory line from dirStack
+        int end = dirStack.len;
+        if (dirStack.buffer[end - 1] == 10) {
+            end = end - 1;
+        }
+        int start = end;
+        while (start > 0 && dirStack.buffer[start - 1] != 10) {
+            start = start - 1;
+        }
+        curDir.clear();
+        for (int i = start; i < end; ++i) {
+            curDir.push_char(dirStack.buffer[i]);
+        }
+        dirStack.len = start;
+        dirStack.buffer[start] = 0;
+
+        int dn = fs::read_dir(curDir.view(), entriesBuf);
+        if (dn <= 0) {
+            continue;
+        }
+
+        int eStart = 0;
+        for (int i = 0; i <= dn; ++i) {
+            bool atEnd = (i == dn);
+            bool atNl = (!atEnd && entriesBuf[i] == 10u8);
+            if (atEnd || atNl) {
+                int eLen = i - eStart;
+                if (eLen > 0) {
+                    u8 nameSlice[256];
+                    int copyLen = eLen;
+                    if (copyLen > 255) { copyLen = 255; }
+                    for (int k = 0; k < copyLen; ++k) {
+                        nameSlice[k] = entriesBuf[eStart + k];
+                    }
+                    childPath.clear();
+                    childPath.append(curDir.view());
+                    if (childPath.len > 0) {
+                        char lastCh = childPath.buffer[childPath.len - 1];
+                        if (lastCh != 47 && lastCh != 92) {
+                            childPath.push_char(47); // '/'
+                        }
+                    }
+                    write_u8_to_str(childPath, nameSlice, copyLen);
+
+                    const char[] cpView = childPath.view();
+                    if (fs::is_dir(cpView)) {
+                        if (!should_skip_dir(nameSlice, copyLen)) {
+                            dirStack.append(cpView);
+                            dirStack.push_char(10);
+                        }
+                    } else if (fs::is_file(cpView)) {
+                        search_file(cpView, pat, patLen, skip, ignoreCase, benchMode, countOnly,
+                                    totalFiles, totalBytes, totalMatches, lineSum, scratch);
+                    }
+                }
+                eStart = i + 1;
+            }
+        }
+    }
+
+    childPath.release();
+    curDir.release();
+    dirStack.release();
+}
+
+int main() {
+    int argc = env::argc();
+    u8 argBuf[512];
+    u8 patBuf[256];
+    int patLen = 0;
+    str::String root;
+    root.init();
+
+    bool ignoreCase = false;
+    bool benchMode = false;
+    bool countOnly = false;
+    int reps = 1;
+
+    int posIdx = 0;
+    for (int i = 1; i < argc; ++i) {
+        int an = env::arg(i, argBuf);
+        if (an <= 0) { continue; }
+
+        if (bytes_eq_str(argBuf, an, "-i") || bytes_eq_str(argBuf, an, "--ignore-case")) {
+            ignoreCase = true;
+        } else if (bytes_eq_str(argBuf, an, "--bench")) {
+            benchMode = true;
+        } else if (bytes_eq_str(argBuf, an, "-c") || bytes_eq_str(argBuf, an, "--count")) {
+            countOnly = true;
+        } else if (bytes_eq_str(argBuf, an, "--reps") && i + 1 < argc) {
+            i = i + 1;
+            int rn = env::arg(i, argBuf);
+            int parsed = 0;
+            for (int k = 0; k < rn; ++k) {
+                if (argBuf[k] >= 48u8 && argBuf[k] <= 57u8) {
+                    parsed = parsed * 10 + ((int)argBuf[k] - 48);
+                }
+            }
+            if (parsed > 0) { reps = parsed; }
+        } else if (posIdx == 0) {
+            int copyLen = an;
+            if (copyLen > 255) { copyLen = 255; }
+            for (int k = 0; k < copyLen; ++k) {
+                patBuf[k] = argBuf[k];
+            }
+            patLen = copyLen;
+            posIdx = posIdx + 1;
+        } else if (posIdx == 1) {
+            root.clear();
+            write_u8_to_str(root, argBuf, an);
+            posIdx = posIdx + 1;
+        }
+    }
+
+    if (patLen <= 0) {
+        io::println("usage: tamarin-grep <pattern> [path] [-i] [-c] [--bench] [--reps N]");
+        root.release();
+        return 1;
+    }
+    if (root.len == 0) {
+        root.append(".");
+    }
+
+    int skip[256];
+    build_skip_table(patBuf, patLen, skip, ignoreCase);
+
+    ByteBuf scratch;
+    scratch.init(65536);
+
+    long totalFiles = 0L;
+    long totalBytes = 0L;
+    long totalMatches = 0L;
+    long lineSum = 0L;
+
+    i64 t0 = time::now_ns();
+    for (int r = 0; r < reps; ++r) {
+        totalFiles = 0L;
+        totalBytes = 0L;
+        totalMatches = 0L;
+        lineSum = 0L;
+        walk_and_search(root.view(), patBuf, patLen, skip, ignoreCase, benchMode, countOnly,
+                        totalFiles, totalBytes, totalMatches, lineSum, scratch);
+    }
+    i64 t1 = time::now_ns();
+
+    if (benchMode) {
+        double elapsedMs = time::elapsed_ms(t0, t1);
+        double totalMB = ((double)totalBytes * (double)reps) / (1024.0 * 1024.0);
+        double mbPerSec = totalMB / (elapsedMs / 1000.0);
+        io::print("tamarin-grep: files=");
+        io::print_i64(totalFiles);
+        io::print(" bytes=");
+        io::print_i64(totalBytes);
+        io::print(" matches=");
+        io::print_i64(totalMatches);
+        io::print(" line_sum=");
+        io::print_i64(lineSum);
+        io::print(" reps=");
+        io::printInt(reps);
+        io::print(" elapsed_ms=");
+        io::printFloat(elapsedMs);
+        io::print(" throughput_MBs=");
+        io::printlnFloat(mbPerSec);
+    }
+
+    scratch.release();
+    root.release();
+    return 0;
+}
