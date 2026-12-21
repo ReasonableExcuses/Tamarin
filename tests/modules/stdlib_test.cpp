@@ -1965,3 +1965,57 @@ TAMARIN_TEST(Stdlib, Wave2_ProcessFmtAndCreateDirAll) {
     EXPECT_EQ(ret, 0);
     return true;
 }
+
+TAMARIN_TEST(Stdlib, Wave2_HashSetAndDeque) {
+    auto tempDir = std::filesystem::temp_directory_path() / "tamarin_test_wave2_collections";
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+    std::filesystem::create_directories(tempDir, ec);
+
+    std::string code =
+        "import std.collections.hash_set as hs;\n"
+        "import std.collections.deque as dq;\n"
+        "int main() {\n"
+        "    hs::HashSet<int> s;\n"
+        "    s.init();\n"
+        "    for (int i = 0; i < 100; ++i) {\n"
+        "        if (!s.insert(i)) return 1;\n"
+        "    }\n"
+        "    if (s.insert(42)) return 2;\n"
+        "    if (s.size() != 100) return 3;\n"
+        "    if (!s.contains(0) || !s.contains(99) || s.contains(100)) return 4;\n"
+        "    if (!s.remove(42) || s.contains(42) || s.remove(42)) return 5;\n"
+        "    if (s.size() != 99) return 6;\n"
+        "    s.clear();\n"
+        "    if (!s.is_empty()) return 7;\n"
+        "    s.release();\n"
+        "\n"
+        "    dq::Deque<int> q;\n"
+        "    q.init();\n"
+        "    q.push_back(20);\n"
+        "    q.push_front(10);\n"
+        "    q.push_back(30);\n"
+        "    if (q.size() != 3) return 8;\n"
+        "    if (q.front() != 10 || q.back() != 30) return 9;\n"
+        "    if (q.get(0) != 10 || q.get(1) != 20 || q.get(2) != 30) return 10;\n"
+        "    // Force wrap-around and grow\n"
+        "    for (int i = 0; i < 32; ++i) {\n"
+        "        q.push_front(-i);\n"
+        "    }\n"
+        "    if (q.front() != -31 || q.back() != 30 || q.size() != 35) return 11;\n"
+        "    int x = 0;\n"
+        "    if (!q.try_pop_front(x) || x != -31) return 12;\n"
+        "    if (!q.try_pop_back(x) || x != 30) return 13;\n"
+        "    q.clear();\n"
+        "    if (!q.is_empty() || q.try_pop_front(x)) return 14;\n"
+        "    q.release();\n"
+        "    return 0;\n"
+        "}\n";
+
+    int ret = -1;
+    bool ok = compileAndRunStdlibSnippet(tempDir, "wave2_collections", code, ret);
+    std::filesystem::remove_all(tempDir, ec);
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(ret, 0);
+    return true;
+}

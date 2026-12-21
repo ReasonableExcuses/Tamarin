@@ -1,0 +1,166 @@
+// ============================================================================
+// std.collections.deque - Growable Power-of-Two Ring Buffer Deque for TAMARIN
+// ============================================================================
+
+public struct Deque<T> {
+    T buffer[];
+    int head;
+    int length;
+    int capacity;
+
+    void init() {
+        this.init_with_capacity(8);
+    }
+
+    void init_with_capacity(int minCap) {
+        if (minCap < 8) { minCap = 8; }
+        if (minCap > 1073741824) { minCap = 1073741824; }
+        int cap = 8;
+        while (cap < minCap) {
+            cap = cap * 2;
+        }
+        if (this.capacity > 0) {
+            __builtin_free(this.buffer);
+        }
+        this.buffer = __builtin_alloc<T>(cap);
+        this.head = 0;
+        this.length = 0;
+        this.capacity = cap;
+    }
+
+    ~Deque() {
+        this.release();
+    }
+
+    void release() {
+        if (this.capacity > 0) {
+            __builtin_free(this.buffer);
+            this.buffer = __builtin_alloc<T>(0);
+            this.head = 0;
+            this.length = 0;
+            this.capacity = 0;
+        }
+    }
+
+    int size() const {
+        return this.length;
+    }
+
+    int cap() const {
+        return this.capacity;
+    }
+
+    bool is_empty() const {
+        return this.length == 0;
+    }
+
+    void clear() {
+        this.head = 0;
+        this.length = 0;
+    }
+
+    void grow() {
+        int newCap = 8;
+        if (this.capacity > 0) {
+            if (this.capacity > 536870912) {
+                newCap = 1073741824;
+            } else {
+                newCap = this.capacity * 2;
+            }
+        }
+        T newBuf[] = __builtin_alloc<T>(newCap);
+        int mask = this.capacity - 1;
+        for (int i = 0; i < this.length; ++i) {
+            int srcIdx = (this.head + i) & mask;
+            __builtin_set_unchecked<T>(newBuf, i, __builtin_get_unchecked<T>(this.buffer, srcIdx));
+        }
+        if (this.capacity > 0) {
+            __builtin_free(this.buffer);
+        }
+        this.buffer = newBuf;
+        this.head = 0;
+        this.capacity = newCap;
+    }
+
+    void push_back(T val) {
+        if (this.capacity <= 0) {
+            this.init();
+        }
+        if (this.length >= this.capacity) {
+            this.grow();
+        }
+        int idx = (this.head + this.length) & (this.capacity - 1);
+        __builtin_set_unchecked<T>(this.buffer, idx, val);
+        this.length = this.length + 1;
+    }
+
+    void push_front(T val) {
+        if (this.capacity <= 0) {
+            this.init();
+        }
+        if (this.length >= this.capacity) {
+            this.grow();
+        }
+        this.head = (this.head - 1 + this.capacity) & (this.capacity - 1);
+        __builtin_set_unchecked<T>(this.buffer, this.head, val);
+        this.length = this.length + 1;
+    }
+
+    T pop_back() {
+        if (this.length <= 0) {
+            return this.buffer[-1];
+        }
+        this.length = this.length - 1;
+        int idx = (this.head + this.length) & (this.capacity - 1);
+        return __builtin_get_unchecked<T>(this.buffer, idx);
+    }
+
+    T pop_front() {
+        if (this.length <= 0) {
+            return this.buffer[-1];
+        }
+        T val = __builtin_get_unchecked<T>(this.buffer, this.head);
+        this.head = (this.head + 1) & (this.capacity - 1);
+        this.length = this.length - 1;
+        return val;
+    }
+
+    bool try_pop_back(T& out) {
+        if (this.length <= 0) { return false; }
+        this.length = this.length - 1;
+        int idx = (this.head + this.length) & (this.capacity - 1);
+        out = __builtin_get_unchecked<T>(this.buffer, idx);
+        return true;
+    }
+
+    bool try_pop_front(T& out) {
+        if (this.length <= 0) { return false; }
+        out = __builtin_get_unchecked<T>(this.buffer, this.head);
+        this.head = (this.head + 1) & (this.capacity - 1);
+        this.length = this.length - 1;
+        return true;
+    }
+
+    T front() {
+        if (this.length <= 0) {
+            return this.buffer[-1];
+        }
+        return __builtin_get_unchecked<T>(this.buffer, this.head);
+    }
+
+    T back() {
+        if (this.length <= 0) {
+            return this.buffer[-1];
+        }
+        int idx = (this.head + this.length - 1) & (this.capacity - 1);
+        return __builtin_get_unchecked<T>(this.buffer, idx);
+    }
+
+    T get(int logicalIdx) {
+        if (logicalIdx < 0 || logicalIdx >= this.length) {
+            return this.buffer[-1];
+        }
+        int idx = (this.head + logicalIdx) & (this.capacity - 1);
+        return __builtin_get_unchecked<T>(this.buffer, idx);
+    }
+};

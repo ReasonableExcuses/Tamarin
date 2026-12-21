@@ -1,0 +1,231 @@
+// ============================================================================
+// std.collections.hash_set - Swiss Table Flat Hash Set for TAMARIN
+// ============================================================================
+
+// Control byte invariants (u8):
+//   EMPTY   = 128 (0x80)
+//   DELETED = 254 (0xFE)
+//   FULL    = 0..127 (7-bit hash fingerprint hTag)
+
+public struct HashSet<T> {
+    char ctrl[];
+    T keys[];
+    int count;
+    int capacity;
+    int growth_left;
+
+    void init() {
+        this.init_with_capacity(16);
+    }
+
+    void init_with_capacity(int minCap) {
+        if (minCap < 16) { minCap = 16; }
+        if (minCap > 1073741824) { minCap = 1073741824; }
+        int cap = 16;
+        while (cap < minCap) {
+            cap = cap * 2;
+        }
+        if (this.capacity > 0) {
+            __builtin_free(this.ctrl);
+            __builtin_free(this.keys);
+        }
+        this.capacity = cap;
+        this.count = 0;
+        this.growth_left = (cap / 8) * 7;
+        this.ctrl = __builtin_alloc<char>(cap + 16);
+        for (int i = 0; i < cap + 16; ++i) {
+            this.ctrl[i] = 128; // EMPTY
+        }
+        this.keys = __builtin_alloc<T>(cap);
+    }
+
+    ~HashSet() {
+        this.release();
+    }
+
+    void release() {
+        if (this.capacity > 0) {
+            __builtin_free(this.ctrl);
+            __builtin_free(this.keys);
+            this.ctrl = __builtin_alloc<char>(0);
+            this.keys = __builtin_alloc<T>(0);
+            this.capacity = 0;
+            this.count = 0;
+            this.growth_left = 0;
+        }
+    }
+
+    int size() const {
+        return this.count;
+    }
+
+    int cap() const {
+        return this.capacity;
+    }
+
+    bool is_empty() const {
+        return this.count == 0;
+    }
+
+    void clear() {
+        if (this.capacity <= 0) { return; }
+        for (int i = 0; i < this.capacity + 16; ++i) {
+            this.ctrl[i] = 128;
+        }
+        this.count = 0;
+        this.growth_left = (this.capacity / 8) * 7;
+    }
+
+    int find_index(T key, int h) {
+        if (this.capacity <= 0) { return -1; }
+        int hTag = h & 127;
+        int grp = (h >> 7) & (this.capacity - 1);
+        int stride = 0;
+        int checked = 0;
+        while (checked < this.capacity) {
+            for (int i = 0; i < 16; ++i) {
+                char c = this.ctrl[grp + i];
+                if (c == hTag) {
+                    int idx = (grp + i) & (this.capacity - 1);
+                    if (this.keys[idx] == key) {
+                        return idx;
+                    }
+                }
+                if (c == 128) { // EMPTY
+                    return -1;
+                }
+            }
+            stride = stride + 16;
+            grp = (grp + stride) & (this.capacity - 1);
+            checked = checked + 16;
+        }
+        return -1;
+    }
+
+    int find_insert_slot(int h) {
+        int grp = (h >> 7) & (this.capacity - 1);
+        int stride = 0;
+        int checked = 0;
+        while (checked < this.capacity) {
+            for (int i = 0; i < 16; ++i) {
+                char c = this.ctrl[grp + i];
+                if (c >= 128) { // EMPTY or DELETED
+                    return (grp + i) & (this.capacity - 1);
+                }
+            }
+            stride = stride + 16;
+            grp = (grp + stride) & (this.capacity - 1);
+            checked = checked + 16;
+        }
+        return 0;
+    }
+
+    void set_ctrl(int idx, int hTag) {
+        this.ctrl[idx] = hTag;
+        if (idx < 16) {
+            this.ctrl[this.capacity + idx] = hTag;
+        }
+    }
+
+    void rehash(int newCap) {
+        if (newCap < 16) { newCap = 16; }
+        if (newCap > 1073741824) { newCap = 1073741824; }
+        char oldCtrl[] = this.ctrl;
+        T oldKeys[] = this.keys;
+        int oldCap = this.capacity;
+
+        char newCtrl[] = __builtin_alloc<char>(newCap + 16);
+        for (int i = 0; i < newCap + 16; ++i) {
+            newCtrl[i] = 128;
+        }
+        T newKeys[] = __builtin_alloc<T>(newCap);
+
+        for (int i = 0; i < oldCap; ++i) {
+            char c = oldCtrl[i];
+            if (c < 128) {
+                T k = oldKeys[i];
+                int h = __builtin_hash(k);
+                int grp = (h >> 7) & (newCap - 1);
+                int stride = 0;
+                int slot = -1;
+                while (slot < 0) {
+                    for (int j = 0; j < 16; ++j) {
+                        if (newCtrl[grp + j] >= 128) {
+                            slot = (grp + j) & (newCap - 1);
+                            break;
+                        }
+                    }
+                    if (slot < 0) {
+                        stride = stride + 16;
+                        grp = (grp + stride) & (newCap - 1);
+                    }
+                }
+                newKeys[slot] = k;
+                int hTag = h & 127;
+                newCtrl[slot] = hTag;
+                if (slot < 16) {
+                    newCtrl[newCap + slot] = hTag;
+                }
+            }
+        }
+
+        if (oldCap > 0) {
+            __builtin_free(oldCtrl);
+            __builtin_free(oldKeys);
+        }
+
+        this.ctrl = newCtrl;
+        this.keys = newKeys;
+        this.capacity = newCap;
+        this.growth_left = (newCap / 8) * 7 - this.count;
+    }
+
+    bool insert(T key) {
+        if (this.capacity <= 0) {
+            this.init();
+        }
+        int h = __builtin_hash(key);
+        if (this.find_index(key, h) >= 0) {
+            return false;
+        }
+        if (this.growth_left <= 0) {
+            if (this.count <= (this.capacity / 16) * 7 || this.capacity >= 1073741824) {
+                this.rehash(this.capacity);
+            } else {
+                this.rehash(this.capacity * 2);
+            }
+        }
+        int slot = this.find_insert_slot(h);
+        bool wasEmpty = (this.ctrl[slot] == 128);
+        this.keys[slot] = key;
+        this.set_ctrl(slot, h & 127);
+        this.count = this.count + 1;
+        if (wasEmpty) {
+            this.growth_left = this.growth_left - 1;
+        }
+        return true;
+    }
+
+    bool contains(T key) {
+        if (this.capacity <= 0) { return false; }
+        int h = __builtin_hash(key);
+        return this.find_index(key, h) >= 0;
+    }
+
+    bool remove(T key) {
+        if (this.capacity <= 0) { return false; }
+        int h = __builtin_hash(key);
+        int idx = this.find_index(key, h);
+        if (idx >= 0) {
+            this.set_ctrl(idx, 254); // DELETED
+            this.count = this.count - 1;
+            return true;
+        }
+        return false;
+    }
+
+    bool is_slot_full(int slot) const {
+        if (this.capacity <= 0 || slot < 0 || slot >= this.capacity) { return false; }
+        return this.ctrl[slot] < 128;
+    }
+};
