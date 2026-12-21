@@ -97,6 +97,7 @@ include_directories(
 add_library(tamarin_runtime STATIC
     src/runtime/page_provider.cpp
     src/runtime/concurrency.cpp
+    src/runtime/net.cpp
 )
 target_include_directories(tamarin_runtime PUBLIC
     ${CMAKE_SOURCE_DIR}/include
@@ -106,11 +107,15 @@ target_link_libraries(tamarin_runtime PUBLIC Threads::Threads)
 if(CMAKE_DL_LIBS)
     target_link_libraries(tamarin_runtime PUBLIC ${CMAKE_DL_LIBS})
 endif()
+if(WIN32)
+    target_link_libraries(tamarin_runtime PUBLIC ws2_32)
+endif()
 
 # ── Tamarin Runtime Library Static CRT (for statically linked executables) ──
 add_library(tamarin_runtime_static STATIC
     src/runtime/page_provider.cpp
     src/runtime/concurrency.cpp
+    src/runtime/net.cpp
 )
 target_include_directories(tamarin_runtime_static PUBLIC
     ${CMAKE_SOURCE_DIR}/include
@@ -119,6 +124,9 @@ target_include_directories(tamarin_runtime_static PUBLIC
 target_link_libraries(tamarin_runtime_static PUBLIC Threads::Threads)
 if(CMAKE_DL_LIBS)
     target_link_libraries(tamarin_runtime_static PUBLIC ${CMAKE_DL_LIBS})
+endif()
+if(WIN32)
+    target_link_libraries(tamarin_runtime_static PUBLIC ws2_32)
 endif()
 if(MSVC)
     set_property(TARGET tamarin_runtime_static PROPERTY

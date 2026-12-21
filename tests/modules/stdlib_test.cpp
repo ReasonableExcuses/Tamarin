@@ -2019,3 +2019,54 @@ TAMARIN_TEST(Stdlib, Wave2_HashSetAndDeque) {
     EXPECT_EQ(ret, 0);
     return true;
 }
+
+TAMARIN_TEST(Stdlib, Wave3_NetTcpLoopbackAndUdp) {
+    auto tempDir = std::filesystem::temp_directory_path() / "tamarin_test_wave3_net";
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+    std::filesystem::create_directories(tempDir, ec);
+
+    std::string code =
+        "import std.net as net;\n"
+        "int main() {\n"
+        "    if (net::init() != 0) return 1;\n"
+        "    // TCP loopback on ephemeral port 0\n"
+        "    long listener = net::tcp_listen(\"127.0.0.1\", 0, 8);\n"
+        "    if (listener < 0L) return 2;\n"
+        "    int port = net::local_port(listener);\n"
+        "    if (port <= 0) { net::close_socket(listener); return 3; }\n"
+        "    long client = net::tcp_connect(\"127.0.0.1\", port);\n"
+        "    if (client < 0L) { net::close_socket(listener); return 4; }\n"
+        "    long server = net::tcp_accept(listener);\n"
+        "    if (server < 0L) { net::close_socket(client); net::close_socket(listener); return 5; }\n"
+        "    if (net::tcp_send_str(client, \"ping\") != 4) return 6;\n"
+        "    u8 buf[64];\n"
+        "    int n = net::tcp_recv_bytes(server, buf, 64);\n"
+        "    if (n != 4 || buf[0] != 112u8 || buf[3] != 103u8) return 7;\n"
+        "    if (net::tcp_send_str(server, \"pong\") != 4) return 8;\n"
+        "    int n2 = net::tcp_recv_bytes(client, buf, 64);\n"
+        "    if (n2 != 4 || buf[0] != 112u8 || buf[1] != 111u8) return 9;\n"
+        "    net::close_socket(server);\n"
+        "    net::close_socket(client);\n"
+        "    net::close_socket(listener);\n"
+        "\n"
+        "    // UDP loopback on ephemeral port 0\n"
+        "    long u1 = net::udp_bind(\"127.0.0.1\", 0);\n"
+        "    long u2 = net::udp_bind(\"127.0.0.1\", 0);\n"
+        "    if (u1 < 0L || u2 < 0L) return 10;\n"
+        "    int p2 = net::local_port(u2);\n"
+        "    if (net::udp_send_str_to(u1, \"127.0.0.1\", p2, \"udp!\") != 4) return 11;\n"
+        "    int nu = net::udp_recv_bytes(u2, buf, 64);\n"
+        "    if (nu != 4 || buf[0] != 117u8 || buf[3] != 33u8) return 12;\n"
+        "    net::close_socket(u1);\n"
+        "    net::close_socket(u2);\n"
+        "    return 0;\n"
+        "}\n";
+
+    int ret = -1;
+    bool ok = compileAndRunStdlibSnippet(tempDir, "wave3_net", code, ret);
+    std::filesystem::remove_all(tempDir, ec);
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(ret, 0);
+    return true;
+}

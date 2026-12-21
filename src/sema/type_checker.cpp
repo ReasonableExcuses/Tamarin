@@ -6129,6 +6129,9 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
             "memcmp", "memset", "fwrite", "fread", "fopen", "fclose",
             "fflush", "remove", "rename", "popen", "_popen", "pclose", "_pclose",
             "system", "access", "_access", "mkdir", "_mkdir",
+            "tamarin_tcp_listen", "tamarin_tcp_connect", "tamarin_tcp_send",
+            "tamarin_tcp_recv", "tamarin_udp_bind", "tamarin_udp_send_to",
+            "tamarin_udp_recv_from",
             "atoi", "atof", "strtol",
             "strtoul", "strtoll", "strtoull", "strtod"
         };

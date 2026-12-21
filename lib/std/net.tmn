@@ -1,0 +1,98 @@
+// ============================================================================
+// std.net - Cross-Platform TCP/UDP Sockets for TAMARIN (Winsock2 / POSIX)
+// ============================================================================
+
+extern "C" {
+    int tamarin_net_init();
+    long tamarin_tcp_listen(*const u8 host, int port, int backlog);
+    long tamarin_tcp_accept(long listener);
+    long tamarin_tcp_connect(*const u8 host, int port);
+    int tamarin_tcp_send(long sock, *const u8 data, int len);
+    int tamarin_tcp_recv(long sock, *u8 buf, int maxLen);
+    long tamarin_udp_bind(*const u8 host, int port);
+    int tamarin_udp_send_to(long sock, *const u8 host, int port, *const u8 data, int len);
+    int tamarin_udp_recv_from(long sock, *u8 buf, int maxLen);
+    int tamarin_net_local_port(long sock);
+    int tamarin_net_set_recv_timeout_ms(long sock, int ms);
+    void tamarin_net_close(long sock);
+}
+
+public int init() {
+    return tamarin_net_init();
+}
+
+public long tcp_listen(const char host[], int port, int backlog) {
+    int n = (int)host.len;
+    if (n < 0 || n >= 256) { return -1L; }
+    u8 buf[256];
+    for (int i = 0; i < n; ++i) { buf[i] = (u8)host[i]; }
+    buf[n] = 0u8;
+    return tamarin_tcp_listen((*const u8)&buf[0], port, backlog);
+}
+
+public long tcp_accept(long listener) {
+    return tamarin_tcp_accept(listener);
+}
+
+public long tcp_connect(const char host[], int port) {
+    int n = (int)host.len;
+    if (n <= 0 || n >= 256) { return -1L; }
+    u8 buf[256];
+    for (int i = 0; i < n; ++i) { buf[i] = (u8)host[i]; }
+    buf[n] = 0u8;
+    return tamarin_tcp_connect((*const u8)&buf[0], port);
+}
+
+public int tcp_send_str(long sock, const char data[]) {
+    int n = (int)data.len;
+    if (n <= 0) { return 0; }
+    return tamarin_tcp_send(sock, (*const u8)&data[0], n);
+}
+
+public int tcp_recv_bytes(long sock, u8 buf[], int maxLen) {
+    int cap = (int)len(buf);
+    if (maxLen <= 0 || cap <= 0) { return 0; }
+    int actual = maxLen;
+    if (actual > cap) { actual = cap; }
+    return tamarin_tcp_recv(sock, (*u8)&buf[0], actual);
+}
+
+public long udp_bind(const char host[], int port) {
+    int n = (int)host.len;
+    if (n < 0 || n >= 256) { return -1L; }
+    u8 buf[256];
+    for (int i = 0; i < n; ++i) { buf[i] = (u8)host[i]; }
+    buf[n] = 0u8;
+    return tamarin_udp_bind((*const u8)&buf[0], port);
+}
+
+public int udp_send_str_to(long sock, const char host[], int port, const char data[]) {
+    int nh = (int)host.len;
+    int nd = (int)data.len;
+    if (nh <= 0 || nh >= 256 || nd < 0) { return -1; }
+    u8 hbuf[256];
+    for (int i = 0; i < nh; ++i) { hbuf[i] = (u8)host[i]; }
+    hbuf[nh] = 0u8;
+    if (nd == 0) { return 0; }
+    return tamarin_udp_send_to(sock, (*const u8)&hbuf[0], port, (*const u8)&data[0], nd);
+}
+
+public int udp_recv_bytes(long sock, u8 buf[], int maxLen) {
+    int cap = (int)len(buf);
+    if (maxLen <= 0 || cap <= 0) { return 0; }
+    int actual = maxLen;
+    if (actual > cap) { actual = cap; }
+    return tamarin_udp_recv_from(sock, (*u8)&buf[0], actual);
+}
+
+public int local_port(long sock) {
+    return tamarin_net_local_port(sock);
+}
+
+public int set_recv_timeout_ms(long sock, int ms) {
+    return tamarin_net_set_recv_timeout_ms(sock, ms);
+}
+
+public void close_socket(long sock) {
+    tamarin_net_close(sock);
+}
