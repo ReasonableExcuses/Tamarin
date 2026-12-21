@@ -726,6 +726,7 @@ const Type* TypeChecker::instantiateGenericFunction(
     const Type* savedRec = currentRecord_;
     bool savedConstMethod = isCurrentMethodConst_;
     int savedLoopDepth = loopDepth_;
+    int savedSwitchDepth = switchDepth_;
     auto savedLoopEntryDepths = loopEntryDepths_;
     size_t savedPforDepth = parallelLoopScopeDepth_;
     int savedTaskDepth = taskScopeDepth_;
@@ -744,6 +745,7 @@ const Type* TypeChecker::instantiateGenericFunction(
     currentRecord_ = nullptr;
     isCurrentMethodConst_ = false;
     loopDepth_ = 0;
+    switchDepth_ = 0;
     loopEntryDepths_.clear();
     parallelLoopScopeDepth_ = 0;
     taskScopeDepth_ = 0;
@@ -892,6 +894,7 @@ const Type* TypeChecker::instantiateGenericFunction(
     currentRecord_ = savedRec;
     isCurrentMethodConst_ = savedConstMethod;
     loopDepth_ = savedLoopDepth;
+    switchDepth_ = savedSwitchDepth;
     loopEntryDepths_ = std::move(savedLoopEntryDepths);
     parallelLoopScopeDepth_ = savedPforDepth;
     taskScopeDepth_ = savedTaskDepth;
@@ -9131,8 +9134,8 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
             break;
         }
         case StmtKind::Break:
-            if (loopDepth_ == 0) {
-                diag_.report(stmt.loc, Severity::Error, "'break' statement not within a loop");
+            if (loopDepth_ == 0 && switchDepth_ == 0) {
+                diag_.report(stmt.loc, Severity::Error, "'break' statement not within a loop or switch");
             }
             break;
         case StmtKind::Continue:
@@ -9148,7 +9151,42 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
             break;
         }
         case StmtKind::Switch: {
-            diag_.report(stmt.loc, Severity::Error, "'switch' statements are not yet supported in this compiler release");
+            auto& sw = static_cast<SwitchStmt&>(stmt);
+            const Type* condTy = sw.condition ? checkExpr(*sw.condition) : nullptr;
+            if (!condTy) break;
+            std::unordered_set<int64_t> seenIntCases;
+            bool hasDefault = false;
+            ++switchDepth_;
+            for (auto& cc : sw.cases) {
+                if (!cc.value) {
+                    if (hasDefault) {
+                        diag_.report(sw.loc, Severity::Error, "duplicate 'default' clause in switch statement");
+                    }
+                    hasDefault = true;
+                } else {
+                    const Type* valTy = checkExpr(*cc.value);
+                    if (condTy->isInteger() && valTy && valTy->isInteger()) {
+                        auto ev = evalIntConstExpr(*cc.value);
+                        if (ev.isConst && !ev.overflow && !ev.divByZero) {
+                            if (!seenIntCases.insert(ev.value).second) {
+                                diag_.report(cc.value->loc, Severity::Error, "duplicate case value in switch statement");
+                            }
+                        }
+                    } else if (valTy && !(*valTy == *condTy) && !(valTy->isNumeric() && condTy->isNumeric())) {
+                        diag_.report(cc.value->loc, Severity::Error,
+                                     "switch case type '" + valTy->toString() +
+                                     "' is incompatible with condition type '" + condTy->toString() + "'");
+                    }
+                }
+                syms_.pushScope();
+                pushScope();
+                for (auto& s : cc.body) {
+                    if (s) checkStmt(*s, currentFuncReturnType);
+                }
+                popScope();
+                syms_.popScope();
+            }
+            --switchDepth_;
             break;
         }
         case StmtKind::Region: {

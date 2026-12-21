@@ -1,0 +1,189 @@
+// ============================================================================
+// std.collections.bit_set - Dense Growable 64-bit Word BitSet for TAMARIN
+// ============================================================================
+
+static int bitset_popcount64(u64 x) {
+    u64 v = x;
+    v = v - ((v >> 1) & 0x5555555555555555u64);
+    v = (v & 0x3333333333333333u64) + ((v >> 2) & 0x3333333333333333u64);
+    v = (v + (v >> 4)) & 0x0F0F0F0F0F0F0F0Fu64;
+    return (int)((v * 0x0101010101010101u64) >> 56);
+}
+
+static int bitset_ctz64(u64 x) {
+    if (x == 0u64) { return 64; }
+    int n = 0;
+    u64 v = x;
+    if ((v & 0x00000000FFFFFFFFu64) == 0u64) { n = n + 32; v = v >> 32; }
+    if ((v & 0x000000000000FFFFu64) == 0u64) { n = n + 16; v = v >> 16; }
+    if ((v & 0x00000000000000FFu64) == 0u64) { n = n + 8;  v = v >> 8;  }
+    if ((v & 0x000000000000000Fu64) == 0u64) { n = n + 4;  v = v >> 4;  }
+    if ((v & 0x0000000000000003u64) == 0u64) { n = n + 2;  v = v >> 2;  }
+    if ((v & 0x0000000000000001u64) == 0u64) { n = n + 1; }
+    return n;
+}
+
+public struct BitSet {
+    u64 words[];
+    int numWords;
+
+    void init(int numBits) {
+        int nw = 1;
+        if (numBits > 0) {
+            nw = (numBits + 63) / 64;
+        }
+        if (this.numWords > 0) {
+            __builtin_free(this.words);
+        }
+        this.words = __builtin_alloc<u64>(nw);
+        for (int i = 0; i < nw; ++i) {
+            __builtin_set_unchecked<u64>(this.words, i, 0u64);
+        }
+        this.numWords = nw;
+    }
+
+    ~BitSet() {
+        this.release();
+    }
+
+    void release() {
+        if (this.numWords > 0) {
+            __builtin_free(this.words);
+            this.words = __builtin_alloc<u64>(0);
+            this.numWords = 0;
+        }
+    }
+
+    void clear() {
+        for (int i = 0; i < this.numWords; ++i) {
+            __builtin_set_unchecked<u64>(this.words, i, 0u64);
+        }
+    }
+
+    int word_count() const {
+        return this.numWords;
+    }
+
+    int bit_capacity() const {
+        return this.numWords * 64;
+    }
+
+    void ensure_word(int wIdx) {
+        if (wIdx < this.numWords) {
+            return;
+        }
+        int newWords = this.numWords > 0 ? this.numWords * 2 : 1;
+        while (newWords <= wIdx) {
+            newWords = newWords * 2;
+        }
+        u64 buf[] = __builtin_alloc<u64>(newWords);
+        for (int i = 0; i < this.numWords; ++i) {
+            __builtin_set_unchecked<u64>(buf, i, __builtin_get_unchecked<u64>(this.words, i));
+        }
+        for (int i = this.numWords; i < newWords; ++i) {
+            __builtin_set_unchecked<u64>(buf, i, 0u64);
+        }
+        if (this.numWords > 0) {
+            __builtin_free(this.words);
+        }
+        this.words = buf;
+        this.numWords = newWords;
+    }
+
+    void set(int bit) {
+        if (bit < 0) { return; }
+        int wIdx = bit >> 6;
+        int bIdx = bit & 63;
+        this.ensure_word(wIdx);
+        u64 cur = __builtin_get_unchecked<u64>(this.words, wIdx);
+        __builtin_set_unchecked<u64>(this.words, wIdx, cur | (1u64 << (u64)bIdx));
+    }
+
+    void unset(int bit) {
+        if (bit < 0) { return; }
+        int wIdx = bit >> 6;
+        if (wIdx >= this.numWords) { return; }
+        int bIdx = bit & 63;
+        u64 cur = __builtin_get_unchecked<u64>(this.words, wIdx);
+        __builtin_set_unchecked<u64>(this.words, wIdx, cur & ~(1u64 << (u64)bIdx));
+    }
+
+    void toggle(int bit) {
+        if (bit < 0) { return; }
+        int wIdx = bit >> 6;
+        int bIdx = bit & 63;
+        this.ensure_word(wIdx);
+        u64 cur = __builtin_get_unchecked<u64>(this.words, wIdx);
+        __builtin_set_unchecked<u64>(this.words, wIdx, cur ^ (1u64 << (u64)bIdx));
+    }
+
+    bool test(int bit) const {
+        if (bit < 0) { return false; }
+        int wIdx = bit >> 6;
+        if (wIdx >= this.numWords) { return false; }
+        int bIdx = bit & 63;
+        u64 cur = __builtin_get_unchecked<u64>(this.words, wIdx);
+        return ((cur >> (u64)bIdx) & 1u64) != 0u64;
+    }
+
+    int count() const {
+        int total = 0;
+        for (int i = 0; i < this.numWords; ++i) {
+            total = total + bitset_popcount64(__builtin_get_unchecked<u64>(this.words, i));
+        }
+        return total;
+    }
+
+    bool is_empty() const {
+        for (int i = 0; i < this.numWords; ++i) {
+            if (__builtin_get_unchecked<u64>(this.words, i) != 0u64) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    int first_set() const {
+        for (int i = 0; i < this.numWords; ++i) {
+            u64 w = __builtin_get_unchecked<u64>(this.words, i);
+            if (w != 0u64) {
+                return i * 64 + bitset_ctz64(w);
+            }
+        }
+        return -1;
+    }
+
+    void or_with(const BitSet& other) {
+        if (other.numWords > this.numWords) {
+            this.ensure_word(other.numWords - 1);
+        }
+        for (int i = 0; i < other.numWords; ++i) {
+            u64 a = __builtin_get_unchecked<u64>(this.words, i);
+            u64 b = __builtin_get_unchecked<u64>(other.words, i);
+            __builtin_set_unchecked<u64>(this.words, i, a | b);
+        }
+    }
+
+    void and_with(const BitSet& other) {
+        int limit = this.numWords < other.numWords ? this.numWords : other.numWords;
+        for (int i = 0; i < limit; ++i) {
+            u64 a = __builtin_get_unchecked<u64>(this.words, i);
+            u64 b = __builtin_get_unchecked<u64>(other.words, i);
+            __builtin_set_unchecked<u64>(this.words, i, a & b);
+        }
+        for (int i = limit; i < this.numWords; ++i) {
+            __builtin_set_unchecked<u64>(this.words, i, 0u64);
+        }
+    }
+
+    void xor_with(const BitSet& other) {
+        if (other.numWords > this.numWords) {
+            this.ensure_word(other.numWords - 1);
+        }
+        for (int i = 0; i < other.numWords; ++i) {
+            u64 a = __builtin_get_unchecked<u64>(this.words, i);
+            u64 b = __builtin_get_unchecked<u64>(other.words, i);
+            __builtin_set_unchecked<u64>(this.words, i, a ^ b);
+        }
+    }
+};

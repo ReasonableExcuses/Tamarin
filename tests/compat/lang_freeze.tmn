@@ -101,6 +101,15 @@ int main() {
     // 8. do { ... } while (cond) with continue
     if (test_do_while() != 8) { return 10; }
 
+    // 9. Safe non-fallthrough switch
+    int swOut = 0;
+    switch (2) {
+        case 1: swOut = 10;
+        case 2: swOut = 20;
+        default: swOut = 30;
+    }
+    if (swOut != 20) { return 11; }
+
     println("COMPAT_OK");
     return 0;
 }

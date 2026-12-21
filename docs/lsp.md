@@ -6,6 +6,8 @@
 
 ## 1. Features Supported
 
+> **Formatting:** Run `tamarin fmt [--check | -w|--write] <paths...>` from your CLI or editor save hook for deterministic, comment-preserving 4-space formatting.
+
 | LSP Feature | Method | Description |
 | :--- | :--- | :--- |
 | **Document Synchronization** | `textDocument/didOpen`, `didChange`, `didClose` | In-memory Virtual File System (VFS) with UTF-16 code unit position translation. |
@@ -29,7 +31,7 @@ Install the official extension located in `editors/vscode`:
 cd editors/vscode
 npm install
 npx @vscode/vsce package
-code --install-extension tamarin-vscode-0.18.0.vsix
+code --install-extension tamarin-vscode-0.18.5.vsix
 ```
 
 Or configure custom server paths in `settings.json`:

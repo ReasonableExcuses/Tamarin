@@ -2157,3 +2157,102 @@ TAMARIN_TEST(Stdlib, Phase1_FsEnvBufioAndNetPoll) {
     EXPECT_EQ(ret, 0);
     return true;
 }
+
+TAMARIN_TEST(Stdlib, CollectionsWave2AndSafeSwitch) {
+    auto tempDir = std::filesystem::temp_directory_path() / "tamarin_stdlib_coll_wave2_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+    std::filesystem::create_directories(tempDir, ec);
+
+    std::string code =
+        "import std.collections.binary_heap;\n"
+        "import std.collections.bit_set;\n"
+        "import std.collections.btree_map;\n"
+        "\n"
+        "int test_switch_in_loop() {\n"
+        "    int total = 0;\n"
+        "    for (int i = 0; i < 6; ++i) {\n"
+        "        switch (i) {\n"
+        "            case 0: total = total + 1; break;\n"
+        "            case 2: continue;\n"
+        "            case 4: total = total + 40;\n"
+        "            default: total = total + 10;\n"
+        "        }\n"
+        "    }\n"
+        "    return total;\n"
+        "}\n"
+        "\n"
+        "int main() {\n"
+        "    BinaryHeap<int> minH;\n"
+        "    minH.init();\n"
+        "    minH.push(42); minH.push(7); minH.push(19); minH.push(3); minH.push(99); minH.push(7);\n"
+        "    if (minH.size() != 6) return 1;\n"
+        "    if (minH.pop() != 3) return 2;\n"
+        "    if (minH.pop() != 7) return 3;\n"
+        "    if (minH.pop() != 7) return 4;\n"
+        "    if (minH.peek() != 19) return 5;\n"
+        "\n"
+        "    MaxHeap<int> maxH;\n"
+        "    maxH.init();\n"
+        "    maxH.push(1); maxH.push(50); maxH.push(12); maxH.push(30);\n"
+        "    if (maxH.pop() != 50) return 6;\n"
+        "    if (maxH.pop() != 30) return 7;\n"
+        "\n"
+        "    bit_set::BitSet a;\n"
+        "    a.init(16);\n"
+        "    a.set(1); a.set(5); a.set(130);\n"
+        "    if (!a.test(1) || !a.test(130) || a.test(2)) return 8;\n"
+        "    if (a.count() != 3) return 9;\n"
+        "    if (a.first_set() != 1) return 10;\n"
+        "    a.unset(1);\n"
+        "    if (a.first_set() != 5) return 11;\n"
+        "    a.toggle(5);\n"
+        "    if (a.test(5) || a.first_set() != 130) return 12;\n"
+        "\n"
+        "    bit_set::BitSet b;\n"
+        "    b.init(16);\n"
+        "    b.set(10); b.set(130);\n"
+        "    a.or_with(b);\n"
+        "    if (a.count() != 2 || !a.test(10) || !a.test(130)) return 13;\n"
+        "    a.and_with(b);\n"
+        "    if (a.count() != 2) return 14;\n"
+        "    a.xor_with(b);\n"
+        "    if (!a.is_empty()) return 15;\n"
+        "\n"
+        "    BTreeMap<int, int> m;\n"
+        "    m.init();\n"
+        "    for (int i = 0; i < 200; ++i) {\n"
+        "        int k = (i * 73) % 200;\n"
+        "        m.insert(k, k * 10 + 1);\n"
+        "    }\n"
+        "    if (m.size() != 200) return 16;\n"
+        "    m.insert(42, 9999);\n"
+        "    if (m.size() != 200) return 17;\n"
+        "    int val = 0;\n"
+        "    if (!m.get(42, val) || val != 9999) return 18;\n"
+        "    if (!m.get(0, val) || val != 1) return 19;\n"
+        "    if (!m.get(199, val) || val != 1991) return 20;\n"
+        "    if (m.contains(200)) return 21;\n"
+        "    int mn = -1; int mx = -1;\n"
+        "    if (!m.min_key(mn) || mn != 0) return 22;\n"
+        "    if (!m.max_key(mx) || mx != 199) return 23;\n"
+        "    int lbk = -1; int lbv = -1;\n"
+        "    if (!m.lower_bound(150, lbk, lbv) || lbk != 150 || lbv != 1501) return 24;\n"
+        "    int sorted[200];\n"
+        "    int got = m.keys_sorted(sorted);\n"
+        "    if (got != 200) return 25;\n"
+        "    for (int i = 0; i < 200; ++i) {\n"
+        "        if (sorted[i] != i) return 26;\n"
+        "    }\n"
+        "\n"
+        "    if (test_switch_in_loop() != 71) return 27;\n"
+        "    return 0;\n"
+        "}\n";
+
+    int ret = -1;
+    bool ok = compileAndRunStdlibSnippet(tempDir, "collections_wave2", code, ret);
+    std::filesystem::remove_all(tempDir, ec);
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(ret, 0);
+    return true;
+}

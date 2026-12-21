@@ -63,12 +63,13 @@ The Tamarin compilation pipeline translates high-level semantic guarantees direc
 
 ## Key Technical Pillars
 
-- **Idiomatic C Syntax**: Exact C function declarations (`ReturnType Name(Args...)`), structs, and control flow without superfluous sigils or lifetime annotations.
+- **Idiomatic C Syntax**: Exact C function declarations (`ReturnType Name(Args...)`), structs, `sizeof(T)` / `sizeof(expr)`, `typedef`, `do { ... } while`, safe non-fallthrough `switch`, `defer` LIFO cleanup, `static` internal linkage, contextual keywords (`tag`, `span`, `min`, `max`), and slice `.len` / `.ptr`.
 - **Zero-Cost Memory Safety**: Compile-time reader-writer lock tracking (`ActiveBorrow`), pointer provenance roots (`ProvenanceSet`), and linear resource consumption (`move(x)`) with zero garbage collector or runtime overhead.
 - **Data-Oriented `@layout(scan)`**: Transparently transforms arrays of structs into contiguous Structure-of-Arrays (SoA) column buffers, streaming data through CPU cache lines and auto-vectorizing with AVX2/AVX-512.
 - **Compile-Time Data-Race Freedom**: Proves affine index injectivity $f(i) = c_1 \cdot i + c_2$ ($c_1 \ne 0$) on `parallel for` loops, guaranteeing disjoint memory writes across worker threads.
-- **High-Performance Standard Library**: Google Abseil-style Swiss Table `HashMap<K, V>` and `HashSet<T>`, ring-buffer `Deque<T>`, zero-allocation streaming `std.json` with contiguous tape AST representation, cross-platform `std.fs` (incl. `read_dir`, metadata, `sync_file`, `mmap_ro`), `std.net` (TCP/UDP, non-blocking, `poll`), `std.bufio`, `std.path`, `std.time`, `std.env` (`cwd`, `argc`/`arg`), `std.process`, `std.fmt`, and hardware-accelerated bit-twiddling intrinsics (`std.bits`).
-- **Source-Level Debugging (`-g`)**: Emits DWARF debug info on Linux/macOS and CodeView/PDB debug info on Windows via LLVM metadata (`!DICompileUnit`, `!DIFile`, `!DISubprogram`, `!DILocation`).
+- **High-Performance Standard Library**: Swiss Table `HashMap<K, V>` & `HashSet<T>`, ring-buffer `Deque<T>`, `BinaryHeap<T>` / `MaxHeap<T>`, dense `BitSet`, columnar order-8 `BTreeMap<K, V>`, zero-allocation streaming `std.json`, cross-platform `std.fs` (incl. `read_dir_typed`, metadata, `sync_file`, `mmap_ro`), `std.net` (TCP/UDP, non-blocking, `poll`), `std.bufio`, `std.path`, `std.time`, `std.env` (`cwd`, `argc`/`arg`), `std.process`, `std.fmt`, `std.sync` (`Atomic`, `SpinLock`, `Channel`), and hardware bit intrinsics (`std.bits`).
+- **Source-Level Debugging & Formatting**: `-g` emits DWARF (Linux/macOS) or CodeView/PDB (Windows); `tamarin fmt` provides deterministic, comment-preserving formatting (`--check`, `-w`, `--indent`).
+- **Tier 1 Platform Support**: Windows (`x86_64` MSVC), Linux (`x86_64` Ubuntu 24.04), and macOS (`arm64` Apple Silicon) — built and verified on every CI push. *(Linux/Windows arm64 packaging is deferred post-v1.0.)*
 - **Native C99 ABI & Header Generation**: Direct `@c_layout` struct alignment, `@export` un-mangled calling conventions, and automated C99 `.h` emission via `--emit-header`.
 - **Automated C Binding Generator (`tamarin-bindgen`)**: `libclang`-powered tool that translates arbitrary C/C++ header files into idiomatic Tamarin bindings with zero manual boilerplate.
 - **Language Server Protocol (`tamarin-lsp`)**: Production-grade LSP 3.17 server with sub-50ms diagnostics, hover type tooltips, go-to-definition, reference finder, hierarchical outline, code completion, and signature help.
@@ -282,7 +283,7 @@ The Tamarin test suite validates syntax, type soundness, lifetime verification, 
 
 | Test Suite | Scope & Category | Tests | Status |
 | :--- | :--- | :--- | :--- |
-| **`tamarin_tests`** | Unit Tests: Lexer, Parser, Sema, IR, BCE, Codegen, Modules, Stdlib (`path`/`time`/`env`/`fs`/`process`/`fmt`/`net`/`bufio`/`collections`), Troop, `@cfg`, LSP, Fmt, MemorySafety, ConcurrencySoundness, IRLLVMSoundness, CompilerPerformance | **698 / 698** | **100% PASS** |
+| **`tamarin_tests`** | Unit Tests: Lexer, Parser, Sema (incl. `switch`), IR, BCE, Codegen, Modules, Stdlib (`path`/`time`/`env`/`fs`/`process`/`fmt`/`net`/`bufio`/`collections`: `Vec`/`HashMap`/`HashSet`/`Deque`/`BinaryHeap`/`BitSet`/`BTreeMap`), Troop, `@cfg`, LSP, Fmt, MemorySafety, ConcurrencySoundness, IRLLVMSoundness, CompilerPerformance | **696 / 696** | **100% PASS** |
 | **`test_rust_soundness.ps1`** | Rust-Level Memory Soundness: Borrowing, Mutation Aliasing, Dangling Ref Rejection | **16 / 16** | **100% PASS** |
 | **`test_rust_dark_corners.ps1`** | Adversarial Borrowing: Circular References, Conditional Escaping, Field Splitting | **14 / 14** | **100% PASS** |
 | **`test_boss_corners.ps1`** | Stress Gauntlet: Pointer Provenance, Lifetime Extension, Dynamic Scopes | **6 / 6** | **100% PASS** |
@@ -296,7 +297,7 @@ The Tamarin test suite validates syntax, type soundness, lifetime verification, 
 | **`tamarin-lsp`** | LSP 3.17 Protocol & Lifecycle: Diagnostics, Hover, Definition, References, Completion | **44 / 44** | **100% PASS** |
 | **`Graphics & Native Ecosystem`** | Raylib 5.5 2D/3D, SDL3 Platform & Multi-Backend `SDL_GPU` Pipeline E2E | **6 / 6** | **100% PASS** |
 | **`Compat & ABI Freeze`** | Version Sync Check, `@c_layout`/`@export` + Header Freeze, Core `1.x` Language Freeze, `tamarin fmt` CLI | **4 / 4** | **100% PASS** |
-| **Total Verified** | **Exhaustive Multi-Platform Verification Score (`python tests/run_all.py`)** | **970 / 970** | **100% PASS** |
+| **Total Verified** | **Exhaustive Multi-Platform Verification Score (`python tests/run_all.py`)** | **968 / 968** | **100% PASS** |
 
 ---
 

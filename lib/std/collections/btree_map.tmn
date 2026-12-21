@@ -1,0 +1,434 @@
+// ============================================================================
+// std.collections.btree_map - Cache-Friendly Columnar B-Tree Map for TAMARIN
+// ============================================================================
+// B = 8 (MAX_KEYS = 15, MAX_CHILDREN = 16 per node).
+// All node storage lives in flat contiguous arrays (zero raw pointers, RAII).
+
+public struct BTreeMap<K, V> {
+    K keys[];
+    V vals[];
+    int children[];
+    int keyCount[];
+    int isLeaf[];
+    int root;
+    int nodeCount;
+    int nodeCap;
+    int length;
+
+    void init() {
+        this.init_with_node_cap(8);
+    }
+
+    void init_with_node_cap(int cap) {
+        if (cap < 4) { cap = 4; }
+        if (this.nodeCap > 0) {
+            this.release();
+        }
+        this.keys = __builtin_alloc<K>(cap * 15);
+        this.vals = __builtin_alloc<V>(cap * 15);
+        this.children = __builtin_alloc<int>(cap * 16);
+        this.keyCount = __builtin_alloc<int>(cap);
+        this.isLeaf = __builtin_alloc<int>(cap);
+        this.nodeCap = cap;
+        this.nodeCount = 1;
+        this.root = 0;
+        this.length = 0;
+        __builtin_set_unchecked<int>(this.keyCount, 0, 0);
+        __builtin_set_unchecked<int>(this.isLeaf, 0, 1);
+        for (int i = 0; i < 16; ++i) {
+            __builtin_set_unchecked<int>(this.children, i, -1);
+        }
+    }
+
+    ~BTreeMap() {
+        this.release();
+    }
+
+    void release() {
+        if (this.nodeCap > 0) {
+            __builtin_free(this.keys);
+            __builtin_free(this.vals);
+            __builtin_free(this.children);
+            __builtin_free(this.keyCount);
+            __builtin_free(this.isLeaf);
+            this.keys = __builtin_alloc<K>(0);
+            this.vals = __builtin_alloc<V>(0);
+            this.children = __builtin_alloc<int>(0);
+            this.keyCount = __builtin_alloc<int>(0);
+            this.isLeaf = __builtin_alloc<int>(0);
+            this.nodeCap = 0;
+            this.nodeCount = 0;
+            this.root = -1;
+            this.length = 0;
+        }
+    }
+
+    int size() const {
+        return this.length;
+    }
+
+    bool is_empty() const {
+        return this.length == 0;
+    }
+
+    void clear() {
+        if (this.nodeCap <= 0) {
+            this.init();
+            return;
+        }
+        this.nodeCount = 1;
+        this.root = 0;
+        this.length = 0;
+        __builtin_set_unchecked<int>(this.keyCount, 0, 0);
+        __builtin_set_unchecked<int>(this.isLeaf, 0, 1);
+        for (int i = 0; i < 16; ++i) {
+            __builtin_set_unchecked<int>(this.children, i, -1);
+        }
+    }
+
+    void grow_nodes() {
+        int newCap = this.nodeCap > 0 ? this.nodeCap * 2 : 8;
+        K newKeys[] = __builtin_alloc<K>(newCap * 15);
+        V newVals[] = __builtin_alloc<V>(newCap * 15);
+        int newChildren[] = __builtin_alloc<int>(newCap * 16);
+        int newCount[] = __builtin_alloc<int>(newCap);
+        int newLeaf[] = __builtin_alloc<int>(newCap);
+
+        for (int i = 0; i < this.nodeCount * 15; ++i) {
+            __builtin_set_unchecked<K>(newKeys, i, __builtin_get_unchecked<K>(this.keys, i));
+            __builtin_set_unchecked<V>(newVals, i, __builtin_get_unchecked<V>(this.vals, i));
+        }
+        for (int i = 0; i < this.nodeCount * 16; ++i) {
+            __builtin_set_unchecked<int>(newChildren, i, __builtin_get_unchecked<int>(this.children, i));
+        }
+        for (int i = 0; i < this.nodeCount; ++i) {
+            __builtin_set_unchecked<int>(newCount, i, __builtin_get_unchecked<int>(this.keyCount, i));
+            __builtin_set_unchecked<int>(newLeaf, i, __builtin_get_unchecked<int>(this.isLeaf, i));
+        }
+
+        if (this.nodeCap > 0) {
+            __builtin_free(this.keys);
+            __builtin_free(this.vals);
+            __builtin_free(this.children);
+            __builtin_free(this.keyCount);
+            __builtin_free(this.isLeaf);
+        }
+        this.keys = newKeys;
+        this.vals = newVals;
+        this.children = newChildren;
+        this.keyCount = newCount;
+        this.isLeaf = newLeaf;
+        this.nodeCap = newCap;
+    }
+
+    int alloc_node(int leaf) {
+        if (this.nodeCount >= this.nodeCap) {
+            this.grow_nodes();
+        }
+        int id = this.nodeCount;
+        this.nodeCount = this.nodeCount + 1;
+        __builtin_set_unchecked<int>(this.keyCount, id, 0);
+        __builtin_set_unchecked<int>(this.isLeaf, id, leaf);
+        int cBase = id * 16;
+        for (int i = 0; i < 16; ++i) {
+            __builtin_set_unchecked<int>(this.children, cBase + i, -1);
+        }
+        return id;
+    }
+
+    bool get(K key, V& outVal) const {
+        if (this.length <= 0 || this.root < 0) {
+            return false;
+        }
+        int cur = this.root;
+        while (cur >= 0) {
+            int n = __builtin_get_unchecked<int>(this.keyCount, cur);
+            int kBase = cur * 15;
+            int lo = 0;
+            int hi = n;
+            while (lo < hi) {
+                int mid = (lo + hi) / 2;
+                K mk = __builtin_get_unchecked<K>(this.keys, kBase + mid);
+                if (mk < key) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if (lo < n) {
+                K ck = __builtin_get_unchecked<K>(this.keys, kBase + lo);
+                if (!(key < ck) && !(ck < key)) {
+                    outVal = __builtin_get_unchecked<V>(this.vals, kBase + lo);
+                    return true;
+                }
+            }
+            if (__builtin_get_unchecked<int>(this.isLeaf, cur) != 0) {
+                return false;
+            }
+            cur = __builtin_get_unchecked<int>(this.children, cur * 16 + lo);
+        }
+        return false;
+    }
+
+    bool contains(K key) const {
+        if (this.length <= 0 || this.root < 0) {
+            return false;
+        }
+        int cur = this.root;
+        while (cur >= 0) {
+            int n = __builtin_get_unchecked<int>(this.keyCount, cur);
+            int kBase = cur * 15;
+            int lo = 0;
+            int hi = n;
+            while (lo < hi) {
+                int mid = (lo + hi) / 2;
+                K mk = __builtin_get_unchecked<K>(this.keys, kBase + mid);
+                if (mk < key) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if (lo < n) {
+                K ck = __builtin_get_unchecked<K>(this.keys, kBase + lo);
+                if (!(key < ck) && !(ck < key)) {
+                    return true;
+                }
+            }
+            if (__builtin_get_unchecked<int>(this.isLeaf, cur) != 0) {
+                return false;
+            }
+            cur = __builtin_get_unchecked<int>(this.children, cur * 16 + lo);
+        }
+        return false;
+    }
+
+    // Split full child y (15 keys) at parent[idx] into y (7 keys) and z (7 keys),
+    // promoting median key y[7] up into parent.
+    void split_child(int parent, int idx) {
+        int y = __builtin_get_unchecked<int>(this.children, parent * 16 + idx);
+        int yLeaf = __builtin_get_unchecked<int>(this.isLeaf, y);
+        int z = this.alloc_node(yLeaf);
+
+        int yKBase = y * 15;
+        int zKBase = z * 15;
+        int yCBase = y * 16;
+        int zCBase = z * 16;
+        int pKBase = parent * 15;
+        int pCBase = parent * 16;
+
+        // Copy upper 7 keys/vals from y[8..14] to z[0..6].
+        for (int j = 0; j < 7; ++j) {
+            __builtin_set_unchecked<K>(this.keys, zKBase + j, __builtin_get_unchecked<K>(this.keys, yKBase + j + 8));
+            __builtin_set_unchecked<V>(this.vals, zKBase + j, __builtin_get_unchecked<V>(this.vals, yKBase + j + 8));
+        }
+        if (yLeaf == 0) {
+            for (int j = 0; j < 8; ++j) {
+                __builtin_set_unchecked<int>(this.children, zCBase + j, __builtin_get_unchecked<int>(this.children, yCBase + j + 8));
+            }
+        }
+        K medKey = __builtin_get_unchecked<K>(this.keys, yKBase + 7);
+        V medVal = __builtin_get_unchecked<V>(this.vals, yKBase + 7);
+        __builtin_set_unchecked<int>(this.keyCount, y, 7);
+        __builtin_set_unchecked<int>(this.keyCount, z, 7);
+
+        int pCount = __builtin_get_unchecked<int>(this.keyCount, parent);
+        for (int j = pCount; j >= idx + 1; --j) {
+            __builtin_set_unchecked<int>(this.children, pCBase + j + 1, __builtin_get_unchecked<int>(this.children, pCBase + j));
+        }
+        __builtin_set_unchecked<int>(this.children, pCBase + idx + 1, z);
+
+        for (int j = pCount - 1; j >= idx; --j) {
+            __builtin_set_unchecked<K>(this.keys, pKBase + j + 1, __builtin_get_unchecked<K>(this.keys, pKBase + j));
+            __builtin_set_unchecked<V>(this.vals, pKBase + j + 1, __builtin_get_unchecked<V>(this.vals, pKBase + j));
+        }
+        __builtin_set_unchecked<K>(this.keys, pKBase + idx, medKey);
+        __builtin_set_unchecked<V>(this.vals, pKBase + idx, medVal);
+        __builtin_set_unchecked<int>(this.keyCount, parent, pCount + 1);
+    }
+
+    // Insert or update (key, val): O(log n)
+    void insert(K key, V val) {
+        if (this.nodeCap <= 0) {
+            this.init();
+        }
+        // Check if root is full (15 keys) -> grow tree height by 1.
+        if (__builtin_get_unchecked<int>(this.keyCount, this.root) == 15) {
+            int oldRoot = this.root;
+            int newRoot = this.alloc_node(0);
+            __builtin_set_unchecked<int>(this.children, newRoot * 16, oldRoot);
+            this.root = newRoot;
+            this.split_child(newRoot, 0);
+        }
+
+        int cur = this.root;
+        while (true) {
+            int n = __builtin_get_unchecked<int>(this.keyCount, cur);
+            int kBase = cur * 15;
+            int lo = 0;
+            int hi = n;
+            while (lo < hi) {
+                int mid = (lo + hi) / 2;
+                K mk = __builtin_get_unchecked<K>(this.keys, kBase + mid);
+                if (mk < key) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if (lo < n) {
+                K ck = __builtin_get_unchecked<K>(this.keys, kBase + lo);
+                if (!(key < ck) && !(ck < key)) {
+                    __builtin_set_unchecked<V>(this.vals, kBase + lo, val);
+                    return;
+                }
+            }
+            if (__builtin_get_unchecked<int>(this.isLeaf, cur) != 0) {
+                for (int j = n - 1; j >= lo; --j) {
+                    __builtin_set_unchecked<K>(this.keys, kBase + j + 1, __builtin_get_unchecked<K>(this.keys, kBase + j));
+                    __builtin_set_unchecked<V>(this.vals, kBase + j + 1, __builtin_get_unchecked<V>(this.vals, kBase + j));
+                }
+                __builtin_set_unchecked<K>(this.keys, kBase + lo, key);
+                __builtin_set_unchecked<V>(this.vals, kBase + lo, val);
+                __builtin_set_unchecked<int>(this.keyCount, cur, n + 1);
+                this.length = this.length + 1;
+                return;
+            }
+            int child = __builtin_get_unchecked<int>(this.children, cur * 16 + lo);
+            if (__builtin_get_unchecked<int>(this.keyCount, child) == 15) {
+                this.split_child(cur, lo);
+                K promoted = __builtin_get_unchecked<K>(this.keys, kBase + lo);
+                if (!(key < promoted) && !(promoted < key)) {
+                    __builtin_set_unchecked<V>(this.vals, kBase + lo, val);
+                    return;
+                }
+                if (promoted < key) {
+                    lo = lo + 1;
+                }
+                child = __builtin_get_unchecked<int>(this.children, cur * 16 + lo);
+            }
+            cur = child;
+        }
+    }
+
+    bool min_key(K& outKey) const {
+        if (this.length <= 0 || this.root < 0) {
+            return false;
+        }
+        int cur = this.root;
+        while (__builtin_get_unchecked<int>(this.isLeaf, cur) == 0) {
+            cur = __builtin_get_unchecked<int>(this.children, cur * 16);
+        }
+        if (__builtin_get_unchecked<int>(this.keyCount, cur) <= 0) {
+            return false;
+        }
+        outKey = __builtin_get_unchecked<K>(this.keys, cur * 15);
+        return true;
+    }
+
+    bool max_key(K& outKey) const {
+        if (this.length <= 0 || this.root < 0) {
+            return false;
+        }
+        int cur = this.root;
+        while (__builtin_get_unchecked<int>(this.isLeaf, cur) == 0) {
+            int n = __builtin_get_unchecked<int>(this.keyCount, cur);
+            cur = __builtin_get_unchecked<int>(this.children, cur * 16 + n);
+        }
+        int n = __builtin_get_unchecked<int>(this.keyCount, cur);
+        if (n <= 0) {
+            return false;
+        }
+        outKey = __builtin_get_unchecked<K>(this.keys, cur * 15 + (n - 1));
+        return true;
+    }
+
+    // Smallest entry with entry.key >= key.
+    bool lower_bound(K key, K& outKey, V& outVal) const {
+        if (this.length <= 0 || this.root < 0) {
+            return false;
+        }
+        bool found = false;
+        int cur = this.root;
+        while (cur >= 0) {
+            int n = __builtin_get_unchecked<int>(this.keyCount, cur);
+            int kBase = cur * 15;
+            int lo = 0;
+            int hi = n;
+            while (lo < hi) {
+                int mid = (lo + hi) / 2;
+                K mk = __builtin_get_unchecked<K>(this.keys, kBase + mid);
+                if (mk < key) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if (lo < n) {
+                outKey = __builtin_get_unchecked<K>(this.keys, kBase + lo);
+                outVal = __builtin_get_unchecked<V>(this.vals, kBase + lo);
+                found = true;
+                if (!(key < outKey) && !(outKey < key)) {
+                    return true;
+                }
+            }
+            if (__builtin_get_unchecked<int>(this.isLeaf, cur) != 0) {
+                return found;
+            }
+            cur = __builtin_get_unchecked<int>(this.children, cur * 16 + lo);
+        }
+        return found;
+    }
+
+    // Iterative sorted in-order dump into outKeys (returns number written).
+    int keys_sorted(K outKeys[]) const {
+        if (this.length <= 0 || this.root < 0) {
+            return 0;
+        }
+        int outCap = (int)outKeys.len;
+        if (outCap <= 0) {
+            return 0;
+        }
+        int stackNode[64];
+        int stackIdx[64];
+        int sp = 0;
+        int written = 0;
+        stackNode[sp] = this.root;
+        stackIdx[sp] = 0;
+        sp = sp + 1;
+
+        while (sp > 0 && written < outCap) {
+            int top = sp - 1;
+            int node = stackNode[top];
+            int idx = stackIdx[top];
+            int n = __builtin_get_unchecked<int>(this.keyCount, node);
+            int leaf = __builtin_get_unchecked<int>(this.isLeaf, node);
+
+            if (leaf != 0) {
+                for (int i = idx; i < n && written < outCap; ++i) {
+                    __builtin_set_unchecked<K>(outKeys, written, __builtin_get_unchecked<K>(this.keys, node * 15 + i));
+                    written = written + 1;
+                }
+                sp = sp - 1;
+            } else {
+                if (idx <= n) {
+                    stackIdx[top] = idx + 1;
+                    if (idx > 0) {
+                        __builtin_set_unchecked<K>(outKeys, written, __builtin_get_unchecked<K>(this.keys, node * 15 + (idx - 1)));
+                        written = written + 1;
+                        if (written >= outCap) { break; }
+                    }
+                    int ch = __builtin_get_unchecked<int>(this.children, node * 16 + idx);
+                    if (ch >= 0 && sp < 64) {
+                        stackNode[sp] = ch;
+                        stackIdx[sp] = 0;
+                        sp = sp + 1;
+                    }
+                } else {
+                    sp = sp - 1;
+                }
+            }
+        }
+        return written;
+    }
+};

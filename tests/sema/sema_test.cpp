@@ -619,28 +619,54 @@ TAMARIN_TEST(Sema, RejectContinueOutsideLoop) {
     return true;
 }
 
-TAMARIN_TEST(Sema, RejectSwitchUnsupported) {
-    SourceManager sm;
-    auto fileId = sm.addSource("test.tmn",
-        "int main() {\n"
-        "    int x = 1;\n"
-        "    switch (x) {\n"
-        "        case 1: return 10;\n"
-        "        default: return 0;\n"
-        "    }\n"
-        "}\n");
-    std::ostringstream errs;
-    DiagnosticEngine diag(sm, errs);
-    lexer::Lexer lex(sm, fileId, diag);
-    parser::Parser p(lex, diag);
-    auto prog = p.parseProgram();
-
-    sema::Sema sema(diag);
-    bool ok = sema.analyze(prog);
-    EXPECT_FALSE(ok);
-    EXPECT_TRUE(diag.hasErrors());
-    std::string msg = errs.str();
-    EXPECT_TRUE(msg.find("'switch' statements are not yet supported") != std::string::npos);
+TAMARIN_TEST(Sema, SwitchSupportedAndValidated) {
+    // 1. Valid safe non-fallthrough switch with break and default
+    {
+        SourceManager sm;
+        auto fileId = sm.addSource("test.tmn",
+            "int main() {\n"
+            "    int x = 2;\n"
+            "    int out = 0;\n"
+            "    switch (x) {\n"
+            "        case 1: out = 10; break;\n"
+            "        case 2: out = 20;\n"
+            "        default: out = 30;\n"
+            "    }\n"
+            "    return out;\n"
+            "}\n");
+        std::ostringstream errs;
+        DiagnosticEngine diag(sm, errs);
+        lexer::Lexer lex(sm, fileId, diag);
+        parser::Parser p(lex, diag);
+        auto prog = p.parseProgram();
+        sema::Sema sema(diag);
+        bool ok = sema.analyze(prog);
+        EXPECT_TRUE(ok);
+        EXPECT_FALSE(diag.hasErrors());
+    }
+    // 2. Duplicate constant case value rejected
+    {
+        SourceManager sm;
+        auto fileId = sm.addSource("dup.tmn",
+            "int main() {\n"
+            "    int x = 1;\n"
+            "    switch (x) {\n"
+            "        case 1: return 10;\n"
+            "        case 1: return 20;\n"
+            "        default: return 0;\n"
+            "    }\n"
+            "}\n");
+        std::ostringstream errs;
+        DiagnosticEngine diag(sm, errs);
+        lexer::Lexer lex(sm, fileId, diag);
+        parser::Parser p(lex, diag);
+        auto prog = p.parseProgram();
+        sema::Sema sema(diag);
+        bool ok = sema.analyze(prog);
+        EXPECT_FALSE(ok);
+        EXPECT_TRUE(diag.hasErrors());
+        EXPECT_TRUE(errs.str().find("duplicate case value") != std::string::npos);
+    }
     return true;
 }
 

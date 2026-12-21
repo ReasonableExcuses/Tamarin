@@ -2218,13 +2218,16 @@ void IRBuilder::lowerStmt(Stmt& stmt) {
             break;
         }
         case StmtKind::Continue: {
-            if (!loopStack_.empty() && currentBlock_ && !isCurrentBlockTerminated()) {
-                emitCleanupsUpTo(loopStack_.back().scopeDepth);
-                Instruction jmp;
-                jmp.opcode = Opcode::Jump;
-                jmp.label1 = loopStack_.back().continueLabel;
-                emit(jmp);
-                currentBlock_ = nullptr;
+            for (auto it = loopStack_.rbegin(); it != loopStack_.rend(); ++it) {
+                if (!it->isSwitch && currentBlock_ && !isCurrentBlockTerminated()) {
+                    emitCleanupsUpTo(it->scopeDepth);
+                    Instruction jmp;
+                    jmp.opcode = Opcode::Jump;
+                    jmp.label1 = it->continueLabel;
+                    emit(jmp);
+                    currentBlock_ = nullptr;
+                    break;
+                }
             }
             break;
         }
@@ -2924,6 +2927,7 @@ void IRBuilder::lowerSwitchStmt(SwitchStmt& stmt) {
     }
 
     bool anyFallsThrough = false;
+    LoopTarget switchTarget{mergeBlock->label, "", cleanupScopes_.size(), false, /*isSwitch=*/true};
     if (canSwitch) {
         Instruction sw;
         sw.opcode = Opcode::Switch;
@@ -2933,6 +2937,7 @@ void IRBuilder::lowerSwitchStmt(SwitchStmt& stmt) {
         emit(sw);
         if (!defaultBlock) anyFallsThrough = true;
 
+        loopStack_.push_back(switchTarget);
         for (size_t i = 0; i < stmt.cases.size(); ++i) {
             setInsertBlock(caseBlocks[i]);
             pushScope();
@@ -2949,6 +2954,8 @@ void IRBuilder::lowerSwitchStmt(SwitchStmt& stmt) {
                 emit(jmp);
             }
         }
+        if (loopStack_.back().hasBreak) anyFallsThrough = true;
+        loopStack_.pop_back();
     } else {
         for (size_t i = 0; i < stmt.cases.size(); ++i) {
             const auto& cc = stmt.cases[i];
@@ -2978,6 +2985,7 @@ void IRBuilder::lowerSwitchStmt(SwitchStmt& stmt) {
             jmp.label1 = mergeBlock->label;
             emit(jmp);
         }
+        loopStack_.push_back(switchTarget);
         for (size_t i = 0; i < stmt.cases.size(); ++i) {
             setInsertBlock(caseBlocks[i]);
             pushScope();
@@ -2994,6 +3002,8 @@ void IRBuilder::lowerSwitchStmt(SwitchStmt& stmt) {
                 emit(jmp);
             }
         }
+        if (loopStack_.back().hasBreak) anyFallsThrough = true;
+        loopStack_.pop_back();
     }
 
     if (!anyFallsThrough) {

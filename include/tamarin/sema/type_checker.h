@@ -349,6 +349,7 @@ private:
                                    const std::vector<const Type*>& paramTypes,
                                    SourceLocation loc);
     int loopDepth_ = 0;
+    int switchDepth_ = 0;
     std::vector<size_t> loopEntryDepths_;
     size_t parallelLoopScopeDepth_ = 0;
     int taskScopeDepth_ = 0;

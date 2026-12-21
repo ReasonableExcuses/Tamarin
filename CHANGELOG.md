@@ -25,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `lib/std/bufio.tmn` (`BufWriter` and `BufReader` over 4096-byte buffers wrapping `std.file::File`).
   - Extended `src/runtime/net.cpp` and `lib/std/net.tmn` with `set_nonblocking`, `poll_read`, and `poll_write` (`WSAPoll` / `poll`).
   - Added `lib/std/collections/hash_set.tmn` (`HashSet<T>`) and `lib/std/collections/deque.tmn` (`Deque<T>`), plus `benchmarks/projects/tamarin_kv/` (`66,588 ops/s` vs Python `59,476 ops/s`).
+- **Standard Library Collections Wave 2 & safe `switch`**:
+  - Added `lib/std/collections/binary_heap.tmn` (`BinaryHeap<T>` min-heap and `MaxHeap<T>` max-heap with $O(\log n)$ `push`/`pop`, `peek`, `try_peek`, `try_pop`).
+  - Added `lib/std/collections/bit_set.tmn` (`BitSet` growable 64-bit word bitset with `set`, `unset`, `toggle`, `test`, `count`, `first_set`, `or_with`, `and_with`, `xor_with`).
+  - Added `lib/std/collections/btree_map.tmn` (`BTreeMap<K, V>` columnar order-8 B-tree with zero raw pointers, $O(\log n)$ `insert`/update/`get`/`contains`/`lower_bound`, `min_key`, `max_key`, and iterative `keys_sorted`).
+  - Enabled safe non-fallthrough `switch` statements in `TypeChecker` and `IRBuilder` (duplicate constant case detection, incompatible type rejection, `break` exits `switch`, `continue` targets enclosing loop).
 - **Expected C/systems language features (`sizeof`, `defer`, `typedef`, `do-while`, `static`)**:
   - `sizeof(Type)` / `sizeof(expr)`: compile-time ABI-exact byte size folding directly to `u64` constants (`Type::size()`, `@c_layout` alignment/padding, usable in array bounds like `u8 buf[sizeof(Header)]`).
   - `defer <stmt>;` / `defer { ... }`: deterministic LIFO scope-exit cleanup via `IRBuilder::cleanupScopes_` executing on normal fallthrough, `return`, `break`, and `continue`.

@@ -36,6 +36,7 @@ struct LoopTarget {
     std::string continueLabel;
     size_t scopeDepth = 0;
     bool hasBreak = false;
+    bool isSwitch = false;
 };
 
 class IRBuilder {

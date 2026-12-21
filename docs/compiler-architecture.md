@@ -38,9 +38,11 @@ The Tamarin compiler (`tamarin`) is engineered as a modular C++23 compiler pipel
           │
           ▼
    [ LLVM Codegen & Optimizer ]
-     ├── Target: Host Native CPU (-march=native, AVX2/AVX-512)
-     ├── Optimization: LLVM O3 Pipeline + Fast-Math Vectorizer
-     └── C99 Header Generator (--emit-header)
+     ├── Target: x86_64 (`-march=native`) & macOS arm64 (`-mcpu=`, HFA ABI)
+     ├── Optimization: LLVM -O3 defaults (`-vectorize-loops`, `-vectorize-slp`)
+     ├── Debug Info: DWARF (POSIX) & CodeView/PDB (Windows) via `-g`
+     ├── Formatter: `tamarin fmt` (deterministic, comment-preserving)
+     └── C99 Header Generator (`--emit-header`)
           │
           ├──────────────────────────────┬──────────────────────────────┐
           ▼                              ▼                              ▼
@@ -54,6 +56,7 @@ The Tamarin compiler (`tamarin`) is engineered as a modular C++23 compiler pipel
 ### 2.1 `SourceManager` and Diagnostic Engine
 - **Memory Mapping**: Source files are memory-mapped into contiguous read-only buffers with zero extra copies.
 - **Diagnostics**: Diagnostics feature ANSI color highlighting, source code context carats, line/column positioning, and standard error classification codes (`E01xx` syntax, `E02xx` borrow checker, `E03xx` type errors, `E04xx` data race errors).
+- **Compiler Runtime (`tamarin_runtime` / `tamarin_runtime_static`)**: `src/runtime/page_provider.cpp`, `concurrency.cpp` (work-stealing `ThreadTaskPool`), `net.cpp` (Winsock/POSIX TCP/UDP + `poll`), and `fs_os.cpp` (`read_dir_typed`, metadata, `sync`, `mmap_ro`, `env`).
 
 ### 2.2 Lexer (`src/lexer/`)
 - Handcrafted deterministic finite automaton (DFA) scanner.

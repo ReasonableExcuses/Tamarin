@@ -1,0 +1,299 @@
+// ============================================================================
+// std.collections.binary_heap - Binary Min-Heap & Max-Heap Priority Queues
+// ============================================================================
+
+public struct BinaryHeap<T> {
+    T buffer[];
+    int length;
+    int capacity;
+
+    void init() {
+        this.init_with_capacity(8);
+    }
+
+    void init_with_capacity(int minCap) {
+        if (minCap < 8) { minCap = 8; }
+        if (minCap > 1073741824) { minCap = 1073741824; }
+        int cap = 8;
+        while (cap < minCap) {
+            cap = cap * 2;
+        }
+        if (this.capacity > 0) {
+            __builtin_free(this.buffer);
+        }
+        this.buffer = __builtin_alloc<T>(cap);
+        this.length = 0;
+        this.capacity = cap;
+    }
+
+    ~BinaryHeap() {
+        this.release();
+    }
+
+    void release() {
+        if (this.capacity > 0) {
+            __builtin_free(this.buffer);
+            this.buffer = __builtin_alloc<T>(0);
+            this.length = 0;
+            this.capacity = 0;
+        }
+    }
+
+    int size() const {
+        return this.length;
+    }
+
+    int cap() const {
+        return this.capacity;
+    }
+
+    bool is_empty() const {
+        return this.length == 0;
+    }
+
+    void clear() {
+        this.length = 0;
+    }
+
+    void grow() {
+        int newCap = 8;
+        if (this.capacity > 0) {
+            if (this.capacity > 536870912) {
+                newCap = 1073741824;
+            } else {
+                newCap = this.capacity * 2;
+            }
+        }
+        T newBuf[] = __builtin_alloc<T>(newCap);
+        for (int i = 0; i < this.length; ++i) {
+            __builtin_set_unchecked<T>(newBuf, i, __builtin_get_unchecked<T>(this.buffer, i));
+        }
+        if (this.capacity > 0) {
+            __builtin_free(this.buffer);
+        }
+        this.buffer = newBuf;
+        this.capacity = newCap;
+    }
+
+    // Min-heap push: O(log n)
+    void push(T val) {
+        if (this.capacity <= 0) {
+            this.init();
+        }
+        if (this.length >= this.capacity) {
+            this.grow();
+        }
+        int i = this.length;
+        this.length = this.length + 1;
+        while (i > 0) {
+            int parent = (i - 1) / 2;
+            T pv = __builtin_get_unchecked<T>(this.buffer, parent);
+            if (!(val < pv)) {
+                break;
+            }
+            __builtin_set_unchecked<T>(this.buffer, i, pv);
+            i = parent;
+        }
+        __builtin_set_unchecked<T>(this.buffer, i, val);
+    }
+
+    T peek() const {
+        if (this.length <= 0) {
+            return this.buffer[-1];
+        }
+        return __builtin_get_unchecked<T>(this.buffer, 0);
+    }
+
+    bool try_peek(T& outVal) const {
+        if (this.length <= 0) {
+            return false;
+        }
+        outVal = __builtin_get_unchecked<T>(this.buffer, 0);
+        return true;
+    }
+
+    // Min-heap pop: O(log n)
+    T pop() {
+        if (this.length <= 0) {
+            return this.buffer[-1];
+        }
+        T top = __builtin_get_unchecked<T>(this.buffer, 0);
+        this.length = this.length - 1;
+        if (this.length > 0) {
+            T last = __builtin_get_unchecked<T>(this.buffer, this.length);
+            int i = 0;
+            while (true) {
+                int left = i * 2 + 1;
+                if (left >= this.length) {
+                    break;
+                }
+                int smallest = left;
+                T sv = __builtin_get_unchecked<T>(this.buffer, left);
+                int right = left + 1;
+                if (right < this.length) {
+                    T rv = __builtin_get_unchecked<T>(this.buffer, right);
+                    if (rv < sv) {
+                        smallest = right;
+                        sv = rv;
+                    }
+                }
+                if (!(sv < last)) {
+                    break;
+                }
+                __builtin_set_unchecked<T>(this.buffer, i, sv);
+                i = smallest;
+            }
+            __builtin_set_unchecked<T>(this.buffer, i, last);
+        }
+        return top;
+    }
+
+    bool try_pop(T& outVal) {
+        if (this.length <= 0) {
+            return false;
+        }
+        outVal = this.pop();
+        return true;
+    }
+};
+
+public struct MaxHeap<T> {
+    T buffer[];
+    int length;
+    int capacity;
+
+    void init() {
+        this.init_with_capacity(8);
+    }
+
+    void init_with_capacity(int minCap) {
+        if (minCap < 8) { minCap = 8; }
+        if (minCap > 1073741824) { minCap = 1073741824; }
+        int cap = 8;
+        while (cap < minCap) {
+            cap = cap * 2;
+        }
+        if (this.capacity > 0) {
+            __builtin_free(this.buffer);
+        }
+        this.buffer = __builtin_alloc<T>(cap);
+        this.length = 0;
+        this.capacity = cap;
+    }
+
+    ~MaxHeap() {
+        this.release();
+    }
+
+    void release() {
+        if (this.capacity > 0) {
+            __builtin_free(this.buffer);
+            this.buffer = __builtin_alloc<T>(0);
+            this.length = 0;
+            this.capacity = 0;
+        }
+    }
+
+    int size() const {
+        return this.length;
+    }
+
+    bool is_empty() const {
+        return this.length == 0;
+    }
+
+    void clear() {
+        this.length = 0;
+    }
+
+    void grow() {
+        int newCap = 8;
+        if (this.capacity > 0) {
+            if (this.capacity > 536870912) {
+                newCap = 1073741824;
+            } else {
+                newCap = this.capacity * 2;
+            }
+        }
+        T newBuf[] = __builtin_alloc<T>(newCap);
+        for (int i = 0; i < this.length; ++i) {
+            __builtin_set_unchecked<T>(newBuf, i, __builtin_get_unchecked<T>(this.buffer, i));
+        }
+        if (this.capacity > 0) {
+            __builtin_free(this.buffer);
+        }
+        this.buffer = newBuf;
+        this.capacity = newCap;
+    }
+
+    void push(T val) {
+        if (this.capacity <= 0) {
+            this.init();
+        }
+        if (this.length >= this.capacity) {
+            this.grow();
+        }
+        int i = this.length;
+        this.length = this.length + 1;
+        while (i > 0) {
+            int parent = (i - 1) / 2;
+            T pv = __builtin_get_unchecked<T>(this.buffer, parent);
+            if (!(pv < val)) {
+                break;
+            }
+            __builtin_set_unchecked<T>(this.buffer, i, pv);
+            i = parent;
+        }
+        __builtin_set_unchecked<T>(this.buffer, i, val);
+    }
+
+    T peek() const {
+        if (this.length <= 0) {
+            return this.buffer[-1];
+        }
+        return __builtin_get_unchecked<T>(this.buffer, 0);
+    }
+
+    T pop() {
+        if (this.length <= 0) {
+            return this.buffer[-1];
+        }
+        T top = __builtin_get_unchecked<T>(this.buffer, 0);
+        this.length = this.length - 1;
+        if (this.length > 0) {
+            T last = __builtin_get_unchecked<T>(this.buffer, this.length);
+            int i = 0;
+            while (true) {
+                int left = i * 2 + 1;
+                if (left >= this.length) {
+                    break;
+                }
+                int largest = left;
+                T lv = __builtin_get_unchecked<T>(this.buffer, left);
+                int right = left + 1;
+                if (right < this.length) {
+                    T rv = __builtin_get_unchecked<T>(this.buffer, right);
+                    if (lv < rv) {
+                        largest = right;
+                        lv = rv;
+                    }
+                }
+                if (!(last < lv)) {
+                    break;
+                }
+                __builtin_set_unchecked<T>(this.buffer, i, lv);
+                i = largest;
+            }
+            __builtin_set_unchecked<T>(this.buffer, i, last);
+        }
+        return top;
+    }
+
+    bool try_pop(T& outVal) {
+        if (this.length <= 0) {
+            return false;
+        }
+        outVal = this.pop();
+        return true;
+    }
+};

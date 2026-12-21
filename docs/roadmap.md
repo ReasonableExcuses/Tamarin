@@ -1,50 +1,49 @@
 # Tamarin Technical Roadmap: Towards Version 1.0 GA
 
-**Current Version:** 0.18.5  
+**Current Version:** 0.18.5 (v1.0.0 Feature-Complete — Ready for Release Candidate)  
 **Target Milestone:** 1.0.0 General Availability  
 **Document Classification:** Systems Engineering & Compiler Architecture Plan  
 
 ---
 
-## 1. Roadmap Overview and Strategic Objectives
+## 1. Strategic Direction
 
-Tamarin has established a verified, zero-compromise foundation:
-- **C-Idiomatic Syntax**: Clean, direct readability with no extraneous sigil noise.
-- **Zero-Cost Memory Safety**: Compile-time borrow checking (`ProvenanceSet`, `ActiveBorrow`), destructive affine moves (`move(x)`), and stack drop-flag synthesis.
-- **Data-Oriented Execution**: First-class `@layout(scan)` Structure-of-Arrays (SoA) layout with automated SIMD vectorization.
-- **Data-Race Freedom**: Static affine injectivity analysis on `parallel for` loops.
-- **Package Management**: Native `troop` CLI with deterministic SemVer 2.0.0 resolution and lockfile generation.
-- **Tier 1 Cross-Platform Portability**: First-class native support across Windows MSVC (`x86_64`), Linux GNU (`x86_64`, `aarch64`), and Apple Silicon macOS Darwin (`aarch64`), with `@cfg(...)` conditional compilation directives and multi-OS GitHub Actions CI.
-- **High-Performance Standard Library**: Abseil-style Swiss Table `HashMap<K, V>` with 16-way SIMD group probing, zero-allocation streaming `std.json`, and hardware bit-twiddling intrinsics (`std.bits`).
-- **Developer Tooling & Interoperability**: Production-grade `tamarin-lsp` (LSP 3.17 server with real-time squiggles, hover, definition, references, outline, completion, signature help) and `tamarin-bindgen` (automated C header binding generator).
-- **Graphics & Native Ecosystem**: Raylib 5.5 (`tamarin-raylib`), SDL3 platform, and modern multi-backend `SDL_GPU` (Vulkan, Direct3D 12, Metal, OpenGL) with project scaffolding templates (`troop new --template=...`).
+Tamarin **ships `v1.0.0` on its hardened C++23 compiler** — prioritizing real-world proof against C++20 and safe Rust, debuggability, complete standard library primitives, developer tooling, and frozen ABI/language compatibility. Full compiler self-hosting is explicitly deferred to **v2.0**.
 
-The path to **Version 1.0 GA** ships on the hardened C++23 compiler, focusing on debuggability, standard library breadth, flagship benchmarks, and ABI/language stability. Full compiler self-hosting is deferred to **v2.0**.
+### Platform Support Matrix
+- **Tier 1 (Built & Verified on Every CI Push):** Windows (`x86_64`, MSVC), Linux (`x86_64`, Ubuntu 24.04), macOS (`arm64` Apple Silicon, macOS 15).
+- **Future Packaging:** Linux `arm64` and Windows `arm64` (LLVM backend already supports AArch64 HFA / `-mcpu=`, but runners/archives are not yet enabled).
 
 ---
 
-## 2. Release Schedule and Milestones
+## 2. Completed Milestones
 
 ```text
-  [ v0.16.0 ] ──────────► Cross-Platform Native Portability, @cfg, Multi-OS CI (Windows, Linux, macOS)
+  [ v0.16.0 ] ──────────► Cross-Platform Portability, @cfg, Multi-OS CI (Windows, Linux, macOS) [COMPLETED]
           │
           ▼
-  [ v0.17.0 ] ──────────► High-Performance Stdlib: Swiss Table, Zero-Alloc JSON, Hardware std.bits (440/440 Passed)
+  [ v0.17.0 ] ──────────► Swiss Table HashMap, Zero-Alloc std.json, std.bits (440/440) [COMPLETED]
           │
           ▼
-  [ v0.18.0 ] ──────────► Tooling & Ecosystem: tamarin-lsp, tamarin-bindgen, VS Code Extension (637/637 Passed)
+  [ v0.18.0 ] ──────────► tamarin-lsp (LSP 3.17), tamarin-bindgen, VS Code Ext (637/637) [COMPLETED]
           │
           ▼
-  [ v0.18.5 ] ──────────► Graphics Ecosystem & Compiler Soundness (BUG-40..45, 200 Tests, 856/856 Passed)
+  [ v0.18.5 ] ──────────► Raylib 5.5, SDL3 / SDL_GPU, Soundness Audit BUG-40..45 (856/856) [COMPLETED]
           │
           ▼
-  [ Milestone A ] ──────► -g Debug Info (DWARF/CodeView), Slice .len/.ptr, No-Escape Libc, Warnings Clean [COMPLETED]
+  [ Milestone A ] ──────► -g Debug Info (DWARF/CodeView), Slice .len/.ptr, No-Escape Libc [COMPLETED]
           │
           ▼
-  [ Milestone B ] ──────► Contextual Keywords, std.path/time/env/fs, tamarinjq Benchmark (955/955 Passed) [COMPLETED]
+  [ Milestone B ] ──────► Contextual Keywords, std.path/time/env/fs/process/fmt, tamarinjq [COMPLETED]
           │
           ▼
-  [ Milestones C–D ] ───► std.net & Collections, Networked/Real-Time Showcases, ABI Freeze, v1.0.0 GA
+  [ Milestone C ] ──────► std.net, std.bufio, fs_os/mmap, Collections Wave 1–2, Flagships [COMPLETED]
+          │
+          ▼
+  [ Milestone D ] ──────► sizeof/defer/typedef/do-while/static/switch, tamarin fmt,
+          │               tests/compat/, Release Workflow, Practical Guides [COMPLETED]
+          ▼
+  [ v1.0.0 GA ] ────────► v1.0.0-rc1 dry-run -> Version Sync -> Tag & Publish v1.0.0 [NEXT]
           │
           ▼
   [ v2.0 (Deferred) ] ──► Self-Hosting Compiler (Tamarin written in Tamarin)
@@ -52,151 +51,39 @@ The path to **Version 1.0 GA** ships on the hardened C++23 compiler, focusing on
 
 ---
 
-### Milestone v0.16.0: Cross-Platform Portability & Tier 1 Multi-OS CI [COMPLETED]
-*Completed:* November 2026
+## 3. Flagship Benchmark Proof (Zero `unsafe`, Verified Parity)
 
-- **POSIX Platform Support**:
-  - Implemented POSIX virtual memory management in `PageProvider` using `mmap(MAP_PRIVATE | MAP_ANONYMOUS)`, `munmap`, and `mprotect`.
-  - Implemented Apple Silicon 16 KB hardware page alignment (`allocGranularity_ = 65536`, `std::max<size_t>(4096, sysconf(_SC_PAGESIZE))`), preventing `mprotect` `EINVAL` aborts.
-  - Portable resident working set reporting via `mach_task_basic_info` (macOS), `getrusage` (Linux), and `K32GetProcessMemoryInfo` (Windows).
-  - Modern C++20 concurrency (`std::chrono::steady_clock`, `std::thread`, `std::mutex`, `std::atomic`).
-- **Conditional Compilation (`@cfg(...)`)**:
-  - Implemented `@cfg(target_os = ...)` and `@cfg(target_arch = ...)` with boolean combinators `all(...)`, `any(...)`, `not(...)`.
-  - Inactive AST declaration and import pruning prior to Sema analysis and codegen.
-- **Continuous Integration Matrix & Unified Test Harness**:
-  - Created `.github/workflows/ci.yml` multi-OS matrix (`ubuntu-24.04`, `macos-15`, `windows-2025`) with explicit `-DLLVM_DIR` discovery across all runners.
-  - Implemented `tests/run_all.py` (Python 3 standard library) executing all 436 tests across 10 suites with 100% pass rate.
+| Flagship | Workload | Tamarin Result | vs Clang C++20 | vs Safe Rust |
+| :--- | :--- | :---: | :---: | :---: |
+| **`tamarin_ecs_physics`** | 32,768 bodies × 2,000 steps (`float8` + `parallel for`) | **6.31 ms (10,392.5 M/s)**, **46.5 KB**, `339 ms` build | **2.76× faster**, 3.80× smaller | **2.29× faster**, 4.22× smaller |
+| **`tamarin_qoi`** | 40 MB RGBA QOI encode/decode + **1,006/1,006** fuzz | **25.12 ms decode (1,592.6 MB/s)**, **49.5 KB**, `636 ms` build | **+24.6% decode**, 3.00× smaller | **+5.5% decode / +7.4% encode**, 3.24× smaller |
+| **`tamarin_grep`** | Recursive Boyer-Moore-Horspool search (497-file repo) | **192.86 MB/s** repo, **651.31 MB/s** `-i`, **80.5 KB**, `949 ms` build | **+5.2% repo / +1.3% `-i`** (within 2.1% `src`) | **+28.2% to +36.3%** (3/3), 2.43× smaller |
+| **`tamarin_kv`** | TCP loopback Redis-lite (`15,000` ops) | **66,588 ops/s (`15.02 µs/op`)** | — | 1.12× vs Python |
+| **`tamarinjq`** | Zero-alloc JSON query (`5.65 MB`) | **478.84 MB/s (`11.26 ms`)**, **67.5 KB** | — | 4.12× vs Python `json.loads` |
+
+*(See [benchmarks/README.md](../benchmarks/README.md) for full methodology and reproducibility scripts.)*
 
 ---
 
-### Milestone v0.17.0: Swiss Table HashMap and Zero-Allocation `std.json` [COMPLETED]
-*Completed:* November 2026
+## 4. What Landed Across Milestones A–D
 
-- **Swiss Table `HashMap<K, V>`**:
-  - Implemented Abseil-style Swiss Table flat hash map in `lib/std/collections/hash_map.tmn`.
-  - 1-byte control byte metadata table (`EMPTY = 128`, `DELETED = 254`, `FULL = 0..127` fingerprint $H_2$).
-  - 16-way group probing with 16-byte tail mirroring, $O(1)$ amortized lookups, triangular probe strides, and automatic table growth at 87.5% load factor ($7/8$ capacity).
-  - Flat contiguous key and value arrays with generic monomorphization across primitive, pointer, and compound types.
-- **Zero-Allocation Streaming JSON (`std.json`)**:
-  - Implemented in `lib/std/json.tmn` with zero heap allocations for parsed string views and keys.
-  - Flat contiguous tape AST representation (`JsonNode nodes[]`) eliminating pointer chasing and tree recursion.
-  - High-speed streaming parser handling nested objects, arrays, numbers (integers, decimals, scientific exponents), booleans, and nulls.
-  - Query APIs: `root()`, `find_field()`, `get_int()`, `get_float()`, `get_bool()`, `array_get()`, `str_equals()`.
-- **Bit-Twiddling Intrinsics (`std.bits`)**:
-  - Implemented in `lib/std/bits.tmn` and lowered via LLVM intrinsics: `popcnt`, `popcount`, `clz`, `ctz`, `bitrev`, `bitreverse`, `bswap`.
-  - Added `__builtin_hash` lowering across 32-bit, 64-bit, float, and slice types (`__tamarin_hash32`, `__tamarin_hash64`, `__tamarin_hash_f32`, `__tamarin_hash_f64`, `__tamarin_hash_bytes`, `__tamarin_hash_view`).
+- **Debug & Formatting:** `-g` source-level debug info (DWARF / CodeView PDB), `tamarin fmt` (comment-preserving, idempotent, `--check`, `-w`, `--indent`).
+- **Expected C/Systems Language Features:** `sizeof(Type)` / `sizeof(expr)`, `defer` (LIFO on exit/`return`/`break`/`continue`), `typedef` (top-level & block-local), `do { ... } while (cond);`, `static` internal linkage, safe non-fallthrough `switch`, contextual keywords (`tag`, `span`, `min`, `max`), slice `.len`/`.ptr`.
+- **Standard Library:** `std.fs` (`read_dir_typed`, metadata, `sync_file`, `mmap_ro`), `std.bufio` (`BufReader`/`BufWriter`), `std.net` (TCP/UDP, non-blocking, `poll`), `std.path`, `std.time`, `std.env` (`cwd`/`set_cwd`/`argc`/`arg`), `std.process`, `std.fmt`, and `std.collections` (`Vec`, `HashMap`, `HashSet`, `Deque`, `BinaryHeap`, `MaxHeap`, `BitSet`, `BTreeMap`).
+- **Compiler Optimization Wins:** Removed hardcoded LLVM `-inline-threshold=2500` / `-unroll-threshold=800` overrides (`src/backend/llvm_codegen.cpp`), fixed `@layout(scan)` SoA array capture in `parallel for`, fixed raw-pointer rvalue returns (`lowerReturn`), and eliminated cross-module `extern "C"` shadowing.
+- **Release & Stability Infrastructure:** `tests/compat/` (`c_abi_freeze.tmn`, `lang_freeze.tmn`), `scripts/check_version_sync.py`, `.github/workflows/release.yml`, `scripts/install.sh` / `scripts/install.ps1`, and practical guides (`getting-started.md`, `migrating-from-cpp.md`, `migrating-from-rust.md`).
 
 ---
 
-### Milestone v0.18.0: Developer Tooling (`tamarin-lsp`), `tamarin-bindgen`, and Editor Packaging [COMPLETED]
-*Completed:* November 2026
+## 5. Remaining Steps to `v1.0.0 GA`
 
-- **`tamarin-lsp` (Language Server Protocol Engine)**:
-  - Implemented full LSP 3.17 JSON-RPC 2.0 server communicating over standard I/O (`--stdio`).
-  - **In-Memory VFS & UTF-16 Position Translation**: Real-time multi-document synchronization tracking open buffers, incremental edits, and bidirectional UTF-8/UTF-16 code unit offset mappings.
-  - **Fault-Tolerant Parser Error Recovery**: Resynchronization tokens for incomplete statements and blocks, keeping the AST and document outline valid during active keystrokes.
-  - **Real-Time Diagnostic Engine**: Instantaneous error and warning squiggles published via `textDocument/publishDiagnostics` with source spans, severity levels, and automated squiggle clearing upon edit fixes.
-  - **Semantic Navigation & Inspection**:
-    - `textDocument/hover`: Markdown formatted tooltips with full type signatures, parameter docs, and struct memory layout directives (`@c_layout`, `@layout(scan)`).
-    - `textDocument/definition`: Instant go-to-definition jump targeting local variables, function parameters, methods, functions, structs, enums, variants, and traits.
-    - `textDocument/references`: Find-references locating all lexical usages across the document.
-    - `textDocument/documentSymbol`: Hierarchical document outline tree and editor breadcrumbs.
-  - **Intelligent Code Completion & Signature Help**:
-    - `textDocument/completion`: Complete keyword set, built-in types, in-scope identifiers, and struct dot-completion (`v.`) enumerating fields and methods.
-    - `textDocument/signatureHelp`: Interactive parameter help and active parameter tracking during function calls.
-- **Official Editor Extensions & Packaging**:
-  - VS Code extension in `editors/vscode/` (`tamarin-vscode-0.18.0`) with TextMate grammar, language configuration, and language client bootstrap.
-  - Comprehensive editor configuration guides in `docs/lsp.md` for VS Code, Neovim (`nvim-lspconfig`), Helix (`languages.toml`), and Sublime Text (`LSP`).
-- **`tamarin-bindgen` (Automatic C/C++ Binding Generator)**:
-  - `libclang` C AST cursor visitor generating idiomatic `@c_layout` structs and `extern "C"` declarations directly from arbitrary C headers.
-  - Automatically translates C types, pointers (`*T`, `*const T`), fixed-size arrays (`T[N]`), sequential ADT enums (`enum Name { ... }`), bitflag/non-sequential enums (`const int`), preprocessor `#define` constants, and thin C callback function pointers (`*void /* fn(...) -> ret */`).
-  - Automated keyword sanitization resolving collisions between C identifiers and Tamarin reserved keywords (`type_`, `trait_`, `fn_`, `match_`).
-  - Dual-interface CLI: standalone executable (`tamarin-bindgen`) and integrated compiler subcommand (`tamarin bindgen`).
-  - Validated on 120 hard real-world C header patterns with 100% pass rate.
-- **GUI & Graphics Ecosystem (Option B Architecture)**:
-  - Clean separation of concerns: GUI and graphics run via high-performance C ABI interop in package space, keeping the compiler core and standard library lightweight, embeddable, and free of massive C++ graphics engine dependencies.
-  - Use `tamarin-bindgen` to generate and maintain official community bindings:
-    - **Raylib (`tamarin-raylib`)**: Fast, lightweight 2D/3D hardware-accelerated graphics, windowing, audio, and game loop primitives.
-    - **SDL3 (`tamarin-sdl3`)**: Industry-standard cross-platform window management, hardware event handling, and GPU rendering pipelines.
-    - **Dear ImGui (`tamarin-imgui`)**: High-performance immediate-mode GUI for developer tooling, debuggers, game UI, and native desktop dashboards.
-  - Showcase example applications distributed via `troop add` templates (`tamarin init --template=raylib-game`).
+1. Tag `v1.0.0-rc1` to dry-run `.github/workflows/release.yml` (Linux `x86_64`, macOS `arm64`, Windows `x86_64` archives + SHA-256 checksums) and verify `install.sh` / `install.ps1`.
+2. Bump synchronized versions from `0.18.5` → `1.0.0` across `CMakeLists.txt`, `troop/include/troop/version.h`, `tests/run_all.py`, and `editors/vscode/package.json`.
+3. Tag & publish **`v1.0.0`**.
 
 ---
 
-### Milestone v0.18.5: Graphics Ecosystem (`tamarin-raylib` & `tamarin-sdl3`) and Compiler Soundness [COMPLETED]
-*Completed:* November 2026
-
-- **Compiler Soundness & Memory Safety Audit (BUG-40 through BUG-45)**:
-  - Fixed null pointer dereference in `checkUnary` (`src/sema/type_checker.cpp:2128`) on struct field member access without `this.` (`BUG-40`).
-  - Fixed `const int&` parsing and semantic verification as immutable reference (`BUG-41`).
-  - Statically closed local stack reference escapes through struct fields (`b.data`) and array indexing (`arr[0]`) (`BUG-42`).
-  - Fixed affine move tracking across nested scopes and `movedStack_` variable declaration initialization (`BUG-43`).
-  - Enforced loop affine move rules, rejecting moves of outer variables in loops without loop-body reassignment (`BUG-44`).
-  - Fixed LLVM codegen return opcode emitting scalar `i8` instead of `ptr` for decayed array/string return values (`BUG-45`).
-- **200 New Unit Tests & Multi-Platform Test Gauntlet (856 / 856 Passed)**:
-  - Added 50 memory safety unit tests (`tests/codegen/memory_safety_test.cpp`).
-  - Added 50 concurrency soundness unit tests (`tests/codegen/concurrency_soundness_test.cpp`).
-  - Added 50 IR/LLVM soundness unit tests (`tests/codegen/ir_llvm_soundness_test.cpp`).
-  - Added 50 compiler performance unit tests (`tests/codegen/compiler_performance_test.cpp`).
-  - Total unit tests in `tamarin_tests` increased to 603; multi-platform gauntlet executes 856 tests with 100% pass rate.
-- **Compiler Linker Directives**:
-  - Implemented `-l`, `--link`, `-L`, `--lib-dir`, `-Wl,`, and `-Xlinker` CLI flags in Tamarin compiler driver (`src/main.cpp`).
-  - Automatically forward link arguments and library paths to Clang and MSVC `link.exe` across Windows, Linux, and macOS.
-- **`tamarin-raylib` (Raylib 5.5 Integration)**:
-  - C ABI struct-by-value lowering on MSVC x64 and System V AMD64 for composite structs (`Vector2`, `Vector3`, `Color`, `Camera3D`).
-  - Zero-glue bindings for `raylib`, `raymath`, and `rlgl` with 100% semantic verification via `tamarin check --lib`.
-  - Interactive 2D/3D physics & geometry demos with automated headless CI verification.
-- **`tamarin-sdl3` Core (Platform, Windowing, Events, Input)**:
-  - Enhanced `tamarin-bindgen` C parser to translate `CXType_Enum` to integer types, handling 96 enums and 1022 constants.
-  - High-DPI window lifecycle, event loop dispatch, keyboard/mouse/gamepad input handling.
-- **`tamarin-sdl3` GPU (Modern `SDL_GPU`, Vulkan, Direct3D 12, Metal, OpenGL)**:
-  - Multi-backend GPU rendering via `SDL3/SDL_gpu.h` targeting **Direct3D 12** on Windows, **Vulkan** on Linux, and **Metal** on macOS.
-  - Relaxed C ABI escape contract and borrow tracking for raw pointers; full `null` literal support.
-- **Troop Package Manager Templates & Native DLL Deployment**:
-  - `troop new --template=raylib-game` and `troop new --template=sdl3-app`.
-  - Automatic native `.dll` deployment on Windows: copies required `.dll` files from `lib-dirs` to output `bin/` directory upon build completion.
-- **Real-World Application Benchmarking (Raylib 5.5 Calculator)**:
-  - Validated native GUI application development in `benchmarks/projects/gui_test/`: Tamarin achieves 50.0 FPS (20.01 ms frame time) and 502 KB binary size with zero `unsafe` blocks, matching C++ and outperforming Rust.
-- **Unthrottled Multi-Threaded CPU Raytracer Benchmark (`benchmarks/projects/raytracer_sdl3/`)**:
-  - Validated raw CPU compute and vectorization throughput: 1280×720, 16 SPP, 8 bounces, 124 spheres rendering live to SDL3 streaming textures (`SDL_LockTexture`).
-  - Symmetrically benchmarked across Tamarin, C++20, and Rust with 100% bit-for-bit checksum match (`0x2BA9B398A1D21CEF`) and identical PNG/BMP screenshots.
-  - Tamarin achieves **63.83 Mrays/s (231.01 ms)** with **zero `unsafe` blocks**, compiling in **1.13 s** (4.1× faster than Rust) with a **96.5 KB** stripped binary (65% smaller than Rust).
-  - Enhanced LLVM backend codegen with 64-byte alignment (`align 64`), release math flags (`-fno-math-errno -fno-trapping-math`), direct hardware `@llvm.sqrt` intrinsic lowering, and zero-allocation stack job parallel scheduling.
-- **Documentation**:
-  - Published comprehensive graphics guide in `docs/graphics.md`.
-
----
-
-### Milestone A (Unreleased / post-v0.18.5): Debuggability & Quick-Win DX [COMPLETED]
-*Completed:* December 2026 (`64b2cc6`)
-
-- **Source-Level Debug Info (`-g`)**: Emits DWARF metadata on Linux/macOS and CodeView/PDB metadata on Windows (LLVM `!DICompileUnit`, `!DIFile`, `!DISubprogram`, `!DILocation`).
-- **Slice Ergonomics**: Added `.len`, `.length`, and `.ptr` member access on `ArrayView` and `Array`.
-- **Verified No-Escape Libc Contracts**: Added strict non-escaping, non-aliasing libc contract checks (`isKnownNoEscapeLibcFn`) so local stack buffers pass cleanly to functions like `snprintf`.
-- **Warning & CI Portability Cleanup**: Resolved Apple libc++ `std::from_chars` (`9e6499c`), Windows/macOS canonical path lookup in `tamarin-lsp` (`93fc1ce`), Apple Silicon 16 KB page size assertion (`86117ca`), and Clang `-Wall -Wextra` warnings in `types.h`, `ir_builder.cpp`, `type_checker.cpp`, and `c_parser.cpp`.
-
----
-
-### Milestone B (Unreleased / post-v0.18.5): Stdlib Wave 1 & First Flagship Rewrite (`tamarinjq`) [COMPLETED]
-*Completed:* December 2026 (`a9a8771`, `bfbfcc9`)
-
-- **Contextual Keywords**: Demoted `tag`, `span`, `min`, and `max` to contextual identifiers in the lexer (preserving `reduction(min:)` / `reduction(max:)`).
-- **Stdlib Wave 1**: Added `lib/std/path.tmn`, `lib/std/time.tmn`, `lib/std/env.tmn`, and cross-platform `lib/std/fs.tmn` (`exists`, `file_size`, `remove_file`, `rename_file`, `create_dir`).
-- **Flagship Rewrite (`benchmarks/projects/tamarinjq/`)**: Zero-`unsafe` `jq`-lite JSON query engine achieving **478.84 MB/s** median throughput (`11.26 ms`, `69,120`-byte binary, `971 ms` build) vs Python `3.13.5` `json.loads` at **116.31 MB/s** (`46.36 ms`) — **4.12×** median speedup with identical checksum (`24503800`).
-- **Cross-Module Symbol Shadowing Fix**: Prevented mangled module functions (e.g., `std.file::remove`) from overwriting unmangled `extern "C"` / main-module entries (e.g., libc `remove`) in `sema.cpp`.
-- **Verification**: Full test suite at **955 / 955 passed** (`tamarin_tests` 687/687).
-
----
-
-### Milestones C–D: Networking, Real-Time Showcases, Packaging & `v1.0.0 GA` (on C++23 Compiler)
-
-- **Stdlib Wave 2**: Cross-platform `std.net` (TCP/UDP/DNS), additional collections (`HashSet`, `Deque`, sorted map), `StringBuilder` / formatting, and `std.process`.
-- **Additional Flagship Rewrites**: Networked service (HTTP/1.1 or Redis-lite) and expanded data-oriented/real-time showcase.
-- **Stable ABI and Language Freeze**: Backward compatibility guarantee for `1.x`, `@c_layout`, `@export`, `@layout(scan)`, slice ABI, and core `std` APIs, plus `tests/compat/`.
-- **Tooling & Distribution**: `tamarin fmt`, actionable compiler diagnostics, prebuilt Windows/Linux/macOS release archives, and Git-backed static package index with SHA-256 lockfile verification.
-
----
-
-### Deferred to v2.0: Self-Hosting Compiler
-
-- Rewrite Tamarin frontend/backend components in pure Tamarin once `v1.0.0` is frozen and stable, without blocking `1.0` delivery.
+## 6. Deferred to `v2.0`
+- Full compiler self-hosting (incremental Tamarin lexer/parser/compiler library).
+- Linux `arm64` and Windows `arm64` CI runners & prebuilt release archives.
+- Central package registry backend (Git + lockfiles + static index remain standard for `1.x`).

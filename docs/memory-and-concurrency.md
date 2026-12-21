@@ -7,116 +7,75 @@
 
 ## 1. Overview and Design Invariants
 
-Tamarin achieves memory safety and race-freedom entirely at compile time without a garbage collector, tracing engine, or runtime reference-counting overhead. The model is built on three orthogonal mechanisms:
-1. **Lexical and Non-Lexical Provenance Analysis** (`ProvenanceSet`, `ActiveBorrow`).
-2. **Affine Destructive Moves and Drop Flags** (`move(x)` linear consumption).
-3. **Affine Injectivity Loop Analysis** (compile-time data-race prevention on parallel regions).
+Tamarin achieves memory safety and data-race freedom at compile time with **zero garbage collector** and **zero runtime reference counting**. It combines:
+1. **Borrow & Provenance Verification** (`ProvenanceSet`, `ActiveBorrow`).
+2. **Affine Destructive Moves, Drop Flags, and `defer` LIFO Cleanup**.
+3. **Affine Injectivity Analysis** on `parallel for` loops.
+4. **Spatial Bounds Checking** with automatic Bounds Check Elimination (BCE) and verified no-escape libc contracts.
 
 ---
 
 ## 2. Borrow Verification and Provenance Tracking
 
 ### 2.1 Pointer Provenance (`ProvenanceSet`)
-Every reference (`&T` or `&mut T`) is statically assigned a provenance set $P \subseteq \mathcal{R}$, where $\mathcal{R}$ denotes the set of abstract memory roots:
-$$\mathcal{R} = \text{StackSlots} \cup \text{HeapAllocations} \cup \text{RegionRoots} \cup \text{ParameterBases}$$
-
-When a reference is derived via address-of `&var` or pointer arithmetic, the compiler records its provenance root:
-- References derived from the same root share provenance and are treated as potentially aliasing.
+Every reference (`T&` or `const T&`) is statically assigned a provenance set $P \subseteq \mathcal{R}$ over abstract memory roots (`StackSlots`, `HeapAllocations`, `RegionRoots`, `ParameterBases`):
+- References derived from the same root share provenance and may alias.
 - References derived from disjoint roots are proven non-aliasing ($P_1 \cap P_2 = \emptyset$).
 
 ### 2.2 The Active Borrow Invariant
-At every point in the Control Flow Graph (CFG), the compiler tracks active borrows $\mathcal{B} = \{(r, \text{kind}, \text{root})\}$:
-- **Multiple Readers**: Any number of immutable borrows (`&T` or `const T&`) may coexist for a given root:
-  $$\forall b \in \mathcal{B}, \quad \text{root}(b) = r \implies \text{kind}(b) = \text{Shared}$$
-- **Exclusive Writer**: A mutable borrow `&mut T` requires total exclusivity. No other borrow of root $r$ may exist:
-  $$\exists b \in \mathcal{B} \text{ s.t. } \text{root}(b) = r \land \text{kind}(b) = \text{Exclusive} \implies |\mathcal{B}_r| = 1$$
-
-Violations trigger compile-time diagnostic errors (e.g., `E0201: cannot borrow 'x' as mutable because it is also borrowed as immutable`).
+At every program point in the CFG:
+- **Multiple Readers:** Any number of immutable borrows (`const T&`) may coexist for root $r$.
+- **Exclusive Writer:** A mutable borrow (`T&`) requires exclusivity — no other active borrow of root $r$ may coexist.
 
 ### 2.3 Non-Escaping Lifetime Rules
-References cannot outlive the lexical scope of their provenance root:
-1. **Structural Local Reference Escape Prevention**: Returning a reference to a local stack slot is prohibited at compile time. This check applies structurally through member access expressions (`b.data`) and array indexing (`arr[0]`), ensuring compound wrappers and containers cannot be used as an indirection channel to leak stack slot addresses.
-2. **Struct Lifetime Containment**: Storing a reference into a struct with longer lifetime is rejected unless lifetime bounds are strictly satisfied.
-3. **Non-Lexical Lifetimes (NLL)**: Lifetimes end at the point of last use, unlocking the base variable immediately once all borrows are dead.
+1. **Local Stack Reference Escape Prevention:** Returning a pointer/reference to a local stack variable — directly or via struct fields (`b.data`), array elements (`arr[0]`), or integer-to-pointer laundering — is rejected at compile time.
+2. **Struct & Closure Containment:** Closures capturing local stack variables cannot escape their enclosing frame.
+3. **Non-Lexical Lifetimes (NLL):** Borrows end at last use, releasing the root immediately afterward.
 
 ---
 
-## 3. Move Semantics and Destructive Consumption
-
-Tamarin treats non-trivially-copyable resources (such as dynamic vectors, file handles, synchronization primitives, and heap-allocated objects) as affine linear types.
+## 3. Move Semantics, Drop Flags, and `defer`
 
 ### 3.1 Destructive Moves (`move(x)`)
-Invoking `move(x)` transfers ownership of the resource to the target destination and invalidates variable `x` in the current lexical environment:
+Owning resources (`Vec<T>`, `String`, `HashMap<K, V>`, `BTreeMap<K, V>`, `File`, etc.) follow affine move semantics:
 ```tamarin
-Vector<int> v1 = Vector<int>::create();
+Vec<int> v1;
+v1.init();
 v1.push(42);
 
-Vector<int> v2 = move(v1); // v1 is now consumed
-
-// Compile error: Use of moved variable 'v1'
-// int val = v1.get(0); 
+Vec<int> v2 = move(v1); // v1 is now consumed
+// Compile error: use of moved variable 'v1'
 ```
 
-### 3.2 CFG Definite Assignment and Drop Flags
-When a variable is moved inside a conditional branch (e.g., `if (cond) { process(move(v)); }`), its liveness state at the merge point is conditionally uninitialized:
-1. The compiler synthesizes a hidden 1-byte boolean drop flag on the stack frame (`i1 %v.drop_flag`).
-2. At the branch site where the move occurs, `%v.drop_flag` is set to `0`.
-3. At the exit of the enclosing scope, the destructor check emits:
-   ```llvm
-   %flag = load i1, ptr %v.drop_flag
-   br i1 %flag, label %do_drop, label %skip_drop
-   ```
-4. If static dataflow analysis proves the variable is unconditionally moved along all paths, the drop check and flag are eliminated entirely ($0$ runtime overhead).
+### 3.2 Conditional Moves and Stack Drop Flags
+When a resource is moved on only one branch, Tamarin synthesizes a 1-byte boolean drop flag (`i1`) on the stack frame, clearing it on move and checking it at scope exit. Unconditional moves eliminate the drop flag completely (zero runtime cost).
 
-### 3.3 Nested Scopes and Loop Affine Invariants
-1. **Lexical Scope Isolation**: Variables moved within nested inner blocks remain marked moved upon exiting those blocks. The compiler tracks a lexical stack (`movedStack_`), preventing variable resurrection or use-after-move across scope boundaries.
-2. **Loop Iteration Soundness**: When an outer variable is moved inside a `for` or `while` loop, subsequent iterations of the loop would execute against an invalidated, consumed state. Tamarin strictly rejects moving loop-external variables inside loop bodies unless the variable is re-assigned an initialized value within that same iteration before any subsequent read.
+### 3.3 Nested Scopes, Loops, and `defer`
+1. **Scope Isolation:** Variables moved inside nested blocks remain moved after the block exits.
+2. **Loop Soundness:** Moving an outer variable inside a loop without reassigning it on the same iteration is rejected.
+3. **`defer` LIFO Execution:** Deferred statements (`defer stmt;` / `defer { ... }`) share the exact same `IRBuilder::cleanupScopes_` stack as RAII destructors, guaranteeing strict LIFO execution on normal scope exit, early `return`, `break`, and `continue`.
 
 ---
 
 ## 4. Affine Injectivity and Data-Race Freedom
 
-Data races in concurrent code occur when two execution threads access the same memory location simultaneously and at least one access is a write.
-
-### 4.1 Parallel Loops (`parallel for`)
-Tamarin eliminates data races in `parallel for` constructs via static affine index injectivity:
+Inside `parallel for`, writes `A[f(i)]` must be proven injective ($f(i) = c_1 \cdot i + c_2$, $c_1 \ne 0$):
 ```tamarin
 parallel for (int i = 0; i < N; i++) {
     output[i] = input[i] * 2; // Proven disjoint
 }
 ```
-
-### 4.2 Mathematical Injectivity Invariant
-For an array write `A[f(i)]` inside a `parallel for` over iteration domain $I$:
-$$\forall i_1, i_2 \in I, \quad i_1 \ne i_2 \implies f(i_1) \ne f(i_2)$$
-
-1. **Affine Linear Indexing**: Index expressions of the form $f(i) = c_1 \cdot i + c_2$ with constant $c_1 \ne 0$ are proven strictly injective. The compiler guarantees disjoint memory partitions for all concurrently running worker threads.
-2. **Rejection of Ambiguous / Non-Injective Accesses**:
-   - Indirect indexing `A[indices[i]] = ...` cannot be proven injective at compile time and is rejected inside `parallel for` unless guarded by atomic primitives or thread-local accumulation.
-   - Shared scalar mutations inside the loop body without synchronization are rejected:
-     ```tamarin
-     int counter = 0;
-     parallel for (int i = 0; i < N; i++) {
-         counter += 1; // Compile error: Mutable cross-thread alias of 'counter'
-     }
-     ```
+- Non-injective writes (`arr[i & 3]`, `arr[i / 2]`), scatter writes (`arr[idx[i]] = i`), unsynchronized outer mutations, and helper-aliased mutations inside `parallel for` are rejected at compile time.
+- Shared synchronization primitives live in `std.sync`: `Atomic<T>`, `SpinLock`, and lock-free bounded MPMC `Channel<T>`.
 
 ---
 
-## 5. Region Arenas (`region`)
+## 5. Verified No-Escape FFI Contracts
 
-For high-throughput allocations (such as AST passes, frame-based rendering, or packet parsing), Tamarin provides scoped page-backed bump arenas.
+Passing safe stack buffers to strictly non-escaping, non-aliasing libc and Tamarin runtime shims (`snprintf`, `memcpy`, `memmove`, `memset`, `strlen`, `memcmp`, `tamarin_fs_*`, `tamarin_tcp_*`, `tamarin_udp_*`, `tamarin_env_*`) is allowed via `isKnownNoEscapeLibcFn` in `src/sema/type_checker.cpp`. Arbitrary unchecked `extern "C"` functions still reject escaping safe stack pointers.
 
-### 5.1 Syntax and Semantics
-```tamarin
-region FrameArena {
-    Node* n1 = FrameArena.alloc(sizeof(Node));
-    Node* n2 = FrameArena.alloc(sizeof(Node));
-    // Bulk operations...
-} // FrameArena completely resets or unmaps all pages at scope exit
-```
+---
 
-### 5.2 Zero Individual Free Overhead
-1. Within a `region` block, allocations are bump-pointer operations (`ptr += aligned_size`), requiring approximately 3-4 CPU instructions.
-2. At block termination, all backing pages are returned to the `PageProvider` cache in a single pointer reset operation.
-3. The borrow checker enforces that no pointer allocated within `FrameArena` can escape past the region's closing brace.
+## 6. Region Arenas (`region`)
+
+Scoped page-backed bump arenas (`region Arena { ... }`) provide O(1) bump allocation and bulk page reclamation on scope exit, with escape checks preventing arena pointers from outliving the `region` block.

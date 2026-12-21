@@ -35,7 +35,8 @@ public struct Point3D {
   - `i16`, `u16`: 2-byte alignment.
   - `i32`, `u32`, `float`: 4-byte alignment.
   - `i64`, `u64`, `double`, pointers: 8-byte alignment.
-- Struct total size is padded to a multiple of the largest member's alignment.
+- Struct total size is padded to a multiple of the largest member's alignment, matching `sizeof(Struct)` at compile time.
+- `@c_layout` ABI stability is regression-locked in `tests/compat/c_abi_freeze.tmn`, including AArch64 Homogeneous Floating-point Aggregate (`detectAArch64HFA`) and x86-64 lowering.
 
 ---
 
@@ -44,8 +45,9 @@ public struct Point3D {
 ### 3.1 `@export` Modifier
 Annotating a `public` function with `@export` instructs the compiler to:
 1. Disable name mangling (equivalent to `extern "C"`).
-2. Apply the platform's default C calling convention (`__cdecl` / System V AMD64 ABI).
+2. Apply the platform's default C calling convention (`__cdecl` / System V AMD64 / AAPCS64).
 3. Export the symbol in dynamic libraries (`__declspec(dllexport)` on Windows, `__attribute__((visibility("default")))` on POSIX).
+4. Note: `@export` cannot be combined with `static` internal linkage, and `Task<T>` cannot cross `@export` or `@c_layout` boundaries.
 
 ```tamarin
 @export
