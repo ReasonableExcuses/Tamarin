@@ -21,7 +21,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `lib/std/fmt.tmn`: lightweight formatting helpers (`append_bool`, `append_line`, `pad_left_int`, `format_str`, `format_int`, `format_str2`, `format_str_int`, `println_*`) built on `std.string`.
 - **Expanded no-escape libc contracts**: Added `popen`, `_popen`, `pclose`, `_pclose`, `system`, `access`, `_access`, `mkdir`, and `_mkdir` to `kNoEscapeLibc` in `src/sema/type_checker.cpp`.
 - **Flagship JSON benchmark (`benchmarks/projects/tamarinjq/`)**: Zero-`unsafe` `jq`-lite query engine measuring **478.84 MB/s** median throughput (`11.26 ms`, `69,120`-byte binary, `971 ms` build) vs Python `3.13.5` `json.loads` at **116.31 MB/s** (`46.36 ms`) with identical checksum `24503800` (`bfbfcc9`).
-- **Forward plan**: Added `fowardPlan.md` aligning v1.0.0 on the C++23 compiler and deferring self-hosting to v2.0 (`64b2cc6`).
 
 ### Fixed
 - **Cross-module `extern "C"` symbol shadowing**: Prevented mangled module functions (e.g., `std.file::remove` → `std_file_remove`) from overwriting unmangled `extern "C"` / main-module entries (e.g., `remove(*const u8)` in `std.fs`) in `globalFunctions_` and `functionSummaries_` (`src/sema/sema.cpp`, `bfbfcc9`).

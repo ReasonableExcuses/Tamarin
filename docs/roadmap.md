@@ -19,7 +19,7 @@ Tamarin has established a verified, zero-compromise foundation:
 - **Developer Tooling & Interoperability**: Production-grade `tamarin-lsp` (LSP 3.17 server with real-time squiggles, hover, definition, references, outline, completion, signature help) and `tamarin-bindgen` (automated C header binding generator).
 - **Graphics & Native Ecosystem**: Raylib 5.5 (`tamarin-raylib`), SDL3 platform, and modern multi-backend `SDL_GPU` (Vulkan, Direct3D 12, Metal, OpenGL) with project scaffolding templates (`troop new --template=...`).
 
-The path to **Version 1.0 GA** ships on the hardened C++23 compiler, focusing on debuggability, standard library breadth, flagship benchmarks, and ABI/language stability. Full compiler self-hosting is deferred to **v2.0** (see [fowardPlan.md](../fowardPlan.md)).
+The path to **Version 1.0 GA** ships on the hardened C++23 compiler, focusing on debuggability, standard library breadth, flagship benchmarks, and ABI/language stability. Full compiler self-hosting is deferred to **v2.0**.
 
 ---
 

@@ -272,7 +272,6 @@ The Tamarin test suite validates syntax, type soundness, lifetime verification, 
 - [Graphics & Native Ecosystem](docs/graphics.md): Raylib 5.5, SDL3 platform, modern multi-backend `SDL_GPU`, and Troop project templates.
 - [Language Server Protocol (`tamarin-lsp`)](docs/lsp.md): VS Code extension, Neovim, Helix configuration, and real-time editor intelligence.
 - [Technical Roadmap](docs/roadmap.md): Version milestones from v0.16.0 to v1.0.0 GA (and deferred v2.0 self-hosting).
-- [Forward Plan](fowardPlan.md): Pragmatic execution plan for Milestones A–D toward v1.0.0 on the C++23 compiler.
 
 ---
 
