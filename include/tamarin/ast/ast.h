@@ -187,6 +187,7 @@ enum class ExprKind {
   Lambda,
   Range,
   Await,
+  Sizeof,
 };
 
 enum class BinaryOp {
@@ -439,6 +440,7 @@ enum class StmtKind {
   Spawn,
   Select,
   DestructureVarDecl,
+  Defer,
 };
 
 struct Stmt {
@@ -514,9 +516,11 @@ struct WhileStmt : Stmt {
   int vectorizeWidth = 0;
   int interleaveCount = 0;
   int vectorizeEnable = 0;
-  WhileStmt(ExprPtr cond, StmtPtr b, SourceLocation l, int unroll = 0)
+  bool isDoWhile = false;
+  WhileStmt(ExprPtr cond, StmtPtr b, SourceLocation l, int unroll = 0,
+            bool doWhile = false)
       : Stmt(StmtKind::While, l), condition(std::move(cond)),
-        body(std::move(b)), unrollCount(unroll) {}
+        body(std::move(b)), unrollCount(unroll), isDoWhile(doWhile) {}
 };
 
 struct ForStmt : Stmt {
@@ -665,6 +669,12 @@ struct MatchStmt : Stmt {
       : Stmt(StmtKind::Match, l), expr(std::move(e)), cases(std::move(c)) {}
 };
 
+struct DeferStmt : Stmt {
+  StmtPtr body;
+  DeferStmt(StmtPtr b, SourceLocation l)
+      : Stmt(StmtKind::Defer, l), body(std::move(b)) {}
+};
+
 struct MatchExpr : Expr {
   ExprPtr expr;
   std::vector<MatchCase> cases;
@@ -685,6 +695,16 @@ struct TernaryExpr : Expr {
   TernaryExpr(ExprPtr cond, ExprPtr thenE, ExprPtr elseE, SourceLocation l)
       : Expr(ExprKind::Ternary, l), condition(std::move(cond)),
         thenExpr(std::move(thenE)), elseExpr(std::move(elseE)) {}
+};
+
+struct SizeofExpr : Expr {
+  TypePtr targetType; // non-null for sizeof(Type)
+  ExprPtr targetExpr; // non-null for sizeof(expr)
+  uint64_t evaluatedSize = 0;
+  SizeofExpr(TypePtr ty, SourceLocation l)
+      : Expr(ExprKind::Sizeof, l), targetType(std::move(ty)) {}
+  SizeofExpr(ExprPtr expr, SourceLocation l)
+      : Expr(ExprKind::Sizeof, l), targetExpr(std::move(expr)) {}
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -821,6 +841,7 @@ struct FunctionDecl : Decl {
   bool isExported = false;
   bool isAsync = false;
   bool isVariadic = false;
+  bool isStatic = false;
   FunctionDecl(TypePtr ret, std::string n, std::vector<ParamDecl> p,
                std::unique_ptr<BlockStmt> b, SourceLocation l, bool pub = false,
                bool noInline = false, bool alwaysInline = false)
@@ -1011,6 +1032,7 @@ struct GlobalVarDecl : Decl {
   ExprPtr arraySize;               // nullptr for inferred or unsized
   int64_t evaluatedArraySize = -1; // compile-time evaluated constant size
   bool isExtern = false;
+  bool isStatic = false;
   std::string linkage;
   GlobalVarDecl(TypePtr ty, std::string n, ExprPtr init, bool cnst, bool arr,
                 ExprPtr arrSize, SourceLocation l, bool pub = false)

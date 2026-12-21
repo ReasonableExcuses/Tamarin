@@ -94,7 +94,10 @@ private:
     ast::StmtPtr parseDestructureVarDeclStmt(bool isConst, SourceLocation loc);
     ast::StmtPtr parseIfStmt();
     ast::StmtPtr parseWhileStmt(LoopAttributes attrs = {});
+    ast::StmtPtr parseDoWhileStmt(LoopAttributes attrs = {});
     ast::StmtPtr parseForStmt(LoopAttributes attrs = {});
+    ast::StmtPtr parseDeferStmt();
+    void parseTypedef(bool isBlockLocal);
     ast::StmtPtr parseParallelForStmt(LoopAttributes attrs = {});
     ast::StmtPtr parseTaskScopeStmt();
     ast::StmtPtr parseSpawnStmt();
@@ -141,6 +144,8 @@ private:
     SourceLocation lastTokenLoc_{};
     bool hadError_ = false;
     std::unordered_set<std::string, TransparentStringHash, std::equal_to<>> knownTypes_;
+    std::vector<std::unordered_map<std::string, std::shared_ptr<ast::TypeNode>, TransparentStringHash, std::equal_to<>>> typedefScopes_;
+    const ast::TypeNode* lookupTypedef(std::string_view name) const;
     target::TargetTriple targetTriple_ = target::TargetTriple::getHost();
     int exprDepth_ = 0;
     int stmtDepth_ = 0;

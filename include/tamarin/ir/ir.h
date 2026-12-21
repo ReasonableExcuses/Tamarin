@@ -203,6 +203,7 @@ struct IRFunction {
     std::string linkage = "";
     bool isExported = false;
     bool isVariadic = false;
+    bool isStatic = false;
     uint32_t line = 0;
     uint32_t column = 0;
 

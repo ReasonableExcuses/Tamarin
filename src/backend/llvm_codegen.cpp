@@ -2828,6 +2828,8 @@ void LLVMCodeGen::emitFunction(const ir::IRFunction& fn, std::ostream& os) {
     std::string linkagePrefix;
     if (fn.isExported && targetTriple_.isWindows()) {
         linkagePrefix = "dllexport ";
+    } else if (fn.isStatic) {
+        linkagePrefix = "internal ";
     } else if (fn.isLinkOnceODR) {
         linkagePrefix = "linkonce_odr ";
     }

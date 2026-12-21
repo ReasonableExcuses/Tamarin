@@ -640,6 +640,19 @@ static ast::ExprPtr substituteExprImpl(const ast::Expr* expr, const TypeSubstMap
             auto op = substituteExprImpl(e.operand.get(), subst, depth + 1);
             return std::make_unique<AwaitExpr>(std::move(op), e.loc);
         }
+        case ExprKind::Sizeof: {
+            auto& e = static_cast<const SizeofExpr&>(*expr);
+            if (e.targetType) {
+                auto ty = substituteTypeImpl(e.targetType.get(), subst, depth + 1);
+                auto res = std::make_unique<SizeofExpr>(std::move(ty), e.loc);
+                res->evaluatedSize = e.evaluatedSize;
+                return res;
+            }
+            auto op = substituteExprImpl(e.targetExpr.get(), subst, depth + 1);
+            auto res = std::make_unique<SizeofExpr>(std::move(op), e.loc);
+            res->evaluatedSize = e.evaluatedSize;
+            return res;
+        }
     }
     return nullptr;
 }
@@ -716,6 +729,11 @@ static ast::StmtPtr substituteStmtImpl(const ast::Stmt* stmt, const TypeSubstMap
             return std::make_unique<BreakStmt>(stmt->loc);
         case StmtKind::Continue:
             return std::make_unique<ContinueStmt>(stmt->loc);
+        case StmtKind::Defer: {
+            auto& s = static_cast<const DeferStmt&>(*stmt);
+            auto body = substituteStmtImpl(s.body.get(), subst, depth + 1);
+            return std::make_unique<DeferStmt>(std::move(body), s.loc);
+        }
         case StmtKind::Region: {
             auto& s = static_cast<const RegionStmt&>(*stmt);
             auto cap = substituteExprImpl(s.capacityExpr.get(), subst, depth + 1);

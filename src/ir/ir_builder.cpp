@@ -380,6 +380,12 @@ void IRBuilder::emitCleanupsUpTo(size_t targetScopeDepth) {
                 continue;
             }
 
+            if (item.kind == CleanupKind::Defer) {
+                if (item.deferStmt) {
+                    lowerStmt(const_cast<ast::Stmt&>(*item.deferStmt));
+                }
+                continue;
+            }
             if (item.kind == CleanupKind::RegionDestroy) {
                 Instruction rd;
                 rd.opcode = Opcode::RegionDestroy;
@@ -1861,6 +1867,7 @@ void IRBuilder::lowerFunction(FunctionDecl& fn) {
     irFn->linkage = fn.linkage;
     irFn->isExported = fn.isExported;
     irFn->isVariadic = fn.isVariadic;
+    irFn->isStatic = fn.isStatic;
     irFn->line = fn.loc.line;
     irFn->column = fn.loc.column;
     uint32_t prevLine = currentLine_;
@@ -2218,6 +2225,16 @@ void IRBuilder::lowerStmt(Stmt& stmt) {
                 jmp.label1 = loopStack_.back().continueLabel;
                 emit(jmp);
                 currentBlock_ = nullptr;
+            }
+            break;
+        }
+        case StmtKind::Defer: {
+            auto& df = static_cast<DeferStmt&>(stmt);
+            if (df.body && !cleanupScopes_.empty()) {
+                CleanupItem item;
+                item.kind = CleanupKind::Defer;
+                item.deferStmt = df.body.get();
+                cleanupScopes_.back().push_back(std::move(item));
             }
             break;
         }
@@ -4564,7 +4581,7 @@ void IRBuilder::lowerWhile(WhileStmt& stmt) {
 
     Instruction jmp;
     jmp.opcode = Opcode::Jump;
-    jmp.label1 = condBlock->label;
+    jmp.label1 = stmt.isDoWhile ? bodyBlock->label : condBlock->label;
     emit(jmp);
 
     // Cond
@@ -4922,6 +4939,11 @@ static void collectReferencedIdentifiers(const ast::Stmt& stmt,
             auto& r = static_cast<const ast::RegionStmt&>(stmt);
             if (r.capacityExpr) collectReferencedIdentifiers(*r.capacityExpr, ids);
             if (r.body) collectReferencedIdentifiers(*r.body, ids);
+            break;
+        }
+        case ast::StmtKind::Defer: {
+            auto& df = static_cast<const ast::DeferStmt&>(stmt);
+            if (df.body) collectReferencedIdentifiers(*df.body, ids);
             break;
         }
         case ast::StmtKind::Select: {
@@ -9391,6 +9413,10 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
         }
         case ExprKind::Lambda: {
             return lowerLambda(static_cast<LambdaExpr&>(expr));
+        }
+        case ExprKind::Sizeof: {
+            auto& se = static_cast<SizeofExpr&>(expr);
+            return emitIntConstant(static_cast<int64_t>(se.evaluatedSize), checker_.context().getU64());
         }
         case ExprKind::Range: {
             return InvalidValue;

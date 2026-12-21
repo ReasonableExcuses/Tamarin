@@ -136,6 +136,7 @@ Parser::Parser(Lexer& lex, DiagnosticEngine& diag)
     : lex_(lex), diag_(diag), current_(lex.nextToken()) {
     knownTypes_.insert("Option");
     knownTypes_.insert("Result");
+    typedefScopes_.emplace_back();
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -736,6 +737,28 @@ bool Parser::isCastAhead() {
 //  Type parsing
 // ═══════════════════════════════════════════════════════════════════════════
 
+const TypeNode* Parser::lookupTypedef(std::string_view name) const {
+    for (auto it = typedefScopes_.rbegin(); it != typedefScopes_.rend(); ++it) {
+        auto found = it->find(name);
+        if (found != it->end()) return found->second.get();
+    }
+    return nullptr;
+}
+
+void Parser::parseTypedef(bool isBlockLocal) {
+    auto loc = current_.location;
+    expect(TokenKind::Typedef, "expected 'typedef'");
+    auto aliased = parseType();
+    auto name = parseIdentifier("expected alias name after type in typedef");
+    expect(TokenKind::Semicolon, "expected ';' after typedef declaration");
+    if (!typedefScopes_.empty()) {
+        typedefScopes_.back()[name] = std::shared_ptr<ast::TypeNode>(std::move(aliased));
+    }
+    knownTypes_.insert(name);
+    (void)isBlockLocal;
+    (void)loc;
+}
+
 TypePtr Parser::parseType() {
     if (++typeDepth_ > MAX_TYPE_DEPTH) {
         --typeDepth_;
@@ -920,7 +943,15 @@ TypePtr Parser::parseType() {
             }
             expectClosingAngle("expected '>' after type arguments");
         }
-        baseType = std::make_unique<NamedTypeNode>(std::move(name), std::move(typeArgs), loc);
+        if (typeArgs.empty()) {
+            if (const TypeNode* td = lookupTypedef(name)) {
+                baseType = cloneTypeNode(td);
+                if (baseType) baseType->loc = loc;
+            }
+        }
+        if (!baseType) {
+            baseType = std::make_unique<NamedTypeNode>(std::move(name), std::move(typeArgs), loc);
+        }
     } else {
         diag_.report(loc, Severity::Error, "expected type name");
         hadError_ = true;
@@ -1194,12 +1225,17 @@ DeclPtr Parser::parseTopDecl(bool defaultExtern, const std::string& defaultLinka
     std::string linkage = defaultLinkage;
     bool isExported = false;
     bool isAsync = false;
+    bool isStatic = false;
     LayoutDirective layout = LayoutDirective::Default;
     std::shared_ptr<ast::CfgExpr> cfg = std::move(initialCfg);
 
     while (true) {
         if (!isPublic && match(TokenKind::Public)) {
             isPublic = true;
+            continue;
+        }
+        if (!isStatic && match(TokenKind::Static)) {
+            isStatic = true;
             continue;
         }
         if (!isAsync && match(TokenKind::Async)) {
@@ -1259,6 +1295,10 @@ DeclPtr Parser::parseTopDecl(bool defaultExtern, const std::string& defaultLinka
         return d;
     };
 
+    if (check(TokenKind::Typedef)) {
+        parseTypedef(false);
+        return nullptr;
+    }
     if (check(TokenKind::Struct)) {
         return attachCfg(parseStructOrClassDecl(layout, loc, /*isClass=*/false, /*isInterface=*/false, isPublic));
     }
@@ -1310,8 +1350,17 @@ DeclPtr Parser::parseTopDecl(bool defaultExtern, const std::string& defaultLinka
 
     // Function declaration
     if (check(TokenKind::LParen)) {
+        if (isStatic && (isExported || isExtern)) {
+            diag_.report(loc, Severity::Error, "'static' cannot be combined with '@export' or 'extern'");
+            hadError_ = true;
+        }
         auto fn = parseFunctionDecl(std::move(type), name, loc, isConst, isPublic, isNoInline, isAlwaysInline, std::move(typeParams), std::move(traitBounds), isExtern, linkage, isExported, isAsync);
-        if (fn) fn->nameLoc = nameLoc;
+        if (fn) {
+            fn->nameLoc = nameLoc;
+            if (fn->kind == DeclKind::Function) {
+                static_cast<FunctionDecl&>(*fn).isStatic = isStatic;
+            }
+        }
         return attachCfg(std::move(fn));
     }
 
@@ -1373,6 +1422,7 @@ DeclPtr Parser::parseTopDecl(bool defaultExtern, const std::string& defaultLinka
                                               std::move(init), isConst, isArray,
                                               std::move(arraySize), loc, isPublic);
     gv->isExtern = isExtern;
+    gv->isStatic = isStatic;
     gv->linkage = linkage;
     gv->nameLoc = nameLoc;
     gv->endLoc = lastTokenLoc_;
@@ -1996,6 +2046,27 @@ std::unique_ptr<BlockStmt> Parser::parseBlock() {
 
     auto loc = current_.location;
     expect(TokenKind::LBrace, "expected '{'");
+    typedefScopes_.emplace_back();
+    struct TypedefScopeGuard {
+        std::vector<std::unordered_map<std::string, std::shared_ptr<ast::TypeNode>, TransparentStringHash, std::equal_to<>>>& scopes;
+        std::unordered_set<std::string, TransparentStringHash, std::equal_to<>>& known;
+        ~TypedefScopeGuard() {
+            auto popped = std::move(scopes.back());
+            scopes.pop_back();
+            for (const auto& [name, _] : popped) {
+                bool stillVisible = false;
+                for (const auto& s : scopes) {
+                    if (s.contains(name)) { stillVisible = true; break; }
+                }
+                if (!stillVisible) {
+                    // Only erase names introduced solely as block-local typedefs
+                    // (keep global struct/enum names untouched — simple safe heuristic:
+                    // don't erase if already used outside, which can't happen for new locals).
+                    known.erase(name);
+                }
+            }
+        }
+    } tdGuard{typedefScopes_, knownTypes_};
 
     std::vector<StmtPtr> stmts;
     while (!check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
@@ -2125,6 +2196,7 @@ StmtPtr Parser::parseStmt() {
         if (hasLoopAttrs) {
             if (check(TokenKind::For)) return parseForStmt(loopAttrs);
             if (check(TokenKind::While)) return parseWhileStmt(loopAttrs);
+            if (check(TokenKind::Do)) return parseDoWhileStmt(loopAttrs);
             if (check(TokenKind::Parallel)) return parseParallelForStmt(loopAttrs);
             diag_.report(current_.location, Severity::Error, "loop attribute must be followed by a for, while, or parallel loop");
             hadError_ = true;
@@ -2140,6 +2212,11 @@ StmtPtr Parser::parseStmt() {
         case TokenKind::LBrace:    return parseBlock();
         case TokenKind::If:        return parseIfStmt();
         case TokenKind::While:     return parseWhileStmt();
+        case TokenKind::Do:        return parseDoWhileStmt();
+        case TokenKind::Defer:     return parseDeferStmt();
+        case TokenKind::Typedef:
+            parseTypedef(true);
+            return std::make_unique<BlockStmt>(std::vector<StmtPtr>{}, current_.location);
         case TokenKind::For:       return parseForStmt();
         case TokenKind::Parallel:  return parseParallelForStmt();
         case TokenKind::TaskScope: return parseTaskScopeStmt();
@@ -2396,6 +2473,36 @@ StmtPtr Parser::parseForStmt(LoopAttributes attrs) {
     stmt->interleaveCount = attrs.interleaveCount;
     stmt->vectorizeEnable = attrs.vectorizeEnable;
     return stmt;
+}
+
+StmtPtr Parser::parseDoWhileStmt(LoopAttributes attrs) {
+    auto loc = current_.location;
+    expect(TokenKind::Do, "expected 'do'");
+    auto body = parseStatementOrBlock();
+    if (!body) body = std::make_unique<BlockStmt>(std::vector<StmtPtr>{}, loc);
+    expect(TokenKind::While, "expected 'while' after 'do' body");
+    expect(TokenKind::LParen, "expected '(' after 'while'");
+    auto cond = parseExpr();
+    expect(TokenKind::RParen, "expected ')' after condition");
+    expect(TokenKind::Semicolon, "expected ';' after 'do ... while (...)'");
+    auto stmt = std::make_unique<WhileStmt>(std::move(cond), std::move(body), loc, attrs.unrollCount, /*doWhile=*/true);
+    stmt->vectorizeWidth = attrs.vectorizeWidth;
+    stmt->interleaveCount = attrs.interleaveCount;
+    stmt->vectorizeEnable = attrs.vectorizeEnable;
+    return stmt;
+}
+
+StmtPtr Parser::parseDeferStmt() {
+    auto loc = current_.location;
+    expect(TokenKind::Defer, "expected 'defer'");
+    StmtPtr body;
+    if (check(TokenKind::LBrace)) {
+        body = parseBlock();
+    } else {
+        body = parseStmt();
+    }
+    if (!body) body = std::make_unique<BlockStmt>(std::vector<StmtPtr>{}, loc);
+    return std::make_unique<DeferStmt>(std::move(body), loc);
 }
 
 StmtPtr Parser::parseParallelForStmt(LoopAttributes attrs) {
@@ -3490,6 +3597,32 @@ ExprPtr Parser::parsePrimary() {
     // Match expression
     if (check(TokenKind::Match)) {
         return parseMatchExpr();
+    }
+
+    // sizeof(Type) or sizeof(expr)
+    if (check(TokenKind::Sizeof)) {
+        advance(); // consume 'sizeof'
+        if (match(TokenKind::LParen)) {
+            bool isSizeofType = isTypeName();
+            if (!isSizeofType && check(TokenKind::Identifier) && knownTypes_.contains(current_.text)) {
+                auto nextK = lex_.peek().kind;
+                if (nextK == TokenKind::RParen || nextK == TokenKind::Star ||
+                    nextK == TokenKind::Amp || nextK == TokenKind::LBracket ||
+                    nextK == TokenKind::Lt) {
+                    isSizeofType = true;
+                }
+            }
+            if (isSizeofType) {
+                auto ty = parseType();
+                expect(TokenKind::RParen, "expected ')' after type in sizeof");
+                return std::make_unique<SizeofExpr>(std::move(ty), loc);
+            }
+            auto expr = parseExpr();
+            expect(TokenKind::RParen, "expected ')' after expression in sizeof");
+            return std::make_unique<SizeofExpr>(std::move(expr), loc);
+        }
+        auto expr = parseUnary();
+        return std::make_unique<SizeofExpr>(std::move(expr), loc);
     }
 
     // Integer literal

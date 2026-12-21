@@ -26,13 +26,24 @@ u64 tamarin_compat_header_tag(CompatHeader h) {
     return h.length + (u64)h.version;
 }
 
+@export
+u64 tamarin_compat_header_size() {
+    return sizeof(CompatHeader);
+}
+
 int main() {
     CompatVec2 a = { 3, 4 };
     CompatVec2 b = { 5, 2 };
     int sum = tamarin_compat_add_vec2(a, b);
     CompatHeader h = { 0x544D4E31, 1, 0, 15 };
     u64 tag = tamarin_compat_header_tag(h);
+    u64 szType = tamarin_compat_header_size();
+    u64 szExpr = sizeof(h);
+    // CompatHeader: 4 (u32) + 2 (u16) + 2 (u16) + 8 (u64) = 16 bytes
     if (sum != 86) { return 1; }
     if (tag != 16) { return 2; }
+    if (szType != 16) { return 3; }
+    if (szExpr != 16) { return 4; }
+    if (sizeof(CompatVec2) != 8) { return 5; }
     return 0;
 }

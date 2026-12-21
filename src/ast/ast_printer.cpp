@@ -621,6 +621,12 @@ void ASTPrinter::printStmt(const Stmt& stmt, int indent) {
             printMatchCases(m.cases);
             break;
         }
+        case StmtKind::Defer: {
+            auto& df = static_cast<const DeferStmt&>(stmt);
+            os_ << "Defer\n";
+            if (df.body) printStmt(*df.body, indent + 1);
+            break;
+        }
         case StmtKind::Region: {
             auto& r = static_cast<const RegionStmt&>(stmt);
             os_ << "Region " << r.name << "\n";
@@ -931,6 +937,13 @@ void ASTPrinter::printExpr(const Expr& expr, int indent) {
             auto& aw = static_cast<const AwaitExpr&>(expr);
             os_ << "Await\n";
             if (aw.operand) printExpr(*aw.operand, indent + 1);
+            break;
+        }
+        case ExprKind::Sizeof: {
+            auto& se = static_cast<const SizeofExpr&>(expr);
+            os_ << "Sizeof(" << se.evaluatedSize << ")\n";
+            if (se.targetType) printType(*se.targetType);
+            else if (se.targetExpr) printExpr(*se.targetExpr, indent + 1);
             break;
         }
     }

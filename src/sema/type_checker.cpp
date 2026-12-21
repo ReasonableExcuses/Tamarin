@@ -1811,6 +1811,11 @@ void TypeChecker::collectSpawnStmtEffects(const ast::Stmt* stmt, SpawnEffects& o
             case ExprKind::Await:
                 walkExpr(static_cast<const AwaitExpr&>(*e).operand.get(), false);
                 break;
+            case ExprKind::Sizeof: {
+                auto& se = static_cast<const SizeofExpr&>(*e);
+                if (se.targetExpr) walkExpr(se.targetExpr.get(), false);
+                break;
+            }
             case ExprKind::Try:
                 walkExpr(static_cast<const TryExpr&>(*e).operand.get(), false);
                 break;
@@ -2208,6 +2213,31 @@ TypeChecker::ConstEvalResult TypeChecker::evalIntConstExprImpl(const ast::Expr& 
             auto& lit = static_cast<const IntLiteralExpr&>(expr);
             res.isConst = true;
             res.value = lit.value;
+            return res;
+        }
+        case ExprKind::Sizeof: {
+            auto& se = static_cast<const SizeofExpr&>(expr);
+            if (se.evaluatedSize > 0) {
+                res.isConst = true;
+                res.value = static_cast<int64_t>(se.evaluatedSize);
+                return res;
+            }
+            if (se.targetType) {
+                auto* ty = const_cast<TypeChecker*>(this)->resolveType(*se.targetType);
+                if (ty && !ty->isVoid()) {
+                    res.isConst = true;
+                    res.value = static_cast<int64_t>(ty->size());
+                    return res;
+                }
+            } else if (se.targetExpr) {
+                if (const Type* ty = getExprType(se.targetExpr.get())) {
+                    if (!ty->isVoid()) {
+                        res.isConst = true;
+                        res.value = static_cast<int64_t>(ty->size());
+                        return res;
+                    }
+                }
+            }
             return res;
         }
         case ExprKind::BoolLiteral: {
@@ -3560,6 +3590,23 @@ const Type* TypeChecker::checkExpr(ast::Expr& expr) {
         case ExprKind::Lambda:       ty = checkLambda(static_cast<LambdaExpr&>(expr)); break;
         case ExprKind::Range:        ty = checkRange(static_cast<RangeExpr&>(expr)); break;
         case ExprKind::Await:        ty = checkAwait(static_cast<AwaitExpr&>(expr)); break;
+        case ExprKind::Sizeof: {
+            auto& se = static_cast<SizeofExpr&>(expr);
+            const Type* targetTy = nullptr;
+            if (se.targetType) {
+                targetTy = resolveType(*se.targetType);
+            } else if (se.targetExpr) {
+                targetTy = checkExpr(*se.targetExpr);
+            }
+            if (targetTy && !targetTy->isVoid()) {
+                se.evaluatedSize = targetTy->size();
+            } else {
+                diag_.report(se.loc, Severity::Error, "invalid operand type for 'sizeof'");
+                se.evaluatedSize = 0;
+            }
+            ty = tc_.getU64();
+            break;
+        }
     }
     setExprType(&expr, ty);
     return ty;
@@ -9093,6 +9140,13 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
                 diag_.report(stmt.loc, Severity::Error, "'continue' statement not within a loop");
             }
             break;
+        case StmtKind::Defer: {
+            auto& df = static_cast<DeferStmt&>(stmt);
+            if (df.body) {
+                checkStmt(*df.body, currentFuncReturnType);
+            }
+            break;
+        }
         case StmtKind::Switch: {
             diag_.report(stmt.loc, Severity::Error, "'switch' statements are not yet supported in this compiler release");
             break;

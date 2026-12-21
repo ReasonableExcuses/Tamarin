@@ -16,6 +16,11 @@ Tamarin keeps C's declaration syntax and mental model while adding compile-time 
 | `#pragma omp parallel for` | `parallel for (int i = 0; i < n; i++)` | Race-checked at compile time |
 | `__m256` / AVX2 intrinsics | `float8` / `int8` | Safe first-class vector math |
 | `struct __attribute__((packed))` / C ABI | `@c_layout struct Foo { ... };` | Exact C99 layout |
+| `sizeof(T)` / `sizeof(expr)` | `sizeof(T)` / `sizeof(expr)` | Compile-time `u64`, usable in array bounds |
+| `typedef uint32_t U32;` | `typedef u32 U32;` | Top-level & block-local aliases |
+| `do { ... } while (cond);` | `do { ... } while (cond);` | `continue` evaluates `cond` |
+| `static int helper(...)` | `static int helper(...)` | Internal linkage (`define internal`) |
+| RAII / scope guard | `defer { cleanup(); }` | LIFO on exit, `return`, `break`, `continue` |
 | `extern "C" void api(...)` | `@export void api(...)` | Emit `.h` with `--emit-header` |
 
 ---

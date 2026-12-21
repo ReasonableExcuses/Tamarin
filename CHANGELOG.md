@@ -25,6 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `lib/std/bufio.tmn` (`BufWriter` and `BufReader` over 4096-byte buffers wrapping `std.file::File`).
   - Extended `src/runtime/net.cpp` and `lib/std/net.tmn` with `set_nonblocking`, `poll_read`, and `poll_write` (`WSAPoll` / `poll`).
   - Added `lib/std/collections/hash_set.tmn` (`HashSet<T>`) and `lib/std/collections/deque.tmn` (`Deque<T>`), plus `benchmarks/projects/tamarin_kv/` (`66,588 ops/s` vs Python `59,476 ops/s`).
+- **Expected C/systems language features (`sizeof`, `defer`, `typedef`, `do-while`, `static`)**:
+  - `sizeof(Type)` / `sizeof(expr)`: compile-time ABI-exact byte size folding directly to `u64` constants (`Type::size()`, `@c_layout` alignment/padding, usable in array bounds like `u8 buf[sizeof(Header)]`).
+  - `defer <stmt>;` / `defer { ... }`: deterministic LIFO scope-exit cleanup via `IRBuilder::cleanupScopes_` executing on normal fallthrough, `return`, `break`, and `continue`.
+  - `typedef <type> <name>;`: top-level and block-local scoped type aliases expanded in `Parser::parseType()`.
+  - `do { ... } while (cond);`: post-test loop with `continue` properly jumping to condition evaluation and loop attributes supported.
+  - `static` linkage on top-level functions and global variables (emitting LLVM `internal` linkage; rejects combining `static` with `@export` or `extern`).
 - **Phase 4 release readiness & developer polish**:
   - Added `tamarin fmt` (`include/tamarin/fmt/formatter.h`, `src/fmt/formatter.cpp`, `tests/fmt/fmt_test.cpp`): deterministic, idempotent, comment- and string-preserving formatter supporting `--check`, `-w`/`--write`, `--indent <n>`, and recursive directory formatting (6 new unit tests + verified idempotency across 24 real `.tmn` files).
   - Added `tests/compat/` (`c_abi_freeze.tmn`, `lang_freeze.tmn`, `README.md`) locking `@c_layout`/`@export`/`--emit-header` and core `1.x` language surface, plus `scripts/check_version_sync.py` checking `CMakeLists.txt`, `troop/include/troop/version.h`, `tests/run_all.py`, and `editors/vscode/package.json` (wired as Suite 14 in `tests/run_all.py`).

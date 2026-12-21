@@ -7,11 +7,13 @@ This guide takes you from zero to a compiled, formatted, debuggable CLI app usin
 ## 1. Install Tamarin
 
 ### Prebuilt Release (Recommended)
-**Linux / macOS (arm64):**
+**Linux (x86_64) / macOS (Apple Silicon arm64):**
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ReasonableExcuses/Tamarin/main/scripts/install.sh | sh
 export PATH="$HOME/.tamarin/bin:$PATH"
 ```
+
+> **ARM64 status:** Tamarin's LLVM backend supports AArch64 (including HFA C ABI lowering and `-mcpu=`), and **macOS arm64 (Apple Silicon)** is built and tested on every CI push. Linux arm64 and Windows arm64 are not yet packaged or CI-tested.
 
 **Windows (PowerShell):**
 ```powershell

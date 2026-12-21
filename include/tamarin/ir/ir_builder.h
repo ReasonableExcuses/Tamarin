@@ -158,7 +158,7 @@ private:
     std::vector<std::unordered_map<std::string, Binding>> scopeStack_;
 
     // RAII Cleanup Stack
-    enum class CleanupKind { Destructor, RegionDestroy, SlabDestroy, TaskScopeEnd, TaskFree };
+    enum class CleanupKind { Destructor, RegionDestroy, SlabDestroy, TaskScopeEnd, TaskFree, Defer };
     struct CleanupItem {
         CleanupKind kind = CleanupKind::Destructor;
         ValueId ptr = InvalidValue;
@@ -166,6 +166,7 @@ private:
         std::string varName;
         ValueId dropFlag = InvalidValue;
         bool isMoved = false;
+        const ast::Stmt* deferStmt = nullptr;
     };
     std::vector<std::vector<CleanupItem>> cleanupScopes_;
     std::vector<ValueId> activeRegionSlots_;
