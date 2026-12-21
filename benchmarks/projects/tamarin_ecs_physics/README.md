@@ -8,9 +8,9 @@ Run with `python benchmarks/projects/tamarin_ecs_physics/benchmark.py` (all 3 im
 
 | Implementation | Binary Size | Compile Time | Median Elapsed | Throughput | Speedup vs | SLOC | `unsafe` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Tamarin (`float8` + `parallel for`)** | **49,152 B (48.0 KB)** | **344 ms** | **6.01 ms** (5.87–6.59) | **10,912.10 Mbody-steps/s** | **1.00×** | **79** | **0 (safe)** |
-| **Rust (pre-warmed `Barrier` pool)** | 200,704 B (196.0 KB) | 646 ms | 14.34 ms (13.92–15.78) | 4,571.33 Mbody-steps/s | **2.39× slower** | 106 | 0 |
-| **Clang C++20 (pre-warmed `std::barrier` pool)** | 180,736 B (176.5 KB) | 993 ms | 16.19 ms (15.86–17.79) | 4,047.43 Mbody-steps/s | **2.70× slower** | 85 | manual |
+| **Tamarin (`float8` + `parallel for`)** | **47,616 B (46.5 KB)** | **339 ms** | **6.31 ms** (5.99–7.77) | **10,392.50 Mbody-steps/s** | **1.00×** | **79** | **0 (safe)** |
+| **Rust (pre-warmed `Barrier` pool)** | 200,704 B (196.0 KB) | 421 ms | 14.44 ms (13.64–17.37) | 4,537.06 Mbody-steps/s | **2.29× slower** | 106 | 0 |
+| **Clang C++20 (pre-warmed `std::barrier` pool)** | 180,736 B (176.5 KB) | 938 ms | 17.44 ms (15.68–18.99) | 3,757.20 Mbody-steps/s | **2.76× slower** | 85 | manual |
 
 Parity check:
 - Tamarin: `sum_x=16417.400`, `sum_y=16387.100`

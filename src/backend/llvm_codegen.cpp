@@ -5215,12 +5215,9 @@ std::vector<std::string> LLVMCodeGen::buildBaseClangArgs(int optLevel) const {
         args.push_back("-fno-trapping-math");
     }
     if (optLevel >= 3) {
-        args.push_back("-mllvm"); args.push_back("-inline-threshold=2500");
-        args.push_back("-mllvm"); args.push_back("-unroll-threshold=800");
         args.push_back("-mllvm"); args.push_back("-vectorize-loops=true");
         args.push_back("-mllvm"); args.push_back("-vectorize-slp=true");
     } else if (optLevel >= 2) {
-        args.push_back("-mllvm"); args.push_back("-inline-threshold=1000");
         args.push_back("-mllvm"); args.push_back("-vectorize-loops=true");
     }
     if (fastMath_) {

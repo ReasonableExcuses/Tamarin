@@ -17,22 +17,22 @@ Run with `python benchmarks/projects/tamarin_grep/benchmark.py` (all 3 implement
 
 | Implementation | Binary Size | Compile Time | SLOC | `unsafe` |
 | :--- | :---: | :---: | :---: | :---: |
-| **Tamarin (`-O3 -I lib`)** | **95,744 B (93.5 KB)** | **1,885 ms** | 435 | **0 (safe)** |
-| **Rust (`rustc -C opt-level=3 -C target-cpu=native`)** | 200,704 B (196.0 KB) | 814 ms | 270 | 0 |
-| **C++20 (`clang++ -std=c++20 -O3 -march=native`)** | 323,584 B (316.0 KB) | 2,283 ms | 203 | manual / unchecked |
+| **Tamarin (`-O3 -I lib`)** | **82,432 B (80.5 KB)** | **949 ms** | 435 | **0 (safe)** |
+| **Rust (`rustc -C opt-level=3 -C target-cpu=native`)** | 200,704 B (196.0 KB) | 380 ms | 270 | 0 |
+| **C++20 (`clang++ -std=c++20 -O3 -march=native`)** | 323,584 B (316.0 KB) | 1,382 ms | 203 | manual / unchecked |
 
 | Workload | Parity `(files, bytes, matches, line_sum)` | Tamarin | Clang C++20 | Rust |
 | :--- | :---: | :---: | :---: | :---: |
-| `src` (`isReference`, 10 reps) | `(27, 1810650, 205, 943499)` | **361.82 MB/s** (`47.72 ms`) | 345.46 MB/s (`49.98 ms`) | 295.01 MB/s (`58.53 ms`) |
-| `src` (`-i provenance`, 5 reps) | `(27, 1810650, 375, 1474714)` | **352.80 MB/s** (`24.47 ms`) | 333.50 MB/s (`25.89 ms`) | 293.34 MB/s (`29.43 ms`) |
-| `.` full repo (`isReference`, 5 reps) | `(486, 8818338, 226, 949881)` | **102.45 MB/s** (`410.43 ms`) | 96.89 MB/s (`434.00 ms`) | 75.04 MB/s (`560.37 ms`) |
+| `src` (`isReference`, 10 reps) | `(27, 1810685, 205, 943589)` | 670.83 MB/s (`25.74 ms`) | **684.96 MB/s** (`25.21 ms`) | 513.20 MB/s (`33.65 ms`) |
+| `src` (`-i provenance`, 5 reps) | `(27, 1810685, 375, 1474714)` | **651.31 MB/s** (`13.26 ms`) | 642.79 MB/s (`13.43 ms`) | 508.19 MB/s (`16.99 ms`) |
+| `.` full repo (`isReference`, 5 reps) | `(497, 8876960, 226, 949973)` | **192.86 MB/s** (`219.48 ms`) | 183.28 MB/s (`230.95 ms`) | 141.54 MB/s (`299.05 ms`) |
 
-**Key Takeaways (Clean Sweep — 3/3 Workloads):**
-- **Faster than Clang C++20 on all 3 workloads:** **+4.7%** on `src`, **+5.8%** on `-i provenance`, **+5.7%** on `.` (486 files).
-- **Faster than safe Rust on all 3 workloads:** **+22.6%** on `src`, **+20.3%** on `-i provenance`, **+36.5%** on `.` (486 files).
-- **2.10× smaller binary** than Rust (`93.5 KB` vs `196.0 KB`) and **3.38× smaller** than Clang C++20 (`316.0 KB`).
-- **17% faster compile** than Clang C++20 (`1,885 ms` vs `2,283 ms`).
-- Driven by real, permanent improvements: `std.fs::read_dir_typed` (reusing OS `WIN32_FIND_DATAA` / `directory_entry` metadata instead of redundant per-file stat syscalls), an explicit outer bounds proof in `horspool_find`, and a branchless 256-byte `lowerTab` lookup table for `-i`.
+**Key Takeaways (After `-O3` LLVM Inline/Unroll Heuristic Fix):**
+- **Beats Clang C++20 on 2/3 workloads** (**+1.3%** on `-i provenance`, **+5.2%** on `.` 497 files) and within **2.1%** on `src` (`isReference`).
+- **Beats safe Rust on all 3 workloads:** **+30.7%** on `src`, **+28.2%** on `-i provenance`, **+36.3%** on `.` (497 files).
+- **2.43× smaller binary** than Rust (`80.5 KB` vs `196.0 KB`) and **3.93× smaller** than Clang C++20 (`316.0 KB`).
+- **31% faster compile** than Clang C++20 (`949 ms` vs `1,382 ms`).
+- Driven by real, permanent improvements: `std.fs::read_dir_typed` (reusing OS `WIN32_FIND_DATAA` / `directory_entry` metadata instead of redundant per-file stat syscalls), an explicit outer bounds proof in `horspool_find`, a branchless 256-byte `lowerTab` lookup table for `-i`, and removing hardcoded `-inline-threshold=2500` / `-unroll-threshold=800` overrides in `src/backend/llvm_codegen.cpp`.
 
 ## Build & Run
 

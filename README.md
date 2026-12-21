@@ -242,13 +242,13 @@ Evaluated on `benchmarks/projects/tamarinjq/` parsing and querying a 500-record 
 
 Evaluated on `benchmarks/projects/tamarin_grep/` (`rg`-lite Boyer-Moore-Horspool recursive searcher, zero `unsafe` blocks, Windows AMD64, 5 runs, warm cache, strictly apples-to-apples with exact parity):
 
-| Implementation | Binary Size | Compile Time | `src` (`isReference`, 10×) | `src` (`-i provenance`, 5×) | `.` repo (486 files, 5×) | `unsafe` |
+| Implementation | Binary Size | Compile Time | `src` (`isReference`, 10×) | `src` (`-i provenance`, 5×) | `.` repo (497 files, 5×) | `unsafe` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Tamarin (`-O3 -I lib`)** | **93.5 KB** | **1,885 ms** | **361.82 MB/s** (`47.72 ms`) | **352.80 MB/s** (`24.47 ms`) | **102.45 MB/s** (`410.43 ms`) | **0 (safe)** |
-| **Clang C++20 (`-O3 -march=native`)** | 316.0 KB | 2,283 ms | 345.46 MB/s (`49.98 ms`) | 333.50 MB/s (`25.89 ms`) | 96.89 MB/s (`434.00 ms`) | manual |
-| **Rust (`-C opt-level=3 -C target-cpu=native`)** | 196.0 KB | 814 ms | 295.01 MB/s (`58.53 ms`) | 293.34 MB/s (`29.43 ms`) | 75.04 MB/s (`560.37 ms`) | 0 |
+| **Tamarin (`-O3 -I lib`)** | **80.5 KB** | **949 ms** | 670.83 MB/s (`25.74 ms`) | **651.31 MB/s** (`13.26 ms`) | **192.86 MB/s** (`219.48 ms`) | **0 (safe)** |
+| **Clang C++20 (`-O3 -march=native`)** | 316.0 KB | 1,382 ms | **684.96 MB/s** (`25.21 ms`) | 642.79 MB/s (`13.43 ms`) | 183.28 MB/s (`230.95 ms`) | manual |
+| **Rust (`-C opt-level=3 -C target-cpu=native`)** | 196.0 KB | 380 ms | 513.20 MB/s (`33.65 ms`) | 508.19 MB/s (`16.99 ms`) | 141.54 MB/s (`299.05 ms`) | 0 |
 
-*Result:* **Clean sweep (3/3 workloads)** — beats **Clang C++20** by **+4.7% to +5.8%**, beats **safe Rust** by **+20.3% to +36.5%**, produces a **2.10× smaller binary** than Rust (**3.38× smaller** than C++20), and compiles **17% faster** than C++20 with **0 `unsafe` blocks**.
+*Result:* Beats **Clang C++20** on **2/3 workloads** (**+1.3%** on `-i provenance`, **+5.2%** on `.` 497 files; within **2.1%** on `src`), beats **safe Rust** on **all 3 workloads** (**+28.2% to +36.3%**), produces a **2.43× smaller binary** than Rust (**3.93× smaller** than C++20), and compiles **31% faster** than C++20 with **0 `unsafe` blocks**.
 
 ### Flagship SIMD + Parallel Physics / ECS (`tamarin_ecs_physics`)
 
@@ -256,11 +256,23 @@ Evaluated on `benchmarks/projects/tamarin_ecs_physics/` (32,768 bodies × 2,000 
 
 | Implementation | Binary Size | Compile Time | Median Elapsed | Throughput | SLOC | `unsafe` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Tamarin (`float8` + `parallel for`)** | **48.0 KB** | **344 ms** | **6.01 ms** | **10,912.10 Mbody-steps/s** | **79** | **0 (safe)** |
-| **Rust (pre-warmed `Barrier` pool)** | 196.0 KB | 646 ms | 14.34 ms | 4,571.33 Mbody-steps/s | 106 | 0 |
-| **Clang C++20 (pre-warmed `std::barrier` pool)** | 176.5 KB | 993 ms | 16.19 ms | 4,047.43 Mbody-steps/s | 85 | manual |
+| **Tamarin (`float8` + `parallel for`)** | **46.5 KB** | **339 ms** | **6.31 ms** | **10,392.50 Mbody-steps/s** | **79** | **0 (safe)** |
+| **Rust (pre-warmed `Barrier` pool)** | 196.0 KB | 421 ms | 14.44 ms | 4,537.06 Mbody-steps/s | 106 | 0 |
+| **Clang C++20 (pre-warmed `std::barrier` pool)** | 176.5 KB | 938 ms | 17.44 ms | 3,757.20 Mbody-steps/s | 85 | manual |
 
-*Result:* **2.39× faster than Rust**, **2.70× faster than Clang C++20**, **4.08× smaller binary** than Rust (**3.68× smaller** than C++20), **2.89× faster compile** than C++20, and fewest SLOC with **0 `unsafe` blocks**.
+*Result:* **2.29× faster than Rust**, **2.76× faster than Clang C++20**, **4.22× smaller binary** than Rust (**3.80× smaller** than C++20), **2.77× faster compile** than C++20, and fewest SLOC with **0 `unsafe` blocks**.
+
+### Flagship Binary Codec & Fuzz Gauntlet (`tamarin_qoi`)
+
+Evaluated on `benchmarks/projects/tamarin_qoi/` (spec-compliant QOI lossless image encoder/decoder, 1024×1024 RGBA × 10 reps = **40 MB** raw pixels, full 64-bit FNV-1a parity `bytes=2212597 fnv1a=a79b4118563e639b`, **1,006/1,006** malformed-input + fuzz gauntlet, Windows AMD64, 5 runs after warmup):
+
+| Implementation | Binary Size | Compile Time | Encode | Decode | Fuzz | SLOC | `unsafe` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Tamarin (`-O3 -I lib`)** | **49.5 KB** | **636 ms** | 33.97 ms (1,177.62 MB/s) | **25.12 ms (1,592.58 MB/s)** | **1006/1006** | 368 | **0 (safe)** |
+| **Rust (`-C opt-level=3 -C target-cpu=native`)** | 160.5 KB | 268 ms | 36.48 ms (1,096.60 MB/s) | 26.50 ms (1,509.59 MB/s) | — | 192 | 0 |
+| **Clang C++20 (`-O3 -march=native`)** | 148.5 KB | 922 ms | **33.54 ms (1,192.61 MB/s)** | 31.31 ms (1,277.74 MB/s) | — | 164 | manual |
+
+*Result:* **Fastest decode** (**+5.5%** vs Rust, **+24.6%** vs C++20), **+7.4% faster encode** than Rust (within **1.3%** of C++20), **3.24× smaller binary** than Rust (**3.00× smaller** than C++20), and **0 `unsafe` blocks**.
 
 ---
 
