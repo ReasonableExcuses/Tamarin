@@ -24,17 +24,17 @@ No `--fast-math` is used for any implementation; Tamarin uses IEEE-754 same-bloc
 
 | Implementation | Binary Size | Build Time | Single-Threaded | Parallel (16 islands) | SLOC | `unsafe` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Tamarin (`-O3 --target-cpu native`)** | **74.5 KB** (`76,288 B`) | **1,453 ms** | **130.51 ms** (130.26–141.55) | **22.06 ms** (21.30–23.70) | 668 | **0 (safe)** |
-| **Clang C++20 (`-O3 -march=native`)** | 195.5 KB (`200,192 B`) | 2,486 ms | **130.34 ms** (124.49–135.37) | 22.32 ms (22.16–22.72) | 362 | manual |
-| **Safe Rust (`-C opt-level=3 -C target-cpu=native`)** | 213.5 KB (`218,624 B`) | 1,545 ms | 130.57 ms (125.43–152.10) | 26.63 ms (25.78–28.50) | 382 | 0 |
-| **Upstream `erincatto/box2d-lite`** | 196.0 KB (`200,704 B`) | 3,464 ms | 346.16 ms (335.60–371.13) | — *(1T only)* | — | manual |
+| **Tamarin (`-O3 --target-cpu native`)** | **77.0 KB** (`78,848 B`) | 893 ms | 143.98 ms (138.68–150.13) | **22.22 ms** (21.53–23.28) | 682 | **0 (safe)** |
+| **Clang C++20 (`-O3 -march=native`)** | 195.5 KB (`200,192 B`) | 1,595 ms | **141.91 ms** (138.12–147.02) | 23.52 ms (22.97–28.42) | 362 | manual |
+| **Safe Rust (`-C opt-level=3 -C target-cpu=native`)** | 213.5 KB (`218,624 B`) | **799 ms** | 146.53 ms (143.72–152.32) | 34.63 ms (34.17–36.85) | 382 | 0 |
+| **Upstream `erincatto/box2d-lite`** | 196.0 KB (`200,704 B`) | 2,380 ms | 239.30 ms (232.44–253.96) | — *(1T only)* | — | manual |
 
 Parity: `contacts=403648` across all 4 (`upstream`/`cpp20`/`rust`: `sum_x=50.909 sum_y=2904.431 sum_rot=0.789`; `tamarin`: `sum_x=50.908 sum_y=2904.431 sum_rot=0.788`).
 
-### Key Takeaways
-- **vs unmodified upstream `erincatto/box2d-lite`:** **2.65× faster** single-threaded, **15.69× faster** parallel, **2.63× smaller** binary, **2.38× faster** compile.
-- **vs tuned Clang C++20:** Tied single-threaded (`130.51 ms` vs `130.34 ms`), **1.2% faster** parallel (`22.06 ms` vs `22.32 ms`), **2.62× smaller** binary, **1.71× faster** compile, **0 `unsafe`**.
-- **vs tuned safe Rust:** Tied single-threaded (`130.51 ms` vs `130.57 ms`), **1.21× faster** parallel (`22.06 ms` vs `26.63 ms`), **2.87× smaller** binary, **1.06× faster** compile, **0 `unsafe`**.
+### Key Takeaways (Compiler-Enforced Zero-`unsafe`, `std.collections.vec` Storage)
+- **vs unmodified upstream `erincatto/box2d-lite`:** **1.66× faster** single-threaded, **10.77× faster** parallel, **2.55× smaller** binary, **2.67× faster** compile.
+- **vs tuned Clang C++20:** Within **1.4%** single-threaded (`143.98 ms` vs `141.91 ms`), **5.8% faster** parallel (`22.22 ms` vs `23.52 ms`), **2.54× smaller** binary, **1.79× faster** compile, **genuinely 0 `unsafe`**.
+- **vs tuned safe Rust:** Beats safe Rust single-threaded (`143.98 ms` vs `146.53 ms`), **1.56× faster** parallel (`22.22 ms` vs `34.63 ms`), **2.77× smaller** binary, **genuinely 0 `unsafe`**.
 
 ## Run
 

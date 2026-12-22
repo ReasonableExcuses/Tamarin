@@ -27,13 +27,13 @@ Real-time interactive 2D physics sandbox built with **Raylib 5.5**, **zero `unsa
 
 | Threads | 4,000 bodies (`solve_ms`/frame) | 8,000 bodies (`solve_ms`/frame) |
 | :---: | :---: | :---: |
-| `1` | `2.372 ms` | `4.997 ms` |
-| `2` | `1.349 ms` (1.76×) | `2.644 ms` (1.89×) |
-| `4` | `0.807 ms` (2.94×) | `1.370 ms` (3.65×) |
-| `8` | **`0.558 ms`** (4.25×) | `0.765 ms` (6.53×) |
-| `16` | `0.807 ms` (2.94×) | **`0.626 ms`** (7.98×) |
+| `1` | `2.012 ms` (`245.22 ms` total) | `4.652 ms` (`565.77 ms` total) |
+| `2` | `1.193 ms` (1.69×) | `2.921 ms` (1.59×) |
+| `4` | `0.644 ms` (3.12×) | `1.517 ms` (3.07×) |
+| `8` | `0.363 ms` (5.54×) | `0.813 ms` (5.72×) |
+| `16` | **`0.250 ms`** (8.05×, `36.95 ms` total) | **`0.500 ms`** (9.30×, `71.29 ms` total) |
 
-Determinism verified across all thread counts (`4K`: `contacts=7647 checks=162354`; `8K`: `contacts=18795 checks=535214`; `finite_ok=1`; `676 KB` pre-allocated SoA arena, zero per-frame heap allocations).
+Determinism verified across all thread counts (`4K`: `contacts=7647 checks=162354`; `8K`: `contacts=18795 checks=535214`; `finite_ok=1`; `676 KB` pre-allocated SoA arena via `std.collections.vec::Vec`, zero `unsafe`, zero per-frame heap allocations).
 
 ## Build & Run
 
