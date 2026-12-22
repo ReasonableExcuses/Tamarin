@@ -936,6 +936,12 @@ int main() { return add(20, 22); }
             ok = (r_chk_before.returncode == 1) and (r_write.returncode == 0) and (r_chk_after.returncode == 0)
             self.record(suite_name, "tamarin fmt (--check / -w / idempotent)", ok, f"before={r_chk_before.returncode}, write={r_write.returncode}, after={r_chk_after.returncode}")
 
+        # 5. Zero-unsafe flagship regression guard
+        zero_unsafe_script = REPO_ROOT / "scripts" / "check_zero_unsafe.py"
+        if zero_unsafe_script.exists():
+            res = run_cmd([sys.executable, str(zero_unsafe_script)])
+            self.record(suite_name, "Zero-Unsafe Flagship Guard", res.returncode == 0, res.stdout.strip() or res.stderr.strip())
+
     # -------------------------------------------------------------------------
     # Final Scorecard
     # -------------------------------------------------------------------------

@@ -30,8 +30,10 @@ public struct BitSet {
     void init(int numBits) {
         int nw = 1;
         if (numBits > 0) {
-            nw = (numBits + 63) / 64;
+            // Overflow-safe ceil(numBits / 64).
+            nw = (numBits - 1) / 64 + 1;
         }
+        // SAFETY: nw >= 1; all words are zero-initialized before returning.
         unsafe {
             this.words = __builtin_alloc<u64>(nw);
             for (int i = 0; i < nw; ++i) {
@@ -72,13 +74,19 @@ public struct BitSet {
     }
 
     void ensure_word(int wIdx) {
-        if (wIdx < this.numWords) {
+        if (wIdx < 0 || wIdx < this.numWords) {
             return;
         }
-        int newWords = this.numWords > 0 ? this.numWords * 2 : 1;
+        // Guard against signed int overflow when doubling past 2^30 words.
+        int newWords = this.numWords > 0 ? this.numWords : 1;
         while (newWords <= wIdx) {
+            if (newWords > 536870912) {
+                newWords = wIdx + 1;
+                break;
+            }
             newWords = newWords * 2;
         }
+        // SAFETY: newWords > wIdx >= this.numWords; copies existing words and zeroes the tail.
         unsafe {
             u64 buf[] = __builtin_alloc<u64>(newWords);
             for (int i = 0; i < this.numWords; ++i) {

@@ -64,6 +64,11 @@ public struct Deque<T> {
     }
 
     void grow() {
+        if (this.capacity >= 1073741824) {
+            // Exceeds max supported ring capacity; trap instead of silently aliasing.
+            T unused = this.buffer[-1];
+            return;
+        }
         int newCap = 8;
         if (this.capacity > 0) {
             if (this.capacity > 536870912) {
@@ -72,6 +77,7 @@ public struct Deque<T> {
                 newCap = this.capacity * 2;
             }
         }
+        // SAFETY: newCap > this.length and capacity is a power of two; mask wraps cleanly.
         unsafe {
             T newBuf[] = __builtin_alloc<T>(newCap);
             int mask = this.capacity - 1;

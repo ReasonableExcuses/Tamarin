@@ -56,6 +56,10 @@ public struct BinaryHeap<T> {
     }
 
     void grow() {
+        if (this.capacity >= 1073741824) {
+            T unused = this.buffer[-1];
+            return;
+        }
         int newCap = 8;
         if (this.capacity > 0) {
             if (this.capacity > 536870912) {
@@ -64,6 +68,7 @@ public struct BinaryHeap<T> {
                 newCap = this.capacity * 2;
             }
         }
+        // SAFETY: newCap > this.length; copies live prefix [0, this.length) before freeing old buffer.
         unsafe {
             T newBuf[] = __builtin_alloc<T>(newCap);
             for (int i = 0; i < this.length; ++i) {
@@ -214,6 +219,10 @@ public struct MaxHeap<T> {
     }
 
     void grow() {
+        if (this.capacity >= 1073741824) {
+            T unused = this.buffer[-1];
+            return;
+        }
         int newCap = 8;
         if (this.capacity > 0) {
             if (this.capacity > 536870912) {
@@ -222,6 +231,7 @@ public struct MaxHeap<T> {
                 newCap = this.capacity * 2;
             }
         }
+        // SAFETY: newCap > this.length; copies live prefix [0, this.length) before freeing old buffer.
         unsafe {
             T newBuf[] = __builtin_alloc<T>(newCap);
             for (int i = 0; i < this.length; ++i) {

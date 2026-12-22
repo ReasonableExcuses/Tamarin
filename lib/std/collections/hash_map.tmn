@@ -25,6 +25,7 @@ public struct HashMap<K, V> {
         while (cap < minCap) {
             cap = cap * 2;
         }
+        // SAFETY: cap is a power of two in [16, 2^30]; ctrl includes 16 mirrored tail bytes.
         unsafe {
             if (this.capacity > 0) {
                 __builtin_free(this.ctrl);
@@ -143,6 +144,7 @@ public struct HashMap<K, V> {
         V oldVals[] = this.values;
         int oldCap = this.capacity;
 
+        // SAFETY: newCap is a power of two in [16, 2^30]; all old entries re-inserted before free.
         unsafe {
             char newCtrl[] = __builtin_alloc<char>(newCap + 16);
             for (int i = 0; i < newCap + 16; ++i) {

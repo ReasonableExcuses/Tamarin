@@ -58,8 +58,13 @@ public struct String {
 
     void init_from(const char text[]) {
         int slen = (int)len(text);
+        if (slen < 0 || slen > 1073741815) {
+            char unused = text[-1];
+            return;
+        }
         int cap = slen + 8;
         if (cap < 16) { cap = 16; }
+        // SAFETY: 0 <= slen <= 1073741815, so cap cannot overflow; memcpy copies exact slen bytes.
         unsafe {
             char newBuf[] = __builtin_alloc<char>(cap);
             if (slen > 0) {
@@ -98,9 +103,15 @@ public struct String {
             }
             return;
         }
-        if (this.len + slen + 1 > this.capacity) {
-            int newCap = (this.len + slen + 1) * 2;
+        if (slen > 1073741823 - this.len) {
+            char unused = text[-1];
+            return;
+        }
+        int needed = this.len + slen + 1;
+        if (needed > this.capacity) {
+            int newCap = needed > 536870912 ? 1073741824 : needed * 2;
             if (newCap < 16) { newCap = 16; }
+            // SAFETY: newCap >= this.len + slen + 1; copies old prefix and appended text in bounds.
             unsafe {
                 char newBuf[] = __builtin_alloc<char>(newCap);
                 if (this.len > 0 && this.capacity > 0) {

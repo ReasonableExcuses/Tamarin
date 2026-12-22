@@ -129,8 +129,11 @@ public:
         this.capacity = realCap;
         this.closed = 0;
         this.mask = (long)(realCap - 1);
+        // SAFETY: realCap is a power of two in [2, 2^30]; zero buffer so recv() on a closed
+        // empty channel never observes uninitialized bytes.
         unsafe {
             this.buffer = __builtin_alloc<T>(realCap);
+            __builtin_memset<T>(this.buffer, 0, 0, realCap);
             this.sequence = __builtin_alloc<long>(realCap);
             for (int i = 0; i < realCap; i++) {
                 __builtin_set_unchecked<long>(this.sequence, i, (long)i);
@@ -146,9 +149,12 @@ public:
 
     void release() {
         if (this.capacity > 0) {
+            // SAFETY: capacity > 0 guarantees both slices are live heap allocations owned by this channel.
             unsafe {
                 __builtin_free(this.buffer);
                 __builtin_free(this.sequence);
+                this.buffer = __builtin_alloc<T>(0);
+                this.sequence = __builtin_alloc<long>(0);
             }
             this.capacity = 0;
             this.closed = 1;

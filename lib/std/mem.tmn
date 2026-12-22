@@ -1,6 +1,6 @@
 // std.mem - Heap allocation, raw memory ops, and unchecked slice accessors.
 
-// Allocates count uninitialized elements; caller owns the returned slice and must call free().
+// SAFETY: Raw allocation returns uninitialized storage; caller owns and must free once.
 unsafe public T[] alloc<T>(int count) {
     return __builtin_alloc<T>(count);
 }

@@ -18,6 +18,9 @@ public struct BTreeMap<K, V> {
 
     void init_with_node_cap(int cap) {
         if (cap < 4) { cap = 4; }
+        // Clamp so cap * 16 cannot overflow signed 32-bit int.
+        if (cap > 67108864) { cap = 67108864; }
+        // SAFETY: cap is in [4, 2^26]; root node 0 metadata is initialized immediately.
         unsafe {
             this.keys = __builtin_alloc<K>(cap * 15);
             this.vals = __builtin_alloc<V>(cap * 15);
@@ -87,7 +90,13 @@ public struct BTreeMap<K, V> {
     }
 
     void grow_nodes() {
+        if (this.nodeCap >= 67108864) {
+            int unused = this.keyCount[-1];
+            return;
+        }
         int newCap = this.nodeCap > 0 ? this.nodeCap * 2 : 8;
+        if (newCap > 67108864) { newCap = 67108864; }
+        // SAFETY: newCap > this.nodeCount and <= 2^26, so newCap * 16 cannot overflow.
         unsafe {
             K newKeys[] = __builtin_alloc<K>(newCap * 15);
             V newVals[] = __builtin_alloc<V>(newCap * 15);

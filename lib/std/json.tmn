@@ -106,11 +106,18 @@ public struct JsonDocument {
     }
 
     void reserve_decoded(int extra) {
+        if (extra <= 0) { return; }
+        if (extra > 1073741824 - this.decoded_len) {
+            // Overflow guard: trap instead of wrapping signed int length.
+            this.decoded_buf[-1] = 0;
+            return;
+        }
         int needed = this.decoded_len + extra;
         if (needed > this.decoded_cap) {
-            int newCap = this.decoded_cap * 2;
+            int newCap = this.decoded_cap > 536870912 ? 1073741824 : this.decoded_cap * 2;
             if (newCap < 64) { newCap = 64; }
             if (newCap < needed) { newCap = needed; }
+            // SAFETY: newCap >= needed > this.decoded_cap; buffer stays owned by JsonDocument.
             if (this.decoded_cap <= 0) {
                 unsafe { this.decoded_buf = __builtin_alloc<char>(newCap); }
             } else {
@@ -164,7 +171,7 @@ public struct JsonDocument {
 
     int alloc_node() {
         if (this.node_count >= this.node_capacity) {
-            int newCap = this.node_capacity * 2;
+            int newCap = this.node_capacity > 536870912 ? 1073741824 : this.node_capacity * 2;
             if (newCap < 32) { newCap = 32; }
             this.reserve(newCap);
         }

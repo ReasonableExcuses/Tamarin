@@ -26,6 +26,7 @@ public struct Vec<T> {
         if (capInit < 2) { capInit = 2; }
         this.capacity = capInit;
         this.length = n;
+        // SAFETY: n >= 0 and capInit >= max(n, 2); initializes every element in [0, n).
         unsafe {
             this.buffer = __builtin_alloc<T>(capInit);
             for (int i = 0; i < n; ++i) {
@@ -75,6 +76,10 @@ public struct Vec<T> {
 
     void push(T val) {
         if (this.length >= this.capacity) {
+            if (this.capacity >= 2147483647) {
+                T unused = this.buffer[-1];
+                return;
+            }
             int newCap = 4;
             if (this.capacity > 0) {
                 if (this.capacity > 1073741823) {
@@ -171,6 +176,7 @@ public struct Vec<T> {
 
     void release() {
         if (this.capacity > 0) {
+            // SAFETY: capacity > 0 guarantees buffer is a live owned heap allocation.
             unsafe {
                 __builtin_free(this.buffer);
                 this.buffer = __builtin_alloc<T>(0);

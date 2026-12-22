@@ -109,7 +109,7 @@ public:
         }
         modeBuf[mLen] = 0u8;
 
-        // Use a stack buffer for typical paths (<512 bytes) and fall back to heap up to 64 KiB.
+        // pLen is clamped to [1, 65536] above; heapPath is freed immediately after fopen().
         if (pLen < 512) {
             u8 pathBuf[512];
             for (int i = 0; i < pLen; ++i) {
@@ -118,6 +118,7 @@ public:
             pathBuf[pLen] = 0u8;
             this.fp = fopen((*const u8)&pathBuf[0], (*const u8)&modeBuf[0]);
         } else {
+            // SAFETY: 512 <= pLen <= 65536, so pLen + 1 cannot overflow and heapPath does not escape.
             unsafe {
                 u8 heapPath[] = __builtin_alloc<u8>(pLen + 1);
                 for (int i = 0; i < pLen; ++i) {
