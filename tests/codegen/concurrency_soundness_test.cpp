@@ -757,7 +757,9 @@ TAMARIN_TEST(RuntimeConcurrency, AsyncTaskAlignmentAndLargeBuffers) {
     // Inline buffer (<= 128 bytes) must be 64-byte aligned
     {
         uint64_t magic = 0x123456789ABCDEF0ULL;
-        void* h = tamarin_async_task_create(asyncAlignCheckWorker, &magic, 64, 64);
+        uint8_t inlineCtx[64] = {};
+        std::memcpy(inlineCtx, &magic, sizeof(magic));
+        void* h = tamarin_async_task_create(asyncAlignCheckWorker, inlineCtx, 64, 64);
         EXPECT_TRUE(h != nullptr);
         void* resPtr = tamarin_async_task_await(h);
         EXPECT_TRUE(resPtr != nullptr);
