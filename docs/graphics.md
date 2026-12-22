@@ -365,3 +365,12 @@ Evaluated on AMD Ryzen 7 7840HS (8 physical cores, 16 threads, 16 GB DDR5, Windo
 - **Math Flags Parity:** Emits `-fno-math-errno -fno-trapping-math` on release builds, allowing loop and SLP vectorizers to optimize mathematical loops while strictly adhering to IEEE-754 precision.
 - **Direct Hardware Intrinsics:** Calls to `sqrt`/`sqrtf` lower to native `@llvm.sqrt.f32/@llvm.sqrt.f64` hardware instructions (`vsqrtss`/`vsqrtsd`) with `nounwind willreturn memory(none)`.
 - **Zero-Allocation Stack Scheduling:** Parallel loop frames are stack-allocated with atomic fetch-and-add task queues, eliminating runtime heap allocations during multithreaded dispatch.
+
+### 7.3 Interactive 2D Physics Sandbox (`examples/physics_sandbox/`)
+
+A standalone Raylib 5.5 showcase combining flat SoA memory management (`676 KB` single pre-allocated pool for up to `8,192` bodies, zero per-frame allocations), a counting-sort spatial grid, and a double-buffered `parallel for` solver with live adjustable thread counts (`tamarin_concurrency_set_num_threads`). Includes draggable heavy bumpers and spring-tethered bodies, rotating OBB spinners, contact/normal/grid/velocity overlays, a rolling 120-frame sparkline, and 3 scenes (`Cascade`, `Dam`, `Orbital`).
+
+```bash
+cd examples/physics_sandbox
+troop run --release
+```

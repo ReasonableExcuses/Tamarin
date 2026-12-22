@@ -67,6 +67,7 @@ parallel for (int i = 0; i < N; i++) {
 ```
 - Non-injective writes (`arr[i & 3]`, `arr[i / 2]`), scatter writes (`arr[idx[i]] = i`), unsynchronized outer mutations, and helper-aliased mutations inside `parallel for` are rejected at compile time.
 - Shared synchronization primitives live in `std.sync`: `Atomic<T>`, `SpinLock`, and lock-free bounded MPMC `Channel<T>`.
+- Active worker threads for `parallel for` can be queried and tuned at runtime via `tamarin_concurrency_get_num_threads()`, `tamarin_concurrency_get_max_threads()`, and `tamarin_concurrency_set_num_threads(n)` (clamped to `[1, max]` without respawning OS threads; `1` executes inline on the calling thread).
 
 ---
 

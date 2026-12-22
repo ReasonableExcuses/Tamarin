@@ -325,7 +325,7 @@ The Tamarin test suite validates syntax, type soundness, lifetime verification, 
 - [Memory Safety & Concurrency](docs/memory-and-concurrency.md): Provenance sets, active borrows, destructive moves, affine loop injectivity, and regions.
 - [Compiler Architecture](docs/compiler-architecture.md): Frontend, TIR intermediate representation, optimization passes, LLVM lowering, and Troop internals.
 - [C ABI Interoperability](docs/c-abi-interop.md): `@c_layout`, `@export`, header generation (`--emit-header`), and `tamarin-bindgen` foreign function bindings.
-- [Graphics & Native Ecosystem](docs/graphics.md): Raylib 5.5, SDL3 platform, modern multi-backend `SDL_GPU`, and Troop project templates.
+- [Graphics & Native Ecosystem](docs/graphics.md): Raylib 5.5, SDL3 platform, modern multi-backend `SDL_GPU`, Troop project templates, and the interactive [2D Physics Sandbox](examples/physics_sandbox/) (up to `8,192` bodies, collision visualization, live thread scaling).
 - [Language Server Protocol (`tamarin-lsp`)](docs/lsp.md): VS Code extension, Neovim, Helix configuration, and real-time editor intelligence.
 - [Technical Roadmap](docs/roadmap.md): Version milestones from v0.16.0 to v1.0.0 GA (and deferred v2.0 self-hosting).
 
