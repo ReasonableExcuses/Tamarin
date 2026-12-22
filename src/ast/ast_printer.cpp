@@ -270,6 +270,7 @@ void ASTPrinter::printDecl(const Decl& decl, int indent) {
             if (fn.isExtern) os_ << " extern(\"" << fn.linkage << "\")";
             if (fn.isExported) os_ << " @export";
             if (fn.isAsync) os_ << " async";
+            if (fn.isUnsafe) os_ << " unsafe";
             if (fn.isNoInline) os_ << " @noinline";
             if (fn.isAlwaysInline) os_ << " @inline";
             os_ << ": ";
@@ -520,7 +521,7 @@ void ASTPrinter::printStmt(const Stmt& stmt, int indent) {
     switch (stmt.kind) {
         case StmtKind::Block: {
             auto& b = static_cast<const BlockStmt&>(stmt);
-            os_ << "Block\n";
+            os_ << (b.isUnsafe ? "UnsafeBlock\n" : "Block\n");
             for (const auto& s : b.stmts) {
                 if (s) printStmt(*s, indent + 1);
             }

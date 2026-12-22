@@ -1,6 +1,7 @@
 // Real-time 2D physics sandbox using Raylib 5.5, flat SoA buffers, counting-sort
 // spatial grid, and race-free double-buffered parallel for collision solving.
 import raylib as rl;
+import std.collections.vec as vec;
 import std.env as env;
 import std.io as io;
 import std.math as math;
@@ -367,28 +368,28 @@ static void build_spatial_grid(
     int bodyCell[], int gridBodies[]
 ) {
     for (int c = 0; c < NUM_CELLS; ++c) {
-        __builtin_set_unchecked<int>(cellCount, c, 0);
+        cellCount[c] = 0;
     }
     for (int i = 0; i < count; ++i) {
-        float lx = __builtin_get_unchecked<float>(px, i) - ARENA_X;
-        float ly = __builtin_get_unchecked<float>(py, i) - ARENA_Y;
+        float lx = px[i] - ARENA_X;
+        float ly = py[i] - ARENA_Y;
         int gx = clampi((int)(lx / CELL_SIZE), 0, GRID_W - 1);
         int gy = clampi((int)(ly / CELL_SIZE), 0, GRID_H - 1);
         int c = gy * GRID_W + gx;
-        __builtin_set_unchecked<int>(bodyCell, i, c);
-        __builtin_set_unchecked<int>(cellCount, c, __builtin_get_unchecked<int>(cellCount, c) + 1);
+        bodyCell[i] = c;
+        cellCount[c] = cellCount[c] + 1;
     }
     int running = 0;
     for (int c = 0; c < NUM_CELLS; ++c) {
-        __builtin_set_unchecked<int>(cellOffset, c, running);
-        __builtin_set_unchecked<int>(cellCursor, c, running);
-        running = running + __builtin_get_unchecked<int>(cellCount, c);
+        cellOffset[c] = running;
+        cellCursor[c] = running;
+        running = running + cellCount[c];
     }
     for (int i = 0; i < count; ++i) {
-        int c = __builtin_get_unchecked<int>(bodyCell, i);
-        int dst = __builtin_get_unchecked<int>(cellCursor, c);
-        __builtin_set_unchecked<int>(gridBodies, dst, i);
-        __builtin_set_unchecked<int>(cellCursor, c, dst + 1);
+        int c = bodyCell[i];
+        int dst = cellCursor[c];
+        gridBodies[dst] = i;
+        cellCursor[c] = dst + 1;
     }
 }
 
@@ -815,31 +816,57 @@ int main() {
     }
 
     // Single pre-allocated SoA arena (~740 KB at 8,192 capacity; zero per-frame mallocs).
-    float pxA[] = __builtin_alloc<float>(MAX_BODIES);
-    float pyA[] = __builtin_alloc<float>(MAX_BODIES);
-    float vxA[] = __builtin_alloc<float>(MAX_BODIES);
-    float vyA[] = __builtin_alloc<float>(MAX_BODIES);
-    float pxB[] = __builtin_alloc<float>(MAX_BODIES);
-    float pyB[] = __builtin_alloc<float>(MAX_BODIES);
-    float vxB[] = __builtin_alloc<float>(MAX_BODIES);
-    float vyB[] = __builtin_alloc<float>(MAX_BODIES);
-    float rad[] = __builtin_alloc<float>(MAX_BODIES);
-    float invM[] = __builtin_alloc<float>(MAX_BODIES);
-    int matId[] = __builtin_alloc<int>(MAX_BODIES);
+    vec::Vec<float> pxAVec; pxAVec.init_filled(MAX_BODIES, 0.0f);
+    vec::Vec<float> pyAVec; pyAVec.init_filled(MAX_BODIES, 0.0f);
+    vec::Vec<float> vxAVec; vxAVec.init_filled(MAX_BODIES, 0.0f);
+    vec::Vec<float> vyAVec; vyAVec.init_filled(MAX_BODIES, 0.0f);
+    vec::Vec<float> pxBVec; pxBVec.init_filled(MAX_BODIES, 0.0f);
+    vec::Vec<float> pyBVec; pyBVec.init_filled(MAX_BODIES, 0.0f);
+    vec::Vec<float> vxBVec; vxBVec.init_filled(MAX_BODIES, 0.0f);
+    vec::Vec<float> vyBVec; vyBVec.init_filled(MAX_BODIES, 0.0f);
+    vec::Vec<float> radVec; radVec.init_filled(MAX_BODIES, 0.0f);
+    vec::Vec<float> invMVec; invMVec.init_filled(MAX_BODIES, 0.0f);
+    vec::Vec<int> matIdVec; matIdVec.init_filled(MAX_BODIES, 0);
 
-    int cValid[] = __builtin_alloc<int>(MAX_BODIES);
-    float cX[] = __builtin_alloc<float>(MAX_BODIES);
-    float cY[] = __builtin_alloc<float>(MAX_BODIES);
-    float cNX[] = __builtin_alloc<float>(MAX_BODIES);
-    float cNY[] = __builtin_alloc<float>(MAX_BODIES);
-    int cContacts[] = __builtin_alloc<int>(MAX_BODIES);
-    int cChecks[] = __builtin_alloc<int>(MAX_BODIES);
+    vec::Vec<int> cValidVec; cValidVec.init_filled(MAX_BODIES, 0);
+    vec::Vec<float> cXVec; cXVec.init_filled(MAX_BODIES, 0.0f);
+    vec::Vec<float> cYVec; cYVec.init_filled(MAX_BODIES, 0.0f);
+    vec::Vec<float> cNXVec; cNXVec.init_filled(MAX_BODIES, 0.0f);
+    vec::Vec<float> cNYVec; cNYVec.init_filled(MAX_BODIES, 0.0f);
+    vec::Vec<int> cContactsVec; cContactsVec.init_filled(MAX_BODIES, 0);
+    vec::Vec<int> cChecksVec; cChecksVec.init_filled(MAX_BODIES, 0);
 
-    int bodyCell[] = __builtin_alloc<int>(MAX_BODIES);
-    int gridBodies[] = __builtin_alloc<int>(MAX_BODIES);
-    int cellCount[] = __builtin_alloc<int>(NUM_CELLS);
-    int cellOffset[] = __builtin_alloc<int>(NUM_CELLS);
-    int cellCursor[] = __builtin_alloc<int>(NUM_CELLS);
+    vec::Vec<int> bodyCellVec; bodyCellVec.init_filled(MAX_BODIES, 0);
+    vec::Vec<int> gridBodiesVec; gridBodiesVec.init_filled(MAX_BODIES, 0);
+    vec::Vec<int> cellCountVec; cellCountVec.init_filled(NUM_CELLS, 0);
+    vec::Vec<int> cellOffsetVec; cellOffsetVec.init_filled(NUM_CELLS, 0);
+    vec::Vec<int> cellCursorVec; cellCursorVec.init_filled(NUM_CELLS, 0);
+
+    float pxA[] = pxAVec.as_slice();
+    float pyA[] = pyAVec.as_slice();
+    float vxA[] = vxAVec.as_slice();
+    float vyA[] = vyAVec.as_slice();
+    float pxB[] = pxBVec.as_slice();
+    float pyB[] = pyBVec.as_slice();
+    float vxB[] = vxBVec.as_slice();
+    float vyB[] = vyBVec.as_slice();
+    float rad[] = radVec.as_slice();
+    float invM[] = invMVec.as_slice();
+    int matId[] = matIdVec.as_slice();
+
+    int cValid[] = cValidVec.as_slice();
+    float cX[] = cXVec.as_slice();
+    float cY[] = cYVec.as_slice();
+    float cNX[] = cNXVec.as_slice();
+    float cNY[] = cNYVec.as_slice();
+    int cContacts[] = cContactsVec.as_slice();
+    int cChecks[] = cChecksVec.as_slice();
+
+    int bodyCell[] = bodyCellVec.as_slice();
+    int gridBodies[] = gridBodiesVec.as_slice();
+    int cellCount[] = cellCountVec.as_slice();
+    int cellOffset[] = cellOffsetVec.as_slice();
+    int cellCursor[] = cellCursorVec.as_slice();
 
     float frameHist[120];
     for (int i = 0; i < HIST_LEN; ++i) frameHist[i] = 16.0f;
@@ -939,13 +966,6 @@ int main() {
         io::print(" finite_ok="); io::printInt(finiteOk);
         io::printNewline();
 
-        __builtin_free(pxA); __builtin_free(pyA); __builtin_free(vxA); __builtin_free(vyA);
-        __builtin_free(pxB); __builtin_free(pyB); __builtin_free(vxB); __builtin_free(vyB);
-        __builtin_free(rad); __builtin_free(invM); __builtin_free(matId);
-        __builtin_free(cValid); __builtin_free(cX); __builtin_free(cY); __builtin_free(cNX); __builtin_free(cNY);
-        __builtin_free(cContacts); __builtin_free(cChecks);
-        __builtin_free(bodyCell); __builtin_free(gridBodies);
-        __builtin_free(cellCount); __builtin_free(cellOffset); __builtin_free(cellCursor);
         return finiteOk == 1 ? 0 : 1;
     }
 
@@ -1514,12 +1534,5 @@ int main() {
         io::printNewline();
     }
 
-    __builtin_free(pxA); __builtin_free(pyA); __builtin_free(vxA); __builtin_free(vyA);
-    __builtin_free(pxB); __builtin_free(pyB); __builtin_free(vxB); __builtin_free(vyB);
-    __builtin_free(rad); __builtin_free(invM); __builtin_free(matId);
-    __builtin_free(cValid); __builtin_free(cX); __builtin_free(cY); __builtin_free(cNX); __builtin_free(cNY);
-    __builtin_free(cContacts); __builtin_free(cChecks);
-    __builtin_free(bodyCell); __builtin_free(gridBodies);
-    __builtin_free(cellCount); __builtin_free(cellOffset); __builtin_free(cellCursor);
     return 0;
 }

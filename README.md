@@ -243,15 +243,15 @@ Evaluated on `benchmarks/projects/tamarinjq/` parsing and querying a 500-record 
 
 ### Flagship CLI Rewrite (`tamarin-grep` vs Clang C++20 vs Safe Rust)
 
-Evaluated on `benchmarks/projects/tamarin_grep/` (`rg`-lite Boyer-Moore-Horspool recursive searcher, zero `unsafe` blocks, Windows AMD64, 5 runs, warm cache, strictly apples-to-apples with exact parity):
+Evaluated on `benchmarks/projects/tamarin_grep/` (`rg`-lite Boyer-Moore-Horspool recursive searcher, compiler-enforced zero `unsafe` blocks, Windows AMD64, 5 runs, warm cache, strictly apples-to-apples with exact parity):
 
-| Implementation | Binary Size | Compile Time | `src` (`isReference`, 10×) | `src` (`-i provenance`, 5×) | `.` repo (497 files, 5×) | `unsafe` |
+| Implementation | Binary Size | Compile Time | `src` (`isReference`, 10×) | `src` (`-i provenance`, 5×) | `.` repo (531 files, 5×) | `unsafe` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Tamarin (`-O3 -I lib`)** | **80.5 KB** | **949 ms** | 670.83 MB/s (`25.74 ms`) | **651.31 MB/s** (`13.26 ms`) | **192.86 MB/s** (`219.48 ms`) | **0 (safe)** |
-| **Clang C++20 (`-O3 -march=native`)** | 316.0 KB | 1,382 ms | **684.96 MB/s** (`25.21 ms`) | 642.79 MB/s (`13.43 ms`) | 183.28 MB/s (`230.95 ms`) | manual |
-| **Rust (`-C opt-level=3 -C target-cpu=native`)** | 196.0 KB | 380 ms | 513.20 MB/s (`33.65 ms`) | 508.19 MB/s (`16.99 ms`) | 141.54 MB/s (`299.05 ms`) | 0 |
+| **Tamarin (`-O3 -I lib`)** | **82.5 KB** | 1,405 ms | **380.90 MB/s** (`46.43 ms`) | 369.72 MB/s (`23.92 ms`) | **109.67 MB/s** (`398.35 ms`) | **0 (safe)** |
+| **Clang C++20 (`-O3 -march=native`)** | 316.0 KB | 2,321 ms | 373.52 MB/s (`47.35 ms`) | **372.18 MB/s** (`23.76 ms`) | 106.78 MB/s (`409.14 ms`) | manual |
+| **Rust (`-C opt-level=3 -C target-cpu=native`)** | 196.0 KB | **818 ms** | 304.84 MB/s (`58.01 ms`) | 292.66 MB/s (`30.21 ms`) | 83.77 MB/s (`521.51 ms`) | 0 |
 
-*Result:* Beats **Clang C++20** on **2/3 workloads** (**+1.3%** on `-i provenance`, **+5.2%** on `.` 497 files; within **2.1%** on `src`), beats **safe Rust** on **all 3 workloads** (**+28.2% to +36.3%**), produces a **2.43× smaller binary** than Rust (**3.93× smaller** than C++20), and compiles **31% faster** than C++20 with **0 `unsafe` blocks**.
+*Result:* Beats **Clang C++20** on **2/3 workloads** (`src` & `.` 531 files; within **0.7%** on `-i provenance`), beats **safe Rust** on **all 3 workloads** (**+25.0% to +30.9%**), produces a **2.38× smaller binary** than Rust (**3.83× smaller** than C++20), and compiles **39% faster** than C++20 with **genuinely 0 `unsafe` blocks** (enforced by compiler).
 
 ### Flagship SIMD + Parallel Physics / ECS (`tamarin_ecs_physics`)
 
@@ -271,11 +271,11 @@ Evaluated on `benchmarks/projects/tamarin_qoi/` (spec-compliant QOI lossless ima
 
 | Implementation | Binary Size | Compile Time | Encode | Decode | Fuzz | SLOC | `unsafe` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Tamarin (`-O3 -I lib`)** | **49.5 KB** | **636 ms** | 33.97 ms (1,177.62 MB/s) | **25.12 ms (1,592.58 MB/s)** | **1006/1006** | 368 | **0 (safe)** |
-| **Rust (`-C opt-level=3 -C target-cpu=native`)** | 160.5 KB | 268 ms | 36.48 ms (1,096.60 MB/s) | 26.50 ms (1,509.59 MB/s) | — | 192 | 0 |
-| **Clang C++20 (`-O3 -march=native`)** | 148.5 KB | 922 ms | **33.54 ms (1,192.61 MB/s)** | 31.31 ms (1,277.74 MB/s) | — | 164 | manual |
+| **Tamarin (`-O3 -I lib`)** | **49.0 KB** | 835 ms | **40.00 ms (1,000.10 MB/s)** | 39.01 ms (1,025.25 MB/s) | **1006/1006** | 340 | **0 (safe)** |
+| **Clang C++20 (`-O3 -march=native`)** | 148.5 KB | 1,312 ms | 44.14 ms (906.25 MB/s) | 39.90 ms (1,002.59 MB/s) | — | 164 | manual |
+| **Rust (`-C opt-level=3 -C target-cpu=native`)** | 160.5 KB | **781 ms** | 49.61 ms (806.34 MB/s) | **36.07 ms (1,109.04 MB/s)** | — | 192 | 0 |
 
-*Result:* **Fastest decode** (**+5.5%** vs Rust, **+24.6%** vs C++20), **+7.4% faster encode** than Rust (within **1.3%** of C++20), **3.24× smaller binary** than Rust (**3.00× smaller** than C++20), and **0 `unsafe` blocks**.
+*Result:* **Fastest encode** (**+10.4%** vs C++20, **+24.0%** vs Rust), **+2.3% faster decode** than C++20 (within **8%** of Rust), **3.28× smaller binary** than Rust (**3.03× smaller** than C++20), **1.57× faster compile** than C++20, and **genuinely 0 `unsafe` blocks** (enforced by compiler).
 
 ### Flagship Physics Engine Rewrite (`tamarin_box2d`)
 
@@ -283,12 +283,12 @@ Evaluated on `benchmarks/projects/tamarin_box2d/` (faithful zero-`unsafe` MIT **
 
 | Implementation | Binary Size | Compile Time | Single-Threaded | Parallel (16 islands) | SLOC | `unsafe` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Tamarin (`-O3 --target-cpu native`)** | **74.5 KB** | **1,453 ms** | **130.51 ms** | **22.06 ms** | 668 | **0 (safe)** |
-| **Clang C++20 (`-O3 -march=native`)** | 195.5 KB | 2,486 ms | **130.34 ms** | 22.32 ms | 362 | manual |
-| **Safe Rust (`-C opt-level=3 -C target-cpu=native`)** | 213.5 KB | 1,545 ms | 130.57 ms | 26.63 ms | 382 | 0 |
-| **Upstream `erincatto/box2d-lite` (unmodified)** | 196.0 KB | 3,464 ms | 346.16 ms | — *(1T only)* | — | manual |
+| **Tamarin (`-O3 --target-cpu native`)** | **77.0 KB** | 893 ms | 143.98 ms | **22.22 ms** | 682 | **0 (safe)** |
+| **Clang C++20 (`-O3 -march=native`)** | 195.5 KB | 1,595 ms | **141.91 ms** | 23.52 ms | 362 | manual |
+| **Safe Rust (`-C opt-level=3 -C target-cpu=native`)** | 213.5 KB | **799 ms** | 146.53 ms | 34.63 ms | 382 | 0 |
+| **Upstream `erincatto/box2d-lite` (unmodified)** | 196.0 KB | 2,380 ms | 239.30 ms | — *(1T only)* | — | manual |
 
-*Result:* **2.65× faster** (1T) / **15.69× faster** (parallel) than unmodified upstream Box2D-lite; tied with tuned C++20 (1T) and **1.2% faster** parallel; **1.21× faster** parallel than tuned safe Rust; **2.62×–2.87× smaller binary**; **fastest compile**; **0 `unsafe` blocks**.
+*Result:* **1.66× faster** (1T) / **10.77× faster** (parallel) than unmodified upstream Box2D-lite; beats safe Rust (1T & **1.56× faster** parallel); **5.8% faster** parallel than tuned C++20 (within **1.4%** 1T); **2.54×–2.77× smaller binary**; and **genuinely 0 `unsafe` blocks** (enforced by compiler).
 
 ---
 

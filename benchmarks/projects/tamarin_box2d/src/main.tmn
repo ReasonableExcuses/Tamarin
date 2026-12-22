@@ -1,5 +1,6 @@
 // tamarin_box2d: Box2D-lite rigid-body 2D physics (OBB SAT, Sutherland-Hodgman
 // edge clipping, warm-started Sequential Impulse solver with Coulomb friction).
+import std.collections.vec as vec;
 import std.io as io;
 import std.env as env;
 import std.time as tm;
@@ -388,6 +389,18 @@ static int hash_pair(int key) {
     return (int)((h ^ (h >> 16u32)) & (u32)HASH_MASK);
 }
 
+static Body make_empty_body() {
+    Body b;
+    b.px = 0.0f; b.py = 0.0f; b.rot = 0.0f;
+    b.vx = 0.0f; b.vy = 0.0f; b.omega = 0.0f;
+    b.fx = 0.0f; b.fy = 0.0f; b.torque = 0.0f;
+    b.wx = 0.0f; b.wy = 0.0f;
+    b.friction = 0.0f;
+    b.mass = 0.0f; b.invMass = 0.0f;
+    b.inertia = 0.0f; b.invI = 0.0f;
+    return b;
+}
+
 static void init_island(Body bodies[], int baseOff) {
     Body g;
     g.px = 0.0f; g.py = -10.0f; g.rot = 0.0f;
@@ -397,7 +410,7 @@ static void init_island(Body bodies[], int baseOff) {
     g.friction = 0.2f;
     g.mass = 0.0f; g.invMass = 0.0f;
     g.inertia = 0.0f; g.invI = 0.0f;
-    __builtin_set_unchecked<Body>(bodies, baseOff, g);
+    bodies[baseOff] = g;
 
     // 10-row pyramid (55 dynamic boxes).
     int idx = 1;
@@ -416,7 +429,7 @@ static void init_island(Body bodies[], int baseOff) {
             b.mass = 1.0f; b.invMass = 1.0f;
             float iner = (1.0f * (1.0f + 1.0f)) / 12.0f;
             b.inertia = iner; b.invI = 1.0f / iner;
-            __builtin_set_unchecked<Body>(bodies, baseOff + idx, b);
+            bodies[baseOff + idx] = b;
             idx = idx + 1;
             y = y + 0.0f;
             x = x + 1.125f;
@@ -557,14 +570,14 @@ static long step_island(
 
     // Clear current frame arbiter hash table.
     for (int i = 0; i < HASH_SIZE; ++i) {
-        __builtin_set_unchecked<int>(curHash, hBase + i, -1);
+        curHash[hBase + i] = -1;
     }
 
     // Precompute body rotations once per step.
     float cosR[56];
     float sinR[56];
     for (int i = 0; i < MAX_BODIES; ++i) {
-        Body b = __builtin_get_unchecked<Body>(allBodies, bBase + i);
+        Body b = allBodies[bBase + i];
         cosR[i] = (float)math::cos((double)b.rot);
         sinR[i] = (float)math::sin((double)b.rot);
     }
@@ -573,11 +586,11 @@ static long step_island(
     int curCount = 0;
     long contactSum = 0L;
     for (int i = 0; i < MAX_BODIES; ++i) {
-        Body bi = __builtin_get_unchecked<Body>(allBodies, bBase + i);
+        Body bi = allBodies[bBase + i];
         float cA = cosR[i];
         float sA = sinR[i];
         for (int j = i + 1; j < MAX_BODIES; ++j) {
-            Body bj = __builtin_get_unchecked<Body>(allBodies, bBase + j);
+            Body bj = allBodies[bBase + j];
             if (bi.invMass == 0.0f && bj.invMass == 0.0f) { continue; }
             // Bounding-radius broadphase reject using diagonal half-extents.
             float radA = 0.72f * maxf(bi.wx, bi.wy);
@@ -595,30 +608,29 @@ static long step_island(
                 int slot = hash_pair(key);
                 int prevIdx = -1;
                 for (int probe = 0; probe < 16; ++probe) {
-                    int entry = __builtin_get_unchecked<int>(prevHash, hBase + ((slot + probe) & HASH_MASK));
+                    int entry = prevHash[hBase + ((slot + probe) & HASH_MASK)];
                     if (entry < 0) { break; }
-                    Arbiter pa = __builtin_get_unchecked<Arbiter>(prevArbs, aBase + entry);
+                    Arbiter pa = prevArbs[aBase + entry];
                     if (pa.key == key) {
                         prevIdx = entry;
                         break;
                     }
                 }
                 if (prevIdx >= 0) {
-                    Arbiter pa = __builtin_get_unchecked<Arbiter>(prevArbs, aBase + prevIdx);
+                    Arbiter pa = prevArbs[aBase + prevIdx];
                     warm_start_contact(arb.c0, pa);
                     if (arb.numContacts >= 2) {
                         warm_start_contact(arb.c1, pa);
                     }
                 }
                 for (int probe = 0; probe < 32; ++probe) {
-                for (int probe = 0; probe < 32; ++probe) {
                     int hs = hBase + ((slot + probe) & HASH_MASK);
-                    if (__builtin_get_unchecked<int>(curHash, hs) < 0) {
-                        __builtin_set_unchecked<int>(curHash, hs, curCount);
+                    if (curHash[hs] < 0) {
+                        curHash[hs] = curCount;
                         break;
                     }
                 }
-                __builtin_set_unchecked<Arbiter>(curArbs, aBase + curCount, arb);
+                curArbs[aBase + curCount] = arb;
                 curCount = curCount + 1;
                 contactSum = contactSum + (long)nc;
             }
@@ -627,12 +639,12 @@ static long step_island(
 
     // Integrate forces.
     for (int i = 0; i < MAX_BODIES; ++i) {
-        Body b = __builtin_get_unchecked<Body>(allBodies, bBase + i);
+        Body b = allBodies[bBase + i];
         if (b.invMass > 0.0f) {
             b.vx = b.vx + DT * (b.fx * b.invMass);
             b.vy = b.vy + DT * (GRAVITY_Y + b.fy * b.invMass);
             b.omega = b.omega + DT * (b.torque * b.invI);
-            __builtin_set_unchecked<Body>(allBodies, bBase + i, b);
+            allBodies[bBase + i] = b;
         }
     }
 
@@ -662,24 +674,24 @@ static long step_island(
 
     // Integrate velocities and clear accumulated forces.
     for (int i = 0; i < MAX_BODIES; ++i) {
-        Body b = __builtin_get_unchecked<Body>(allBodies, bBase + i);
+        Body b = allBodies[bBase + i];
         if (b.invMass > 0.0f) {
             b.px = b.px + DT * b.vx;
             b.py = b.py + DT * b.vy;
             b.rot = b.rot + DT * b.omega;
             b.fx = 0.0f; b.fy = 0.0f; b.torque = 0.0f;
-            __builtin_set_unchecked<Body>(allBodies, bBase + i, b);
+            allBodies[bBase + i] = b;
         }
     }
 
     // Carry current arbiters and hash table forward for next step's warm start.
     for (int i = 0; i < HASH_SIZE; ++i) {
-        __builtin_set_unchecked<int>(prevHash, hBase + i, __builtin_get_unchecked<int>(curHash, hBase + i));
+        prevHash[hBase + i] = curHash[hBase + i];
     }
     for (int k = 0; k < curCount; ++k) {
-        __builtin_set_unchecked<Arbiter>(prevArbs, aBase + k, __builtin_get_unchecked<Arbiter>(curArbs, aBase + k));
+        prevArbs[aBase + k] = curArbs[aBase + k];
     }
-    __builtin_set_unchecked<int>(prevCount, isl, curCount);
+    prevCount[isl] = curCount;
     return contactSum;
 }
 
@@ -693,23 +705,26 @@ int main() {
         }
     }
 
-    Body allBodies[] = __builtin_alloc<Body>(NUM_ISLANDS * MAX_BODIES);
-    Arbiter prevArbs[] = __builtin_alloc<Arbiter>(NUM_ISLANDS * MAX_ARBITERS);
-    Arbiter curArbs[] = __builtin_alloc<Arbiter>(NUM_ISLANDS * MAX_ARBITERS);
-    int prevHash[] = __builtin_alloc<int>(NUM_ISLANDS * HASH_SIZE);
-    int curHash[] = __builtin_alloc<int>(NUM_ISLANDS * HASH_SIZE);
-    int prevCount[] = __builtin_alloc<int>(NUM_ISLANDS);
-    long islContacts[] = __builtin_alloc<long>(NUM_ISLANDS);
+    Body emptyBody = make_empty_body();
+    Arbiter emptyArb = make_empty_arbiter();
+    vec::Vec<Body> allBodiesVec; allBodiesVec.init_filled(NUM_ISLANDS * MAX_BODIES, emptyBody);
+    vec::Vec<Arbiter> prevArbsVec; prevArbsVec.init_filled(NUM_ISLANDS * MAX_ARBITERS, emptyArb);
+    vec::Vec<Arbiter> curArbsVec; curArbsVec.init_filled(NUM_ISLANDS * MAX_ARBITERS, emptyArb);
+    vec::Vec<int> prevHashVec; prevHashVec.init_filled(NUM_ISLANDS * HASH_SIZE, -1);
+    vec::Vec<int> curHashVec; curHashVec.init_filled(NUM_ISLANDS * HASH_SIZE, -1);
+    vec::Vec<int> prevCountVec; prevCountVec.init_filled(NUM_ISLANDS, 0);
+    vec::Vec<long> islContactsVec; islContactsVec.init_filled(NUM_ISLANDS, 0L);
+
+    Body allBodies[] = allBodiesVec.as_slice();
+    Arbiter prevArbs[] = prevArbsVec.as_slice();
+    Arbiter curArbs[] = curArbsVec.as_slice();
+    int prevHash[] = prevHashVec.as_slice();
+    int curHash[] = curHashVec.as_slice();
+    int prevCount[] = prevCountVec.as_slice();
+    long islContacts[] = islContactsVec.as_slice();
 
     for (int isl = 0; isl < NUM_ISLANDS; ++isl) {
         init_island(allBodies, isl * MAX_BODIES);
-        __builtin_set_unchecked<int>(prevCount, isl, 0);
-        __builtin_set_unchecked<long>(islContacts, isl, 0L);
-        int hBase = isl * HASH_SIZE;
-        for (int i = 0; i < HASH_SIZE; ++i) {
-            __builtin_set_unchecked<int>(prevHash, hBase + i, -1);
-            __builtin_set_unchecked<int>(curHash, hBase + i, -1);
-        }
     }
 
     long t0 = tm::now_ns();
@@ -724,7 +739,7 @@ int main() {
         for (int s = 0; s < NUM_STEPS; ++s) {
             for (int isl = 0; isl < NUM_ISLANDS; ++isl) {
                 long nc = step_island(isl, allBodies, prevArbs, prevHash, curArbs, curHash, prevCount);
-                __builtin_set_unchecked<long>(islContacts, isl, __builtin_get_unchecked<long>(islContacts, isl) + nc);
+                islContacts[isl] = islContacts[isl] + nc;
             }
         }
     }
@@ -736,10 +751,10 @@ int main() {
     double sumY = 0.0;
     double sumRot = 0.0;
     for (int isl = 0; isl < NUM_ISLANDS; ++isl) {
-        totalContacts = totalContacts + __builtin_get_unchecked<long>(islContacts, isl);
+        totalContacts = totalContacts + islContacts[isl];
         int bBase = isl * MAX_BODIES;
         for (int i = 0; i < MAX_BODIES; ++i) {
-            Body b = __builtin_get_unchecked<Body>(allBodies, bBase + i);
+            Body b = allBodies[bBase + i];
             sumX = sumX + (double)b.px;
             sumY = sumY + (double)b.py;
             sumRot = sumRot + (double)b.rot;
@@ -760,12 +775,12 @@ int main() {
     io::print(" ms="); io::print_f64(elapsedMs, 2);
     io::printNewline();
 
-    __builtin_free(allBodies);
-    __builtin_free(prevArbs);
-    __builtin_free(curArbs);
-    __builtin_free(prevHash);
-    __builtin_free(curHash);
-    __builtin_free(prevCount);
-    __builtin_free(islContacts);
+    allBodiesVec.release();
+    prevArbsVec.release();
+    curArbsVec.release();
+    prevHashVec.release();
+    curHashVec.release();
+    prevCountVec.release();
+    islContactsVec.release();
     return 0;
 }

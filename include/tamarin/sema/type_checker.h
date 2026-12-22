@@ -134,6 +134,11 @@ public:
     /// Get the type context.
     TypeContext& context() noexcept { return tc_; }
 
+    /// Manage unsafe execution context depth (unsafe blocks and unsafe function bodies).
+    void enterUnsafeScope() noexcept { ++unsafeScopeDepth_; }
+    void exitUnsafeScope() noexcept { if (unsafeScopeDepth_ > 0) --unsafeScopeDepth_; }
+    bool isInUnsafeScope() const noexcept { return unsafeScopeDepth_ > 0; }
+
     /// Get the symbol table.
     SymbolTable& symbols() noexcept { return syms_; }
     const SymbolTable& symbols() const noexcept { return syms_; }
@@ -357,11 +362,13 @@ private:
                                    const std::vector<ast::ExprPtr>& args,
                                    const std::vector<const Type*>& paramTypes,
                                    SourceLocation loc);
+
     int loopDepth_ = 0;
     int switchDepth_ = 0;
     std::vector<size_t> loopEntryDepths_;
     size_t parallelLoopScopeDepth_ = 0;
     int taskScopeDepth_ = 0;
+    int unsafeScopeDepth_ = 0;
     std::unordered_set<std::string> parallelLoopInductionVars_;
     std::unordered_set<std::string> activeReductionVars_;
     const Type* currentRecord_ = nullptr;

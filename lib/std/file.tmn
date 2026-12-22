@@ -118,13 +118,15 @@ public:
             pathBuf[pLen] = 0u8;
             this.fp = fopen((*const u8)&pathBuf[0], (*const u8)&modeBuf[0]);
         } else {
-            u8 heapPath[] = __builtin_alloc<u8>(pLen + 1);
-            for (int i = 0; i < pLen; ++i) {
-                heapPath[i] = (u8)path[i];
+            unsafe {
+                u8 heapPath[] = __builtin_alloc<u8>(pLen + 1);
+                for (int i = 0; i < pLen; ++i) {
+                    heapPath[i] = (u8)path[i];
+                }
+                heapPath[pLen] = 0u8;
+                this.fp = fopen((*const u8)&heapPath[0], (*const u8)&modeBuf[0]);
+                __builtin_free(heapPath);
             }
-            heapPath[pLen] = 0u8;
-            this.fp = fopen((*const u8)&heapPath[0], (*const u8)&modeBuf[0]);
-            __builtin_free(heapPath);
         }
 
         if (this.fp != null) {

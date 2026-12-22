@@ -1218,6 +1218,7 @@ DeclPtr Parser::parseTopDecl(bool defaultExtern, const std::string& defaultLinka
     bool isExported = false;
     bool isAsync = false;
     bool isStatic = false;
+    bool isUnsafe = false;
     LayoutDirective layout = LayoutDirective::Default;
     std::shared_ptr<ast::CfgExpr> cfg = std::move(initialCfg);
 
@@ -1232,6 +1233,10 @@ DeclPtr Parser::parseTopDecl(bool defaultExtern, const std::string& defaultLinka
         }
         if (!isAsync && match(TokenKind::Async)) {
             isAsync = true;
+            continue;
+        }
+        if (!isUnsafe && match(TokenKind::Unsafe)) {
+            isUnsafe = true;
             continue;
         }
         if (match(TokenKind::Extern)) {
@@ -1350,10 +1355,17 @@ DeclPtr Parser::parseTopDecl(bool defaultExtern, const std::string& defaultLinka
         if (fn) {
             fn->nameLoc = nameLoc;
             if (fn->kind == DeclKind::Function) {
-                static_cast<FunctionDecl&>(*fn).isStatic = isStatic;
+                auto& fDecl = static_cast<FunctionDecl&>(*fn);
+                fDecl.isStatic = isStatic;
+                fDecl.isUnsafe = isUnsafe;
             }
         }
         return attachCfg(std::move(fn));
+    }
+
+    if (isUnsafe) {
+        diag_.report(loc, Severity::Error, "'unsafe' qualifier is only valid on function or method declarations and blocks");
+        hadError_ = true;
     }
 
     bool isArray = false;
@@ -1515,11 +1527,15 @@ DeclPtr Parser::parseStructOrClassDecl(LayoutDirective layout, SourceLocation lo
         auto mLoc = current_.location;
         bool isVirtual = false;
         bool isAsync = false;
+        bool isUnsafe = false;
         if (match(TokenKind::Virtual)) {
             isVirtual = true;
         }
         if (match(TokenKind::Async)) {
             isAsync = true;
+        }
+        if (match(TokenKind::Unsafe)) {
+            isUnsafe = true;
         }
 
         if (match(TokenKind::Tilde)) {
@@ -1672,6 +1688,7 @@ DeclPtr Parser::parseStructOrClassDecl(LayoutDirective layout, SourceLocation lo
                 isOperatorMethod, curAccess, mLoc
             };
             md.isAsync = isAsync;
+            md.isUnsafe = isUnsafe;
             md.typeParams = std::move(mTypeParams);
             md.traitBounds = std::move(mTraitBounds);
             methods.push_back(std::move(md));
@@ -2198,6 +2215,21 @@ StmtPtr Parser::parseStmt() {
             return std::make_unique<BlockStmt>(std::vector<StmtPtr>{}, loc);
         }
         case TokenKind::LBrace:    return parseBlock();
+        case TokenKind::Unsafe: {
+            auto uLoc = current_.location;
+            advance();
+            if (!check(TokenKind::LBrace)) {
+                diag_.report(current_.location, Severity::Error, "expected '{' after 'unsafe'");
+                hadError_ = true;
+                return nullptr;
+            }
+            auto blk = parseBlock();
+            if (blk) {
+                blk->loc = uLoc;
+                blk->isUnsafe = true;
+            }
+            return blk;
+        }
         case TokenKind::If:        return parseIfStmt();
         case TokenKind::While:     return parseWhileStmt();
         case TokenKind::Do:        return parseDoWhileStmt();

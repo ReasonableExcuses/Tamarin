@@ -144,15 +144,15 @@ public float vec2_dot(Vec2 a, Vec2 b) {
             <tbody>
               <tr>
                 <td><a href="https://github.com/ReasonableExcuses/Tamarin/tree/main/benchmarks/projects/tamarin_box2d">Box2D-lite</a> (896 bodies, 1T)</td>
-                <td>130.51 ms</td>
-                <td>130.34 ms</td>
-                <td>130.57 ms</td>
+                <td>143.98 ms</td>
+                <td>141.91 ms</td>
+                <td>146.53 ms</td>
               </tr>
               <tr>
                 <td><a href="https://github.com/ReasonableExcuses/Tamarin/tree/main/benchmarks/projects/tamarin_box2d">Box2D-lite</a> (896 bodies, parallel)</td>
-                <td>22.06 ms</td>
-                <td>22.32 ms</td>
-                <td>26.63 ms</td>
+                <td>22.22 ms</td>
+                <td>23.52 ms</td>
+                <td>34.63 ms</td>
               </tr>
               <tr>
                 <td><a href="https://github.com/ReasonableExcuses/Tamarin/tree/main/benchmarks/projects/tamarin_ecs_physics">ECS physics</a> (65.5M body-steps)</td>
@@ -162,33 +162,33 @@ public float vec2_dot(Vec2 a, Vec2 b) {
               </tr>
               <tr>
                 <td><a href="https://github.com/ReasonableExcuses/Tamarin/tree/main/benchmarks/projects/tamarin_qoi">QOI decode</a> (40 MB RGBA)</td>
-                <td>25.12 ms (1,592.6 MB/s)</td>
-                <td>31.31 ms (1,277.7 MB/s)</td>
-                <td>26.50 ms (1,509.6 MB/s)</td>
+                <td>39.01 ms (1,025.3 MB/s)</td>
+                <td>39.90 ms (1,002.6 MB/s)</td>
+                <td>36.07 ms (1,109.0 MB/s)</td>
               </tr>
               <tr>
                 <td><a href="https://github.com/ReasonableExcuses/Tamarin/tree/main/benchmarks/projects/tamarin_qoi">QOI encode</a> (40 MB RGBA)</td>
-                <td>33.97 ms (1,177.6 MB/s)</td>
-                <td>33.54 ms (1,192.6 MB/s)</td>
-                <td>36.48 ms (1,096.6 MB/s)</td>
+                <td>40.00 ms (1,000.1 MB/s)</td>
+                <td>44.14 ms (906.3 MB/s)</td>
+                <td>49.61 ms (806.3 MB/s)</td>
               </tr>
               <tr>
                 <td><a href="https://github.com/ReasonableExcuses/Tamarin/tree/main/benchmarks/projects/tamarin_grep">grep</a> (<code>src</code>, <code>isReference</code>)</td>
-                <td>25.74 ms (670.8 MB/s)</td>
-                <td>25.21 ms (685.0 MB/s)</td>
-                <td>33.65 ms (513.2 MB/s)</td>
+                <td>46.43 ms (380.9 MB/s)</td>
+                <td>47.35 ms (373.5 MB/s)</td>
+                <td>58.01 ms (304.8 MB/s)</td>
               </tr>
               <tr>
                 <td><a href="https://github.com/ReasonableExcuses/Tamarin/tree/main/benchmarks/projects/tamarin_grep">grep</a> (<code>src</code>, <code>-i provenance</code>)</td>
-                <td>13.26 ms (651.3 MB/s)</td>
-                <td>13.43 ms (642.8 MB/s)</td>
-                <td>16.99 ms (508.2 MB/s)</td>
+                <td>23.92 ms (369.7 MB/s)</td>
+                <td>23.76 ms (372.2 MB/s)</td>
+                <td>30.21 ms (292.7 MB/s)</td>
               </tr>
               <tr>
-                <td><a href="https://github.com/ReasonableExcuses/Tamarin/tree/main/benchmarks/projects/tamarin_grep">grep</a> (497-file repo)</td>
-                <td>219.48 ms (192.9 MB/s)</td>
-                <td>230.95 ms (183.3 MB/s)</td>
-                <td>299.05 ms (141.5 MB/s)</td>
+                <td><a href="https://github.com/ReasonableExcuses/Tamarin/tree/main/benchmarks/projects/tamarin_grep">grep</a> (531-file repo)</td>
+                <td>398.35 ms (109.7 MB/s)</td>
+                <td>409.14 ms (106.8 MB/s)</td>
+                <td>521.51 ms (83.8 MB/s)</td>
               </tr>
             </tbody>
           </table>
@@ -208,7 +208,7 @@ public float vec2_dot(Vec2 a, Vec2 b) {
             <tbody>
               <tr>
                 <td><code>tamarin_box2d</code></td>
-                <td>74.5 KB</td>
+                <td>77.0 KB</td>
                 <td>195.5 KB</td>
                 <td>213.5 KB</td>
               </tr>
@@ -220,13 +220,13 @@ public float vec2_dot(Vec2 a, Vec2 b) {
               </tr>
               <tr>
                 <td><code>tamarin_qoi</code></td>
-                <td>49.5 KB</td>
+                <td>49.0 KB</td>
                 <td>148.5 KB</td>
                 <td>160.5 KB</td>
               </tr>
               <tr>
                 <td><code>tamarin_grep</code></td>
-                <td>80.5 KB</td>
+                <td>82.5 KB</td>
                 <td>316.0 KB</td>
                 <td>196.0 KB</td>
               </tr>
@@ -237,8 +237,8 @@ public float vec2_dot(Vec2 a, Vec2 b) {
         <p>
           Against unmodified upstream
           <a href="https://github.com/erincatto/box2d-lite"><code>erincatto/box2d-lite</code></a>
-          (single-threaded <code>std::map</code>, 346.16 ms, 196.0 KB),
-          <code>tamarin_box2d</code> is 2.65&times; faster single-threaded and 15.69&times; faster in parallel.
+          (single-threaded <code>std::map</code>, 239.30 ms, 196.0 KB),
+          <code>tamarin_box2d</code> is 1.66&times; faster single-threaded and 10.77&times; faster in parallel.
           Additional benchmarks against CPython 3.13:
           <a href="https://github.com/ReasonableExcuses/Tamarin/tree/main/benchmarks/projects/tamarinjq"><code>tamarinjq</code></a>
           parses JSON at 478.84 MB/s (vs 116.31 MB/s), and
@@ -251,7 +251,7 @@ public float vec2_dot(Vec2 a, Vec2 b) {
       <section id="overview">
         <h2>Included</h2>
         <ul>
-          <li><strong>Safety checks:</strong> compile-time borrow and provenance checking, affine <code>move(x)</code> with stack drop flags, bounds-checked slices with BCE, and affine index injectivity checks on <code>parallel for</code>.</li>
+          <li><strong>Safety checks:</strong> compile-time borrow and provenance checking, affine <code>move(x)</code> with stack drop flags, bounds-checked slices with BCE, enforced <code>unsafe</code> boundary around raw allocation and unchecked indexing, and affine index injectivity checks on <code>parallel for</code>.</li>
           <li><strong>Language features:</strong> C-style declarations, <code>struct</code>/<code>enum</code>/<code>match</code>, generics, stack-allocated closures, <code>async</code>/<code>await</code>, <code>@layout(scan)</code> SoA, <code>float4</code>/<code>float8</code>/<code>int4</code>/<code>int8</code>/<code>int16</code>, <code>sizeof</code>, <code>typedef</code>, <code>defer</code>, <code>do-while</code>, non-fallthrough <code>switch</code>, <code>static</code> linkage, <code>region</code> arenas, and <code>@cfg(...)</code>.</li>
           <li><strong>Standard library:</strong> <code>Vec</code>, Swiss Table <code>HashMap</code> and <code>HashSet</code>, <code>Deque</code>, <code>BinaryHeap</code>/<code>MaxHeap</code>, <code>BitSet</code>, <code>BTreeMap</code>, streaming <code>std.json</code>, <code>std.fs</code> (<code>read_dir_typed</code>, metadata, <code>sync_file</code>, <code>mmap_ro</code>), <code>std.bufio</code>, <code>std.net</code> (TCP/UDP, non-blocking, <code>poll</code>), <code>std.path</code>, <code>std.time</code>, <code>std.env</code>, <code>std.process</code>, <code>std.fmt</code>, <code>std.sync</code> (<code>Atomic</code>, <code>SpinLock</code>, <code>Channel</code>), and <code>std.bits</code>.</li>
           <li><strong>Tools:</strong> <code>troop</code> package manager, <code>tamarin-lsp</code> (LSP 3.17) and VS Code extension, <code>tamarin-bindgen</code> (<code>libclang</code>), <code>tamarin fmt</code>, and <code>-g</code> debug info (DWARF on POSIX, CodeView/PDB on Windows).</li>

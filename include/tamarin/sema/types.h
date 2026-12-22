@@ -78,6 +78,7 @@ struct MethodType {
     bool isOverride = false;
     bool isPureVirtual = false;
     bool isAsync = false;
+    bool isUnsafe = false;
     int vtableSlot = -1; // -1 if non-virtual
     int access = 0;      // 0 = Public, 1 = Private, 2 = Protected
 };

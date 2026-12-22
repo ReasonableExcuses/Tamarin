@@ -224,11 +224,20 @@ Evaluated before semantic analysis; supports `target_os` (`"windows"`, `"linux"`
 
 ---
 
-## 11. Builtin Intrinsics
+## 11. Builtin Intrinsics & `unsafe` Boundary
 
-- `__builtin_alloc<T>(count)`, `__builtin_realloc<T>(slice, count)`, `__builtin_free(slice)`
-- `__builtin_memcpy<T>(dst, dstOff, src, srcOff, count)`, `__builtin_memset<T>(dst, dstOff, val, count)`
-- `__builtin_get_unchecked<T>(slice, idx)`, `__builtin_set_unchecked<T>(slice, idx, val)`
-- `__builtin_popcnt(x)`, `__builtin_clz(x)`, `__builtin_ctz(x)`, `__builtin_bitrev(x)`, `__builtin_bswap(x)`
-- `__builtin_hash(x)`
-- `len(slice)` (and `.len` / `.length` / `.ptr` member properties)
+Tamarin enforces an explicit `unsafe` boundary around raw manual memory management and unchecked indexing:
+- **Require `unsafe { ... }` or an `unsafe` function/method qualifier:**
+  - `__builtin_alloc<T>(count)` (`std.mem::alloc`) — uninitialized heap allocation
+  - `__builtin_realloc<T>(slice, count)` (`std.mem::realloc`)
+  - `__builtin_free(slice)` (`std.mem::free`)
+  - `__builtin_get_unchecked<T>(slice, idx)` (`std.mem::get_unchecked`, `Vec::get_unchecked`, `String::get_unchecked`)
+  - `__builtin_set_unchecked<T>(slice, idx, val)` (`std.mem::set_unchecked`, `Vec::push_unchecked`, `Vec::set_unchecked`, `String::set_unchecked`)
+- **Safe (no `unsafe` required):**
+  - `__builtin_memcpy<T>(dst, dstOff, src, srcOff, count)`, `__builtin_memmove<T>(dst, dstOff, src, srcOff, count)`, `__builtin_memset<T>(dst, dstOff, val, count)` (overflow-safe runtime bounds-checked; reject resource-owning types)
+  - `__builtin_popcnt(x)`, `__builtin_clz(x)`, `__builtin_ctz(x)`, `__builtin_bitrev(x)`, `__builtin_bswap(x)`
+  - `__builtin_hash(x)`
+  - `len(slice)` (and `.len` / `.length` / `.ptr` member properties)
+  - Safe container APIs in `std.collections` (`Vec::init_filled`, `Vec::resize`, `HashMap`, `BTreeMap`, `String`, etc.) encapsulate narrow internal `unsafe` blocks and expose safe public APIs.
+
+Borrow checking, lifetime validation, definite initialization, and `parallel for` data-race restrictions remain enforced even inside `unsafe { ... }`. Closures cannot inherit an enclosing `unsafe` scope; calling an `unsafe` function/method or taking its address as a function pointer requires an explicit `unsafe` context.

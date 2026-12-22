@@ -4,7 +4,8 @@ import std.io as io;
 
 int main() {
     int N = 2000000;
-    int data[] = mem::alloc<int>(N);
+    unsafe {
+        int data[] = mem::alloc<int>(N);
     int seed = 123456789;
     for (int i = 0; i < N; ++i) {
         seed = seed * 1664525 + 1013904223;
@@ -37,6 +38,7 @@ int main() {
     io::print(ms);
     io::println(" ms");
 
-    mem::free<int>(data);
+        mem::free<int>(data);
+    }
     return 0;
 }

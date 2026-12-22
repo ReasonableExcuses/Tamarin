@@ -443,6 +443,7 @@ const Type* TypeChecker::finalizeRecordType(ast::StructDecl& sd) {
             .isOverride = m.isOverride,
             .isPureVirtual = m.isPureVirtual,
             .isAsync = m.isAsync,
+            .isUnsafe = m.isUnsafe,
             .vtableSlot = vSlot,
             .access = static_cast<int>(m.access),
         });
@@ -713,6 +714,7 @@ const Type* TypeChecker::instantiateGenericFunction(
                 .isPublic = tmpl.isPublic,
                 .isGlobal = true,
                 .isAsync = tmpl.isAsync,
+                .isUnsafe = tmpl.isUnsafe,
                 .loc = loc,
             };
             syms_.declareGlobal(mangledName, std::move(cachedSym));
@@ -815,6 +817,7 @@ const Type* TypeChecker::instantiateGenericFunction(
         .isParameter = false,
         .isPublic = specializedFn->isPublic,
         .isAsync = specializedFn->isAsync,
+        .isUnsafe = specializedFn->isUnsafe,
         .loc = loc,
     };
     syms_.declareGlobal(mangledName, sym);
@@ -864,9 +867,11 @@ const Type* TypeChecker::instantiateGenericFunction(
             markAssigned(p.name);
         }
 
+        if (specializedFn->isUnsafe) enterUnsafeScope();
         for (auto& s : specializedFn->body->stmts) {
             checkStmt(*s, retTy);
         }
+        if (specializedFn->isUnsafe) exitUnsafeScope();
 
         ProvenanceSet retOrigins;
         collectReturnProvenancesLocal(*specializedFn->body, *this, retOrigins);
@@ -3730,6 +3735,11 @@ const Type* TypeChecker::checkIdentifier(IdentifierExpr& expr) {
     }
 
     const Type* retTy = sym->type;
+    if (sym->isFunction && sym->isUnsafe && unsafeScopeDepth_ == 0) {
+        diag_.report(expr.loc, Severity::Error,
+                     "unsafe operation: referencing unsafe function '" + expr.name +
+                     "' requires an 'unsafe { ... }' block or 'unsafe' function");
+    }
     if ((sym->isConst || (retTy && retTy->isConst)) && retTy && !retTy->isConst) {
         if (retTy->isArray()) {
             retTy = tc_.getArray(retTy->elementType, retTy->arraySize, true);
@@ -5555,6 +5565,11 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
 
     // Dynamic Heap & Memory Builtins
     if (expr.callee == "__builtin_alloc" || expr.callee == "mem::alloc") {
+        if (unsafeScopeDepth_ == 0) {
+            diag_.report(expr.loc, Severity::Error,
+                         "unsafe operation: call to '" + expr.callee +
+                         "' requires an 'unsafe { ... }' block or 'unsafe' function (returns uninitialized heap memory)");
+        }
         if (expr.typeArgs.empty()) {
             diag_.report(expr.loc, Severity::Error, "__builtin_alloc requires a type argument, e.g. __builtin_alloc<int>(count)");
             return tc_.getArrayView(tc_.getI32(), false);
@@ -5574,6 +5589,11 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
         return tc_.getArrayView(elemTy, false);
     }
     if (expr.callee == "__builtin_realloc" || expr.callee == "mem::realloc") {
+        if (unsafeScopeDepth_ == 0) {
+            diag_.report(expr.loc, Severity::Error,
+                         "unsafe operation: call to '" + expr.callee +
+                         "' requires an 'unsafe { ... }' block or 'unsafe' function (may invalidate aliased slice views)");
+        }
         if (expr.typeArgs.empty()) {
             diag_.report(expr.loc, Severity::Error, "__builtin_realloc requires a type argument, e.g. __builtin_realloc<int>(slice, newCount)");
             return tc_.getArrayView(tc_.getI32(), false);
@@ -5603,6 +5623,11 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
         return tc_.getArrayView(elemTy, false);
     }
     if (expr.callee == "__builtin_free" || expr.callee == "mem::free") {
+        if (unsafeScopeDepth_ == 0) {
+            diag_.report(expr.loc, Severity::Error,
+                         "unsafe operation: call to '" + expr.callee +
+                         "' requires an 'unsafe { ... }' block or 'unsafe' function (manual deallocation)");
+        }
         if (expr.args.size() != 1) {
             diag_.report(expr.loc, Severity::Error, "__builtin_free takes exactly 1 argument (slice)");
             return tc_.getVoid();
@@ -5707,6 +5732,11 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
         return tc_.getVoid();
     }
     if (expr.callee == "__builtin_get_unchecked" || expr.callee == "mem::get_unchecked") {
+        if (unsafeScopeDepth_ == 0) {
+            diag_.report(expr.loc, Severity::Error,
+                         "unsafe operation: call to '" + expr.callee +
+                         "' requires an 'unsafe { ... }' block or 'unsafe' function (bypasses bounds check)");
+        }
         if (expr.typeArgs.empty()) {
             diag_.report(expr.loc, Severity::Error, "__builtin_get_unchecked requires a type argument, e.g. __builtin_get_unchecked<int>(slice, idx)");
             return tc_.getI32();
@@ -5731,6 +5761,11 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
         return elemTy;
     }
     if (expr.callee == "__builtin_set_unchecked" || expr.callee == "mem::set_unchecked") {
+        if (unsafeScopeDepth_ == 0) {
+            diag_.report(expr.loc, Severity::Error,
+                         "unsafe operation: call to '" + expr.callee +
+                         "' requires an 'unsafe { ... }' block or 'unsafe' function (bypasses bounds check)");
+        }
         if (expr.typeArgs.empty()) {
             diag_.report(expr.loc, Severity::Error, "__builtin_set_unchecked requires a type argument, e.g. __builtin_set_unchecked<int>(slice, idx, val)");
             return tc_.getVoid();
@@ -5934,6 +5969,11 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
                     expr.args.push_back(Monomorphizer::substituteExpr(m->defaultArgs[i], {}));
                 }
             }
+            if (m->isUnsafe && unsafeScopeDepth_ == 0) {
+                diag_.report(expr.loc, Severity::Error,
+                             "unsafe operation: call to unsafe method '" + expr.callee +
+                             "' requires an 'unsafe { ... }' block or 'unsafe' function");
+            }
             if (expr.args.size() != m->paramTypes.size()) {
                 diag_.report(expr.loc, Severity::Error,
                              "method '" + expr.callee + "' expects " +
@@ -6054,6 +6094,12 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
 
     if (!sym->mangledName.empty()) {
         expr.callee = sym->mangledName;
+    }
+
+    if (sym->isFunction && sym->isUnsafe && unsafeScopeDepth_ == 0) {
+        diag_.report(expr.loc, Severity::Error,
+                     "unsafe operation: call to unsafe function '" + expr.callee +
+                     "' requires an 'unsafe { ... }' block or 'unsafe' function");
     }
 
     if (!sym->isFunction) {
@@ -7115,6 +7161,12 @@ const Type* TypeChecker::checkMethodCall(MethodCallExpr& expr) {
         return m->returnType ? m->returnType : tc_.getVoid();
     }
 
+    if (m->isUnsafe && unsafeScopeDepth_ == 0) {
+        diag_.report(expr.loc, Severity::Error,
+                     "unsafe operation: call to unsafe method '" + expr.methodName +
+                     "' requires an 'unsafe { ... }' block or 'unsafe' function");
+    }
+
     for (size_t i = 0; i < expr.args.size(); ++i) {
         auto expectedTy = m->paramTypes[i];
         auto argTy = checkExpr(*expr.args[i]);
@@ -7904,6 +7956,15 @@ const Type* TypeChecker::checkLambda(ast::LambdaExpr& expr) {
         retTy = resolveType(*expr.returnType);
     }
 
+    // Reset unsafe context so closures cannot capture/smuggle unsafe capability.
+    int savedUnsafeDepth = unsafeScopeDepth_;
+    unsafeScopeDepth_ = 0;
+    struct RestoreUnsafeDepth {
+        int& cur;
+        int saved;
+        ~RestoreUnsafeDepth() { cur = saved; }
+    } unsafeGuard{unsafeScopeDepth_, savedUnsafeDepth};
+
     if (expr.exprBody) {
         auto bodyTy = checkExpr(*expr.exprBody);
         if (!retTy) {
@@ -8264,7 +8325,9 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
             auto& b = static_cast<BlockStmt&>(stmt);
             pushScope();
             syms_.pushScope();
+            if (b.isUnsafe) enterUnsafeScope();
             for (auto& s : b.stmts) checkStmt(*s, currentFuncReturnType);
+            if (b.isUnsafe) exitUnsafeScope();
             syms_.popScope();
             popScope();
             break;

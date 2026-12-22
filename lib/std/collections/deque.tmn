@@ -19,10 +19,12 @@ public struct Deque<T> {
         while (cap < minCap) {
             cap = cap * 2;
         }
-        if (this.capacity > 0) {
-            __builtin_free(this.buffer);
+        unsafe {
+            if (this.capacity > 0) {
+                __builtin_free(this.buffer);
+            }
+            this.buffer = __builtin_alloc<T>(cap);
         }
-        this.buffer = __builtin_alloc<T>(cap);
         this.head = 0;
         this.length = 0;
         this.capacity = cap;
@@ -34,8 +36,10 @@ public struct Deque<T> {
 
     void release() {
         if (this.capacity > 0) {
-            __builtin_free(this.buffer);
-            this.buffer = __builtin_alloc<T>(0);
+            unsafe {
+                __builtin_free(this.buffer);
+                this.buffer = __builtin_alloc<T>(0);
+            }
             this.head = 0;
             this.length = 0;
             this.capacity = 0;
@@ -68,16 +72,18 @@ public struct Deque<T> {
                 newCap = this.capacity * 2;
             }
         }
-        T newBuf[] = __builtin_alloc<T>(newCap);
-        int mask = this.capacity - 1;
-        for (int i = 0; i < this.length; ++i) {
-            int srcIdx = (this.head + i) & mask;
-            __builtin_set_unchecked<T>(newBuf, i, __builtin_get_unchecked<T>(this.buffer, srcIdx));
+        unsafe {
+            T newBuf[] = __builtin_alloc<T>(newCap);
+            int mask = this.capacity - 1;
+            for (int i = 0; i < this.length; ++i) {
+                int srcIdx = (this.head + i) & mask;
+                __builtin_set_unchecked<T>(newBuf, i, __builtin_get_unchecked<T>(this.buffer, srcIdx));
+            }
+            if (this.capacity > 0) {
+                __builtin_free(this.buffer);
+            }
+            this.buffer = newBuf;
         }
-        if (this.capacity > 0) {
-            __builtin_free(this.buffer);
-        }
-        this.buffer = newBuf;
         this.head = 0;
         this.capacity = newCap;
     }
@@ -90,7 +96,7 @@ public struct Deque<T> {
             this.grow();
         }
         int idx = (this.head + this.length) & (this.capacity - 1);
-        __builtin_set_unchecked<T>(this.buffer, idx, val);
+        unsafe { __builtin_set_unchecked<T>(this.buffer, idx, val); }
         this.length = this.length + 1;
     }
 
@@ -102,7 +108,7 @@ public struct Deque<T> {
             this.grow();
         }
         this.head = (this.head - 1 + this.capacity) & (this.capacity - 1);
-        __builtin_set_unchecked<T>(this.buffer, this.head, val);
+        unsafe { __builtin_set_unchecked<T>(this.buffer, this.head, val); }
         this.length = this.length + 1;
     }
 
@@ -112,14 +118,15 @@ public struct Deque<T> {
         }
         this.length = this.length - 1;
         int idx = (this.head + this.length) & (this.capacity - 1);
-        return __builtin_get_unchecked<T>(this.buffer, idx);
+        unsafe { return __builtin_get_unchecked<T>(this.buffer, idx); }
     }
 
     T pop_front() {
         if (this.length <= 0) {
             return this.buffer[-1];
         }
-        T val = __builtin_get_unchecked<T>(this.buffer, this.head);
+        T val;
+        unsafe { val = __builtin_get_unchecked<T>(this.buffer, this.head); }
         this.head = (this.head + 1) & (this.capacity - 1);
         this.length = this.length - 1;
         return val;
@@ -129,13 +136,13 @@ public struct Deque<T> {
         if (this.length <= 0) { return false; }
         this.length = this.length - 1;
         int idx = (this.head + this.length) & (this.capacity - 1);
-        out = __builtin_get_unchecked<T>(this.buffer, idx);
+        unsafe { out = __builtin_get_unchecked<T>(this.buffer, idx); }
         return true;
     }
 
     bool try_pop_front(T& out) {
         if (this.length <= 0) { return false; }
-        out = __builtin_get_unchecked<T>(this.buffer, this.head);
+        unsafe { out = __builtin_get_unchecked<T>(this.buffer, this.head); }
         this.head = (this.head + 1) & (this.capacity - 1);
         this.length = this.length - 1;
         return true;
@@ -145,7 +152,7 @@ public struct Deque<T> {
         if (this.length <= 0) {
             return this.buffer[-1];
         }
-        return __builtin_get_unchecked<T>(this.buffer, this.head);
+        unsafe { return __builtin_get_unchecked<T>(this.buffer, this.head); }
     }
 
     T back() {
@@ -153,7 +160,7 @@ public struct Deque<T> {
             return this.buffer[-1];
         }
         int idx = (this.head + this.length - 1) & (this.capacity - 1);
-        return __builtin_get_unchecked<T>(this.buffer, idx);
+        unsafe { return __builtin_get_unchecked<T>(this.buffer, idx); }
     }
 
     T get(int logicalIdx) {
@@ -161,6 +168,6 @@ public struct Deque<T> {
             return this.buffer[-1];
         }
         int idx = (this.head + logicalIdx) & (this.capacity - 1);
-        return __builtin_get_unchecked<T>(this.buffer, idx);
+        unsafe { return __builtin_get_unchecked<T>(this.buffer, idx); }
     }
 };

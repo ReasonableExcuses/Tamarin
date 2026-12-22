@@ -20,18 +20,20 @@ public struct HashSet<T> {
         while (cap < minCap) {
             cap = cap * 2;
         }
-        if (this.capacity > 0) {
-            __builtin_free(this.ctrl);
-            __builtin_free(this.keys);
+        unsafe {
+            if (this.capacity > 0) {
+                __builtin_free(this.ctrl);
+                __builtin_free(this.keys);
+            }
+            this.ctrl = __builtin_alloc<char>(cap + 16);
+            this.keys = __builtin_alloc<T>(cap);
         }
         this.capacity = cap;
         this.count = 0;
         this.growth_left = (cap / 8) * 7;
-        this.ctrl = __builtin_alloc<char>(cap + 16);
         for (int i = 0; i < cap + 16; ++i) {
             this.ctrl[i] = 128; // EMPTY
         }
-        this.keys = __builtin_alloc<T>(cap);
     }
 
     ~HashSet() {
@@ -40,10 +42,12 @@ public struct HashSet<T> {
 
     void release() {
         if (this.capacity > 0) {
-            __builtin_free(this.ctrl);
-            __builtin_free(this.keys);
-            this.ctrl = __builtin_alloc<char>(0);
-            this.keys = __builtin_alloc<T>(0);
+            unsafe {
+                __builtin_free(this.ctrl);
+                __builtin_free(this.keys);
+                this.ctrl = __builtin_alloc<char>(0);
+                this.keys = __builtin_alloc<T>(0);
+            }
             this.capacity = 0;
             this.count = 0;
             this.growth_left = 0;
@@ -129,48 +133,50 @@ public struct HashSet<T> {
         T oldKeys[] = this.keys;
         int oldCap = this.capacity;
 
-        char newCtrl[] = __builtin_alloc<char>(newCap + 16);
-        for (int i = 0; i < newCap + 16; ++i) {
-            newCtrl[i] = 128;
-        }
-        T newKeys[] = __builtin_alloc<T>(newCap);
+        unsafe {
+            char newCtrl[] = __builtin_alloc<char>(newCap + 16);
+            for (int i = 0; i < newCap + 16; ++i) {
+                newCtrl[i] = 128;
+            }
+            T newKeys[] = __builtin_alloc<T>(newCap);
 
-        for (int i = 0; i < oldCap; ++i) {
-            char c = oldCtrl[i];
-            if (c < 128) {
-                T k = oldKeys[i];
-                int h = __builtin_hash(k);
-                int grp = (h >> 7) & (newCap - 1);
-                int stride = 0;
-                int slot = -1;
-                while (slot < 0) {
-                    for (int j = 0; j < 16; ++j) {
-                        if (newCtrl[grp + j] >= 128) {
-                            slot = (grp + j) & (newCap - 1);
-                            break;
+            for (int i = 0; i < oldCap; ++i) {
+                char c = oldCtrl[i];
+                if (c < 128) {
+                    T k = oldKeys[i];
+                    int h = __builtin_hash(k);
+                    int grp = (h >> 7) & (newCap - 1);
+                    int stride = 0;
+                    int slot = -1;
+                    while (slot < 0) {
+                        for (int j = 0; j < 16; ++j) {
+                            if (newCtrl[grp + j] >= 128) {
+                                slot = (grp + j) & (newCap - 1);
+                                break;
+                            }
+                        }
+                        if (slot < 0) {
+                            stride = stride + 16;
+                            grp = (grp + stride) & (newCap - 1);
                         }
                     }
-                    if (slot < 0) {
-                        stride = stride + 16;
-                        grp = (grp + stride) & (newCap - 1);
+                    newKeys[slot] = k;
+                    int hTag = h & 127;
+                    newCtrl[slot] = hTag;
+                    if (slot < 16) {
+                        newCtrl[newCap + slot] = hTag;
                     }
                 }
-                newKeys[slot] = k;
-                int hTag = h & 127;
-                newCtrl[slot] = hTag;
-                if (slot < 16) {
-                    newCtrl[newCap + slot] = hTag;
-                }
             }
-        }
 
-        if (oldCap > 0) {
-            __builtin_free(oldCtrl);
-            __builtin_free(oldKeys);
-        }
+            if (oldCap > 0) {
+                __builtin_free(oldCtrl);
+                __builtin_free(oldKeys);
+            }
 
-        this.ctrl = newCtrl;
-        this.keys = newKeys;
+            this.ctrl = newCtrl;
+            this.keys = newKeys;
+        }
         this.capacity = newCap;
         this.growth_left = (newCap / 8) * 7 - this.count;
     }

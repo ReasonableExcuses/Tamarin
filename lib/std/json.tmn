@@ -65,7 +65,7 @@ public struct JsonDocument {
         this.node_capacity = 32;
         this.node_count = 0;
         this.root_node = -1;
-        this.nodes = __builtin_alloc<JsonNode>(32);
+        unsafe { this.nodes = __builtin_alloc<JsonNode>(32); }
         this.decoded_len = 0;
         this.decoded_cap = 0;
     }
@@ -76,15 +76,19 @@ public struct JsonDocument {
 
     void release() {
         if (this.node_capacity > 0) {
-            __builtin_free(this.nodes);
-            this.nodes = __builtin_alloc<JsonNode>(0);
+            unsafe {
+                __builtin_free(this.nodes);
+                this.nodes = __builtin_alloc<JsonNode>(0);
+            }
             this.node_capacity = 0;
             this.node_count = 0;
             this.root_node = -1;
         }
         if (this.decoded_cap > 0) {
-            __builtin_free(this.decoded_buf);
-            this.decoded_buf = __builtin_alloc<char>(0);
+            unsafe {
+                __builtin_free(this.decoded_buf);
+                this.decoded_buf = __builtin_alloc<char>(0);
+            }
             this.decoded_cap = 0;
             this.decoded_len = 0;
         }
@@ -93,9 +97,9 @@ public struct JsonDocument {
     void reserve(int newCap) {
         if (newCap > this.node_capacity) {
             if (this.node_capacity <= 0) {
-                this.nodes = __builtin_alloc<JsonNode>(newCap);
+                unsafe { this.nodes = __builtin_alloc<JsonNode>(newCap); }
             } else {
-                this.nodes = __builtin_realloc<JsonNode>(this.nodes, newCap);
+                unsafe { this.nodes = __builtin_realloc<JsonNode>(this.nodes, newCap); }
             }
             this.node_capacity = newCap;
         }
@@ -108,9 +112,9 @@ public struct JsonDocument {
             if (newCap < 64) { newCap = 64; }
             if (newCap < needed) { newCap = needed; }
             if (this.decoded_cap <= 0) {
-                this.decoded_buf = __builtin_alloc<char>(newCap);
+                unsafe { this.decoded_buf = __builtin_alloc<char>(newCap); }
             } else {
-                this.decoded_buf = __builtin_realloc<char>(this.decoded_buf, newCap);
+                unsafe { this.decoded_buf = __builtin_realloc<char>(this.decoded_buf, newCap); }
             }
             this.decoded_cap = newCap;
         }

@@ -50,7 +50,9 @@ public struct String {
     void init() {
         this.capacity = 16;
         this.len = 0;
-        this.buffer = __builtin_alloc<char>(16);
+        unsafe {
+            this.buffer = __builtin_alloc<char>(16);
+        }
         this.buffer[0] = 0;
     }
 
@@ -58,17 +60,19 @@ public struct String {
         int slen = (int)len(text);
         int cap = slen + 8;
         if (cap < 16) { cap = 16; }
-        char newBuf[] = __builtin_alloc<char>(cap);
-        if (slen > 0) {
-            __builtin_memcpy<char>(newBuf, 0, text, 0, slen);
+        unsafe {
+            char newBuf[] = __builtin_alloc<char>(cap);
+            if (slen > 0) {
+                __builtin_memcpy<char>(newBuf, 0, text, 0, slen);
+            }
+            newBuf[slen] = 0;
+            if (this.capacity > 0) {
+                __builtin_free(this.buffer);
+            }
+            this.capacity = cap;
+            this.len = slen;
+            this.buffer = newBuf;
         }
-        newBuf[slen] = 0;
-        if (this.capacity > 0) {
-            __builtin_free(this.buffer);
-        }
-        this.capacity = cap;
-        this.len = slen;
-        this.buffer = newBuf;
     }
 
     ~String() {
@@ -78,9 +82,9 @@ public struct String {
     void reserve(int newCap) {
         if (newCap > this.capacity) {
             if (this.capacity <= 0) {
-                this.buffer = __builtin_alloc<char>(newCap);
+                unsafe { this.buffer = __builtin_alloc<char>(newCap); }
             } else {
-                this.buffer = __builtin_realloc<char>(this.buffer, newCap);
+                unsafe { this.buffer = __builtin_realloc<char>(this.buffer, newCap); }
             }
             this.capacity = newCap;
         }
@@ -97,15 +101,17 @@ public struct String {
         if (this.len + slen + 1 > this.capacity) {
             int newCap = (this.len + slen + 1) * 2;
             if (newCap < 16) { newCap = 16; }
-            char newBuf[] = __builtin_alloc<char>(newCap);
-            if (this.len > 0 && this.capacity > 0) {
-                __builtin_memcpy<char>(newBuf, 0, this.buffer, 0, this.len);
+            unsafe {
+                char newBuf[] = __builtin_alloc<char>(newCap);
+                if (this.len > 0 && this.capacity > 0) {
+                    __builtin_memcpy<char>(newBuf, 0, this.buffer, 0, this.len);
+                }
+                __builtin_memcpy<char>(newBuf, this.len, text, 0, slen);
+                if (this.capacity > 0) {
+                    __builtin_free(this.buffer);
+                }
+                this.buffer = newBuf;
             }
-            __builtin_memcpy<char>(newBuf, this.len, text, 0, slen);
-            if (this.capacity > 0) {
-                __builtin_free(this.buffer);
-            }
-            this.buffer = newBuf;
             this.capacity = newCap;
             this.len = this.len + slen;
             this.buffer[this.len] = 0;
@@ -209,11 +215,11 @@ public struct String {
         this.buffer[idx] = c;
     }
 
-    char get_unchecked(int idx) {
+    unsafe char get_unchecked(int idx) {
         return __builtin_get_unchecked<char>(this.buffer, idx);
     }
 
-    void set_unchecked(int idx, char c) {
+    unsafe void set_unchecked(int idx, char c) {
         __builtin_set_unchecked<char>(this.buffer, idx, c);
     }
 
@@ -558,8 +564,10 @@ public struct String {
 
     void release() {
         if (this.capacity > 0) {
-            __builtin_free(this.buffer);
-            this.buffer = __builtin_alloc<char>(0);
+            unsafe {
+                __builtin_free(this.buffer);
+                this.buffer = __builtin_alloc<char>(0);
+            }
             this.capacity = 0;
             this.len = 0;
         }

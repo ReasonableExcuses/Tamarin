@@ -78,16 +78,18 @@ int main() {
             float az = 0.0f;
 
             for (int j = 0; j < 4096; j++) {
-                float dx = mem::get_unchecked<float>(pos_x, j) - px;
-                float dy = mem::get_unchecked<float>(pos_y, j) - py;
-                float dz = mem::get_unchecked<float>(pos_z, j) - pz;
-                float distSqr = dx * dx + dy * dy + dz * dz + softening;
-                float invDist = 1.0f / sqrtf(distSqr);
-                float invDist3 = invDist * invDist * invDist;
-                float s = mem::get_unchecked<float>(mass, j) * invDist3;
-                ax = ax + dx * s;
-                ay = ay + dy * s;
-                az = az + dz * s;
+                unsafe {
+                    float dx = mem::get_unchecked<float>(pos_x, j) - px;
+                    float dy = mem::get_unchecked<float>(pos_y, j) - py;
+                    float dz = mem::get_unchecked<float>(pos_z, j) - pz;
+                    float distSqr = dx * dx + dy * dy + dz * dz + softening;
+                    float invDist = 1.0f / sqrtf(distSqr);
+                    float invDist3 = invDist * invDist * invDist;
+                    float s = mem::get_unchecked<float>(mass, j) * invDist3;
+                    ax = ax + dx * s;
+                    ay = ay + dy * s;
+                    az = az + dz * s;
+                }
             }
 
             vel_x[i] = vel_x[i] + ax * dt;

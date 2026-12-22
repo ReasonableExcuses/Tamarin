@@ -686,7 +686,7 @@ static ast::StmtPtr substituteStmtImpl(const ast::Stmt* stmt, const TypeSubstMap
             for (const auto& child : s.stmts) {
                 stmts.push_back(substituteStmtImpl(child.get(), subst, depth + 1));
             }
-            return std::make_unique<BlockStmt>(std::move(stmts), s.loc);
+            return std::make_unique<BlockStmt>(std::move(stmts), s.loc, s.isUnsafe);
         }
         case StmtKind::If: {
             auto& s = static_cast<const IfStmt&>(*stmt);
@@ -868,6 +868,7 @@ std::unique_ptr<ast::FunctionDecl> Monomorphizer::monomorphizeFunction(
     fn->linkage = templateFn.linkage;
     fn->isExported = templateFn.isExported;
     fn->isAsync = templateFn.isAsync;
+    fn->isUnsafe = templateFn.isUnsafe;
     fn->cfg = templateFn.cfg;
     fn->typeParams.clear(); // Monomorphized specialization has no free type params
     fn->traitBounds.clear();
@@ -908,6 +909,7 @@ std::unique_ptr<ast::StructDecl> Monomorphizer::monomorphizeStruct(
             m.isConst, m.isVirtual, m.isOverride, m.isPureVirtual, m.isOperator, m.access, m.loc
         };
         md.isAsync = m.isAsync;
+        md.isUnsafe = m.isUnsafe;
         methods.push_back(std::move(md));
     }
 

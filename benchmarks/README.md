@@ -104,11 +104,11 @@ Median speedup: **1.12×** with exact parity (`ops=15000`, `checksum=24657500`);
 
 Zero-`unsafe` recursive file searcher (`rg`-lite) using Boyer-Moore-Horspool literal search, cached-metadata `std.fs::read_dir_typed`, `std.env::argc`/`arg`, branchless `-i` lookup table, and a reusable RAII `ByteBuf`, benchmarked strictly apples-to-apples against **Clang C++20** (also using cached `entry.file_size`) and **safe Rust** (Windows AMD64, 5 runs, warm cache, exact order-independent parity):
 
-| Implementation | Binary Size | Compile Time | `src` (`isReference`, 10×) | `src` (`-i provenance`, 5×) | `.` repo (497 files, 5×) | `unsafe` |
+| Implementation | Binary Size | Compile Time | `src` (`isReference`, 10×) | `src` (`-i provenance`, 5×) | `.` repo (531 files, 5×) | `unsafe` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Tamarin (`-O3 -I lib`)** | **80.5 KB** | **949 ms** | 670.83 MB/s (`25.74 ms`) | **651.31 MB/s** (`13.26 ms`) | **192.86 MB/s** (`219.48 ms`) | **0 (safe)** |
-| **Clang C++20 (`-O3 -march=native`)** | 316.0 KB | 1,382 ms | **684.96 MB/s** (`25.21 ms`) | 642.79 MB/s (`13.43 ms`) | 183.28 MB/s (`230.95 ms`) | manual |
-| **Rust (`-C opt-level=3 -C target-cpu=native`)** | 196.0 KB | 380 ms | 513.20 MB/s (`33.65 ms`) | 508.19 MB/s (`16.99 ms`) | 141.54 MB/s (`299.05 ms`) | 0 |
+| **Tamarin (`-O3 -I lib`)** | **82.5 KB** | 1,405 ms | **380.90 MB/s** (`46.43 ms`) | 369.72 MB/s (`23.92 ms`) | **109.67 MB/s** (`398.35 ms`) | **0 (safe)** |
+| **Clang C++20 (`-O3 -march=native`)** | 316.0 KB | 2,321 ms | 373.52 MB/s (`47.35 ms`) | **372.18 MB/s** (`23.76 ms`) | 106.78 MB/s (`409.14 ms`) | manual |
+| **Rust (`-C opt-level=3 -C target-cpu=native`)** | 196.0 KB | **818 ms** | 304.84 MB/s (`58.01 ms`) | 292.66 MB/s (`30.21 ms`) | 83.77 MB/s (`521.51 ms`) | 0 |
 
 ```powershell
 python benchmarks\projects\tamarin_grep\benchmark.py
@@ -136,11 +136,11 @@ Spec-compliant QOI lossless image encoder/decoder (1024×1024 RGBA × 10 reps = 
 
 | Implementation | Binary Size | Compile Time | Encode | Decode | Fuzz | SLOC | `unsafe` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Tamarin (`-O3 -I lib`)** | **49.5 KB** | **636 ms** | 33.97 ms (1,177.62 MB/s) | **25.12 ms (1,592.58 MB/s)** | **1006/1006** | 368 | **0 (safe)** |
-| **Rust (`-C opt-level=3 -C target-cpu=native`)** | 160.5 KB | 268 ms | 36.48 ms (1,096.60 MB/s) | 26.50 ms (1,509.59 MB/s) | — | 192 | 0 |
-| **Clang C++20 (`-O3 -march=native`)** | 148.5 KB | 922 ms | **33.54 ms (1,192.61 MB/s)** | 31.31 ms (1,277.74 MB/s) | — | 164 | manual |
+| **Tamarin (`-O3 -I lib`)** | **49.0 KB** | 835 ms | **40.00 ms (1,000.10 MB/s)** | 39.01 ms (1,025.25 MB/s) | **1006/1006** | 340 | **0 (safe)** |
+| **Clang C++20 (`-O3 -march=native`)** | 148.5 KB | 1,312 ms | 44.14 ms (906.25 MB/s) | 39.90 ms (1,002.59 MB/s) | — | 164 | manual |
+| **Rust (`-C opt-level=3 -C target-cpu=native`)** | 160.5 KB | **781 ms** | 49.61 ms (806.34 MB/s) | **36.07 ms (1,109.04 MB/s)** | — | 192 | 0 |
 
-*Result:* **Fastest decode** (**+5.5%** vs Rust, **+24.6%** vs C++20), **+7.4% faster encode** than Rust (within **1.3%** of C++20), **3.24× smaller binary** than Rust (**3.00× smaller** than C++20), and **0 `unsafe` blocks**.
+*Result:* **Fastest encode** (**+10.4%** vs C++20, **+24.0%** vs Rust), **+2.3% faster decode** than C++20 (within **8%** of Rust), **3.28× smaller binary** than Rust (**3.03× smaller** than C++20), **1.57× faster compile** than C++20, and **genuinely 0 `unsafe` blocks** (enforced by compiler).
 
 ```powershell
 python benchmarks\projects\tamarin_qoi\benchmark.py
@@ -154,12 +154,12 @@ Faithful zero-`unsafe` MIT **Box2D-lite** port (OBB SAT + Sutherland-Hodgman edg
 
 | Implementation | Binary Size | Compile Time | Single-Threaded | Parallel (16 islands) | SLOC | `unsafe` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Tamarin (`-O3 --target-cpu native`)** | **74.5 KB** | **1,453 ms** | **130.51 ms** (130.26–141.55) | **22.06 ms** (21.30–23.70) | 668 | **0 (safe)** |
-| **Clang C++20 (`-O3 -march=native`)** | 195.5 KB | 2,486 ms | **130.34 ms** (124.49–135.37) | 22.32 ms (22.16–22.72) | 362 | manual |
-| **Safe Rust (`-C opt-level=3 -C target-cpu=native`)** | 213.5 KB | 1,545 ms | 130.57 ms (125.43–152.10) | 26.63 ms (25.78–28.50) | 382 | 0 |
-| **Upstream `erincatto/box2d-lite` (unmodified)** | 196.0 KB | 3,464 ms | 346.16 ms (335.60–371.13) | — *(1T only)* | — | manual |
+| **Tamarin (`-O3 --target-cpu native`)** | **77.0 KB** | 893 ms | 143.98 ms (138.68–150.13) | **22.22 ms** (21.53–23.28) | 682 | **0 (safe)** |
+| **Clang C++20 (`-O3 -march=native`)** | 195.5 KB | 1,595 ms | **141.91 ms** (138.12–147.02) | 23.52 ms (22.97–28.42) | 362 | manual |
+| **Safe Rust (`-C opt-level=3 -C target-cpu=native`)** | 213.5 KB | **799 ms** | 146.53 ms (143.72–152.32) | 34.63 ms (34.17–36.85) | 382 | 0 |
+| **Upstream `erincatto/box2d-lite` (unmodified)** | 196.0 KB | 2,380 ms | 239.30 ms (232.44–253.96) | — *(1T only)* | — | manual |
 
-*Result:* **2.65× faster** (1T) / **15.69× faster** (PAR) than unmodified upstream Box2D-lite; tied with tuned C++20 (1T) and **1.2% faster** parallel; **1.21× faster** parallel than tuned safe Rust; **2.62×–2.87× smaller binary**; **fastest compile**; **0 `unsafe` blocks**.
+*Result:* **1.66× faster** (1T) / **10.77× faster** (PAR) than unmodified upstream Box2D-lite; beats safe Rust (1T & **1.56× faster** parallel); **5.8% faster** parallel than tuned C++20 (within **1.4%** 1T); **2.54×–2.77× smaller binary**; and **genuinely 0 `unsafe` blocks** (enforced by compiler).
 
 ```powershell
 python benchmarks\projects\tamarin_box2d\benchmark.py

@@ -128,57 +128,59 @@ public void radix_sort(int arr[]) {
         return;
     }
 
-    int temp[] = __builtin_alloc<int>(n);
-    int count[256];
-    int offset[256];
+    unsafe {
+        int temp[] = __builtin_alloc<int>(n);
+        int count[256];
+        int offset[256];
 
-    int src[] = arr;
-    int dst[] = temp;
+        int src[] = arr;
+        int dst[] = temp;
 
-    for (int pass = 0; pass < 4; ++pass) {
-        int shift = pass * 8;
+        for (int pass = 0; pass < 4; ++pass) {
+            int shift = pass * 8;
 
-        for (int i = 0; i < 256; ++i) {
-            count[i] = 0;
+            for (int i = 0; i < 256; ++i) {
+                count[i] = 0;
+            }
+
+            if (pass == 3) {
+                for (isize i = 0isize; i < n; ++i) {
+                    int b = ((src[i] >> 24) ^ 128) & 255;
+                    count[b] = count[b] + 1;
+                }
+            } else {
+                for (isize i = 0isize; i < n; ++i) {
+                    int b = (src[i] >> shift) & 255;
+                    count[b] = count[b] + 1;
+                }
+            }
+
+            offset[0] = 0;
+            for (int i = 1; i < 256; ++i) {
+                offset[i] = offset[i - 1] + count[i - 1];
+            }
+
+            if (pass == 3) {
+                for (isize i = 0isize; i < n; ++i) {
+                    int b = ((src[i] >> 24) ^ 128) & 255;
+                    int pos = offset[b];
+                    __builtin_set_unchecked<int>(dst, pos, src[i]);
+                    offset[b] = pos + 1;
+                }
+            } else {
+                for (isize i = 0isize; i < n; ++i) {
+                    int b = (src[i] >> shift) & 255;
+                    int pos = offset[b];
+                    __builtin_set_unchecked<int>(dst, pos, src[i]);
+                    offset[b] = pos + 1;
+                }
+            }
+
+            int swapTmp[] = src;
+            src = dst;
+            dst = swapTmp;
         }
 
-        if (pass == 3) {
-            for (isize i = 0isize; i < n; ++i) {
-                int b = ((src[i] >> 24) ^ 128) & 255;
-                count[b] = count[b] + 1;
-            }
-        } else {
-            for (isize i = 0isize; i < n; ++i) {
-                int b = (src[i] >> shift) & 255;
-                count[b] = count[b] + 1;
-            }
-        }
-
-        offset[0] = 0;
-        for (int i = 1; i < 256; ++i) {
-            offset[i] = offset[i - 1] + count[i - 1];
-        }
-
-        if (pass == 3) {
-            for (isize i = 0isize; i < n; ++i) {
-                int b = ((src[i] >> 24) ^ 128) & 255;
-                int pos = offset[b];
-                __builtin_set_unchecked<int>(dst, pos, src[i]);
-                offset[b] = pos + 1;
-            }
-        } else {
-            for (isize i = 0isize; i < n; ++i) {
-                int b = (src[i] >> shift) & 255;
-                int pos = offset[b];
-                __builtin_set_unchecked<int>(dst, pos, src[i]);
-                offset[b] = pos + 1;
-            }
-        }
-
-        int swapTmp[] = src;
-        src = dst;
-        dst = swapTmp;
+        __builtin_free(temp);
     }
-
-    __builtin_free(temp);
 }

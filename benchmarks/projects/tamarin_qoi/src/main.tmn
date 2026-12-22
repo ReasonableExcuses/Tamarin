@@ -3,54 +3,11 @@
 // Showcases: Zero-unsafe bounds-checked binary codec, bit-exact parity vs
 //            C++20 & Rust, and deterministic rejection of malformed inputs.
 // ============================================================================
+import std.collections.vec as vec;
 import std.env as env;
 import std.string as str;
 import std.time as time;
 import std.io as io;
-
-struct ByteVec {
-    u8 data[];
-    int cap;
-
-    void init(int n) {
-        this.cap = n;
-        this.data = __builtin_alloc<u8>(n);
-    }
-
-    void release() {
-        if (this.cap > 0) {
-            __builtin_free(this.data);
-            this.data = __builtin_alloc<u8>(0);
-            this.cap = 0;
-        }
-    }
-
-    ~ByteVec() {
-        this.release();
-    }
-};
-
-struct U32Vec {
-    u32 data[];
-    int cap;
-
-    void init(int n) {
-        this.cap = n;
-        this.data = __builtin_alloc<u32>(n);
-    }
-
-    void release() {
-        if (this.cap > 0) {
-            __builtin_free(this.data);
-            this.data = __builtin_alloc<u32>(0);
-            this.cap = 0;
-        }
-    }
-
-    ~U32Vec() {
-        this.release();
-    }
-};
 
 u32 pack_rgba(u8 r, u8 g, u8 b, u8 a) {
     return ((u32)r) | ((u32)g << 8u32) | ((u32)b << 16u32) | ((u32)a << 24u32);
@@ -67,23 +24,23 @@ int qoi_encode(const u8 pixels[], int width, int height, u8 outBuf[], int outCap
     if (numPixelsL <= 0L || numPixelsL > 67108864L) { return -1; }
     int numPixels = (int)numPixelsL;
     int pxLen = numPixels * 4;
-    if (pxLen > (int)len(pixels) || outCap > (int)len(outBuf) || outCap < 22) { return -1; }
+    if ((u64)pxLen > len(pixels) || (u64)outCap > len(outBuf) || outCap < 22) { return -1; }
 
     // 14-byte header: "qoif" + big-endian width + height + channels(4) + colorspace(0)
-    __builtin_set_unchecked<u8>(outBuf, 0, 113u8); // 'q'
-    __builtin_set_unchecked<u8>(outBuf, 1, 111u8); // 'o'
-    __builtin_set_unchecked<u8>(outBuf, 2, 105u8); // 'i'
-    __builtin_set_unchecked<u8>(outBuf, 3, 102u8); // 'f'
-    __builtin_set_unchecked<u8>(outBuf, 4, (u8)(((u32)width >> 24u32) & 255u32));
-    __builtin_set_unchecked<u8>(outBuf, 5, (u8)(((u32)width >> 16u32) & 255u32));
-    __builtin_set_unchecked<u8>(outBuf, 6, (u8)(((u32)width >> 8u32) & 255u32));
-    __builtin_set_unchecked<u8>(outBuf, 7, (u8)((u32)width & 255u32));
-    __builtin_set_unchecked<u8>(outBuf, 8, (u8)(((u32)height >> 24u32) & 255u32));
-    __builtin_set_unchecked<u8>(outBuf, 9, (u8)(((u32)height >> 16u32) & 255u32));
-    __builtin_set_unchecked<u8>(outBuf, 10, (u8)(((u32)height >> 8u32) & 255u32));
-    __builtin_set_unchecked<u8>(outBuf, 11, (u8)((u32)height & 255u32));
-    __builtin_set_unchecked<u8>(outBuf, 12, 4u8);
-    __builtin_set_unchecked<u8>(outBuf, 13, 0u8);
+    outBuf[0] = 113u8; // 'q'
+    outBuf[1] = 111u8; // 'o'
+    outBuf[2] = 105u8; // 'i'
+    outBuf[3] = 102u8; // 'f'
+    outBuf[4] = (u8)(((u32)width >> 24u32) & 255u32);
+    outBuf[5] = (u8)(((u32)width >> 16u32) & 255u32);
+    outBuf[6] = (u8)(((u32)width >> 8u32) & 255u32);
+    outBuf[7] = (u8)((u32)width & 255u32);
+    outBuf[8] = (u8)(((u32)height >> 24u32) & 255u32);
+    outBuf[9] = (u8)(((u32)height >> 16u32) & 255u32);
+    outBuf[10] = (u8)(((u32)height >> 8u32) & 255u32);
+    outBuf[11] = (u8)((u32)height & 255u32);
+    outBuf[12] = 4u8;
+    outBuf[13] = 0u8;
 
     u32 index[64];
     for (int i = 0; i < 64; ++i) { index[i] = 0u32; }
@@ -94,37 +51,39 @@ int qoi_encode(const u8 pixels[], int width, int height, u8 outBuf[], int outCap
     u8 pa = 255u8;
     u32 prevPx = pack_rgba(pr, pg, pb, pa);
     int run = 0;
-    int p = 14;
-    int maxP = outCap - 8;
-    int lastOff = pxLen - 4;
-
-    for (int off = 0; off < pxLen; off += 4) {
-        if (p + 5 > maxP) { return -1; }
-        u8 r = __builtin_get_unchecked<u8>(pixels, off);
-        u8 g = __builtin_get_unchecked<u8>(pixels, off + 1);
-        u8 b = __builtin_get_unchecked<u8>(pixels, off + 2);
-        u8 a = __builtin_get_unchecked<u8>(pixels, off + 3);
+    u64 p = 14u64;
+    u64 maxP = (u64)(outCap - 8);
+    u64 lastOff = (u64)(pxLen - 4);
+    u64 pxCountU = (u64)numPixels;
+    for (u64 px = 0u64; px < pxCountU; px = px + 1u64) {
+        u64 off = px * 4u64;
+        if (p > maxP || maxP - p < 5u64) { return -1; }
+        // Read highest lane first so LLVM dominates all lower-lane checks.
+        u8 a = pixels[off + 3u64];
+        u8 r = pixels[off];
+        u8 g = pixels[off + 1u64];
+        u8 b = pixels[off + 2u64];
         u32 curPx = pack_rgba(r, g, b, a);
 
         if (curPx == prevPx) {
             run = run + 1;
             if (run == 62 || off == lastOff) {
-                __builtin_set_unchecked<u8>(outBuf, p, (u8)(192 + (run - 1)));
-                p = p + 1;
+                outBuf[p] = (u8)(192 + (run - 1));
+                p = p + 1u64;
                 run = 0;
             }
         } else {
             if (run > 0) {
-                __builtin_set_unchecked<u8>(outBuf, p, (u8)(192 + (run - 1)));
-                p = p + 1;
+                outBuf[p] = (u8)(192 + (run - 1));
+                p = p + 1u64;
                 run = 0;
             }
             int idx = qoi_hash(r, g, b, a);
-            if (__builtin_get_unchecked<u32>(index, idx) == curPx) {
-                __builtin_set_unchecked<u8>(outBuf, p, (u8)idx);
-                p = p + 1;
+            if (index[idx] == curPx) {
+                outBuf[p] = (u8)idx;
+                p = p + 1u64;
             } else {
-                __builtin_set_unchecked<u32>(index, idx, curPx);
+                index[idx] = curPx;
                 if (a == pa) {
                     int vr = (int)r - (int)pr;
                     int vg = (int)g - (int)pg;
@@ -132,26 +91,26 @@ int qoi_encode(const u8 pixels[], int width, int height, u8 outBuf[], int outCap
                     int vgr = vr - vg;
                     int vgb = vb - vg;
                     if (vr > -3 && vr < 2 && vg > -3 && vg < 2 && vb > -3 && vb < 2) {
-                        __builtin_set_unchecked<u8>(outBuf, p, (u8)(64 | ((vr + 2) << 4) | ((vg + 2) << 2) | (vb + 2)));
-                        p = p + 1;
+                        outBuf[p] = (u8)(64 | ((vr + 2) << 4) | ((vg + 2) << 2) | (vb + 2));
+                        p = p + 1u64;
                     } else if (vgr > -9 && vgr < 8 && vg > -33 && vg < 32 && vgb > -9 && vgb < 8) {
-                        __builtin_set_unchecked<u8>(outBuf, p, (u8)(128 | (vg + 32)));
-                        __builtin_set_unchecked<u8>(outBuf, p + 1, (u8)(((vgr + 8) << 4) | (vgb + 8)));
-                        p = p + 2;
+                        outBuf[p + 1u64] = (u8)(((vgr + 8) << 4) | (vgb + 8));
+                        outBuf[p] = (u8)(128 | (vg + 32));
+                        p = p + 2u64;
                     } else {
-                        __builtin_set_unchecked<u8>(outBuf, p, 254u8);
-                        __builtin_set_unchecked<u8>(outBuf, p + 1, r);
-                        __builtin_set_unchecked<u8>(outBuf, p + 2, g);
-                        __builtin_set_unchecked<u8>(outBuf, p + 3, b);
-                        p = p + 4;
+                        outBuf[p + 3u64] = b;
+                        outBuf[p + 2u64] = g;
+                        outBuf[p + 1u64] = r;
+                        outBuf[p] = 254u8;
+                        p = p + 4u64;
                     }
                 } else {
-                    __builtin_set_unchecked<u8>(outBuf, p, 255u8);
-                    __builtin_set_unchecked<u8>(outBuf, p + 1, r);
-                    __builtin_set_unchecked<u8>(outBuf, p + 2, g);
-                    __builtin_set_unchecked<u8>(outBuf, p + 3, b);
-                    __builtin_set_unchecked<u8>(outBuf, p + 4, a);
-                    p = p + 5;
+                    outBuf[p + 4u64] = a;
+                    outBuf[p + 3u64] = b;
+                    outBuf[p + 2u64] = g;
+                    outBuf[p + 1u64] = r;
+                    outBuf[p] = 255u8;
+                    p = p + 5u64;
                 }
             }
             pr = r; pg = g; pb = b; pa = a; prevPx = curPx;
@@ -159,32 +118,32 @@ int qoi_encode(const u8 pixels[], int width, int height, u8 outBuf[], int outCap
     }
 
     // 8-byte end marker: 0,0,0,0,0,0,0,1
-    for (int i = 0; i < 7; ++i) {
-        __builtin_set_unchecked<u8>(outBuf, p + i, 0u8);
+    outBuf[p + 7u64] = 1u8;
+    for (u64 i = 0u64; i < 7u64; i = i + 1u64) {
+        outBuf[p + i] = 0u8;
     }
-    __builtin_set_unchecked<u8>(outBuf, p + 7, 1u8);
-    return p + 8;
+    return (int)(p + 8u64);
 }
 
 // Strict spec-compliant QOI decoder; returns decoded RGBA byte count or -1 on any malformed input.
 int qoi_decode(const u8 data[], int dataLen, u8 outPx[], int outCap, int& outW, int& outH) {
-    if (dataLen < 22 || dataLen > (int)len(data) || outCap > (int)len(outPx)) { return -1; }
-    if (__builtin_get_unchecked<u8>(data, 0) != 113u8 ||
-        __builtin_get_unchecked<u8>(data, 1) != 111u8 ||
-        __builtin_get_unchecked<u8>(data, 2) != 105u8 ||
-        __builtin_get_unchecked<u8>(data, 3) != 102u8) {
+    if (dataLen < 22 || (u64)dataLen > len(data) || outCap < 0 || (u64)outCap > len(outPx)) { return -1; }
+    if (data[0] != 113u8 ||
+        data[1] != 111u8 ||
+        data[2] != 105u8 ||
+        data[3] != 102u8) {
         return -1;
     }
-    u32 w = ((u32)__builtin_get_unchecked<u8>(data, 4) << 24u32) |
-            ((u32)__builtin_get_unchecked<u8>(data, 5) << 16u32) |
-            ((u32)__builtin_get_unchecked<u8>(data, 6) << 8u32) |
-            (u32)__builtin_get_unchecked<u8>(data, 7);
-    u32 h = ((u32)__builtin_get_unchecked<u8>(data, 8) << 24u32) |
-            ((u32)__builtin_get_unchecked<u8>(data, 9) << 16u32) |
-            ((u32)__builtin_get_unchecked<u8>(data, 10) << 8u32) |
-            (u32)__builtin_get_unchecked<u8>(data, 11);
-    u8 ch = __builtin_get_unchecked<u8>(data, 12);
-    u8 cs = __builtin_get_unchecked<u8>(data, 13);
+    u32 w = ((u32)data[4] << 24u32) |
+            ((u32)data[5] << 16u32) |
+            ((u32)data[6] << 8u32) |
+            (u32)data[7];
+    u32 h = ((u32)data[8] << 24u32) |
+            ((u32)data[9] << 16u32) |
+            ((u32)data[10] << 8u32) |
+            (u32)data[11];
+    u8 ch = data[12];
+    u8 cs = data[13];
     if (w == 0u32 || h == 0u32 || (ch != 3u8 && ch != 4u8) || cs > 1u8) { return -1; }
 
     // Overflow-safe dimension check (rejects crafted 0xFFFFFFFF x 0xFFFFFFFF headers!)
@@ -193,18 +152,18 @@ int qoi_decode(const u8 data[], int dataLen, u8 outPx[], int outCap, int& outW, 
     u64 neededBytes = pixelsTotal * 4u64;
     if (neededBytes > (u64)outCap) { return -1; }
 
-    // Validate 8-byte end marker
-    int endOff = dataLen - 8;
-    for (int i = 0; i < 7; ++i) {
-        if (__builtin_get_unchecked<u8>(data, endOff + i) != 0u8) { return -1; }
+    // Validate 8-byte end marker (check last byte first for bounds dominance)
+    u64 endOffU = (u64)(dataLen - 8);
+    if (data[endOffU + 7u64] != 1u8) { return -1; }
+    for (u64 i = 0u64; i < 7u64; i = i + 1u64) {
+        if (data[endOffU + i] != 0u8) { return -1; }
     }
-    if (__builtin_get_unchecked<u8>(data, endOff + 7) != 1u8) { return -1; }
 
     outW = (int)w;
     outH = (int)h;
     int pxLen = (int)neededBytes;
-    int chunksEnd = endOff;
-    int p = 14;
+    u64 chunksEnd = endOffU;
+    u64 p = 14u64;
 
     u32 index[64];
     for (int i = 0; i < 64; ++i) { index[i] = 0u32; }
@@ -216,14 +175,15 @@ int qoi_decode(const u8 data[], int dataLen, u8 outPx[], int outCap, int& outW, 
     u32 curPx = pack_rgba(r, g, b, a);
     int run = 0;
 
-    for (int off = 0; off < pxLen; off += 4) {
+    for (u64 px = 0u64; px < pixelsTotal; px = px + 1u64) {
+        u64 off = px * 4u64;
         if (run > 0) {
             run = run - 1;
         } else if (p < chunksEnd) {
-            u8 b1 = __builtin_get_unchecked<u8>(data, p);
-            p = p + 1;
+            u8 b1 = data[p];
+            p = p + 1u64;
             if (b1 < 64u8) {
-                curPx = __builtin_get_unchecked<u32>(index, (int)b1);
+                curPx = index[(int)b1];
                 r = (u8)(curPx & 255u32);
                 g = (u8)((curPx >> 8u32) & 255u32);
                 b = (u8)((curPx >> 16u32) & 255u32);
@@ -233,42 +193,42 @@ int qoi_decode(const u8 data[], int dataLen, u8 outPx[], int outCap, int& outW, 
                 g = g + ((b1 >> 2u8) & 3u8) - 2u8;
                 b = b + (b1 & 3u8) - 2u8;
                 curPx = pack_rgba(r, g, b, a);
-                __builtin_set_unchecked<u32>(index, qoi_hash(r, g, b, a), curPx);
+                index[qoi_hash(r, g, b, a)] = curPx;
             } else if (b1 < 192u8) {
-                if (p + 1 > chunksEnd) { return -1; }
-                u8 b2 = __builtin_get_unchecked<u8>(data, p);
-                p = p + 1;
+                if (p >= chunksEnd) { return -1; }
+                u8 b2 = data[p];
+                p = p + 1u64;
                 u8 vg = (b1 & 63u8) - 32u8;
                 r = r + vg - 8u8 + ((b2 >> 4u8) & 15u8);
                 g = g + vg;
                 b = b + vg - 8u8 + (b2 & 15u8);
                 curPx = pack_rgba(r, g, b, a);
-                __builtin_set_unchecked<u32>(index, qoi_hash(r, g, b, a), curPx);
+                index[qoi_hash(r, g, b, a)] = curPx;
             } else if (b1 == 254u8) {
-                if (p + 3 > chunksEnd) { return -1; }
-                r = __builtin_get_unchecked<u8>(data, p);
-                g = __builtin_get_unchecked<u8>(data, p + 1);
-                b = __builtin_get_unchecked<u8>(data, p + 2);
-                p = p + 3;
+                if (chunksEnd - p < 3u64) { return -1; }
+                b = data[p + 2u64];
+                g = data[p + 1u64];
+                r = data[p];
+                p = p + 3u64;
                 curPx = pack_rgba(r, g, b, a);
-                __builtin_set_unchecked<u32>(index, qoi_hash(r, g, b, a), curPx);
+                index[qoi_hash(r, g, b, a)] = curPx;
             } else if (b1 == 255u8) {
-                if (p + 4 > chunksEnd) { return -1; }
-                r = __builtin_get_unchecked<u8>(data, p);
-                g = __builtin_get_unchecked<u8>(data, p + 1);
-                b = __builtin_get_unchecked<u8>(data, p + 2);
-                a = __builtin_get_unchecked<u8>(data, p + 3);
-                p = p + 4;
+                if (chunksEnd - p < 4u64) { return -1; }
+                a = data[p + 3u64];
+                b = data[p + 2u64];
+                g = data[p + 1u64];
+                r = data[p];
+                p = p + 4u64;
                 curPx = pack_rgba(r, g, b, a);
-                __builtin_set_unchecked<u32>(index, qoi_hash(r, g, b, a), curPx);
+                index[qoi_hash(r, g, b, a)] = curPx;
             } else {
                 run = (int)(b1 & 63u8);
             }
         }
-        __builtin_set_unchecked<u8>(outPx, off, r);
-        __builtin_set_unchecked<u8>(outPx, off + 1, g);
-        __builtin_set_unchecked<u8>(outPx, off + 2, b);
-        __builtin_set_unchecked<u8>(outPx, off + 3, a);
+        outPx[off + 3u64] = a;
+        outPx[off + 2u64] = b;
+        outPx[off + 1u64] = g;
+        outPx[off] = r;
     }
     return pxLen;
 }
@@ -276,7 +236,7 @@ int qoi_decode(const u8 data[], int dataLen, u8 outPx[], int outCap, int& outW, 
 u64 fnv1a(const u8 data[], int n) {
     u64 h = 14695981039346656037u64;
     for (int i = 0; i < n; ++i) {
-        h = h ^ (u64)__builtin_get_unchecked<u8>(data, i);
+        h = h ^ (u64)data[i];
         h = h * 1099511628211u64;
     }
     return h;
@@ -314,14 +274,15 @@ int run_fuzz_gauntlet(const u8 validEnc[], int validLen, u8 decBuf[], int decCap
     if (qoi_decode(bad, 24, decBuf, decCap, outW, outH) == -1) { rejected = rejected + 1; }
 
     // 6. Corrupted end marker on otherwise valid stream
-    ByteVec corrupt;
-    corrupt.init(validLen);
+    vec::Vec<u8> corruptVec;
+    corruptVec.init_filled(validLen, 0u8);
+    u8 corruptData[] = corruptVec.as_slice();
     for (int i = 0; i < validLen; ++i) {
-        corrupt.data[i] = validEnc[i];
+        corruptData[i] = validEnc[i];
     }
-    corrupt.data[validLen - 1] = 9u8;
-    if (qoi_decode(corrupt.data, validLen, decBuf, decCap, outW, outH) == -1) { rejected = rejected + 1; }
-    corrupt.release();
+    corruptData[validLen - 1] = 9u8;
+    if (qoi_decode(corruptData, validLen, decBuf, decCap, outW, outH) == -1) { rejected = rejected + 1; }
+    corruptVec.release();
 
     // 7. 1,000 pseudorandom mutated buffers (must never crash or corrupt memory)
     u32 rng = 305419896u32;
@@ -347,12 +308,15 @@ int main() {
     int pxLen = W * H * 4;
     int maxEnc = pxLen + W * H + 32;
 
-    ByteVec src;
-    src.init(pxLen);
-    ByteVec enc;
-    enc.init(maxEnc);
-    ByteVec dec;
-    dec.init(pxLen);
+    vec::Vec<u8> srcVec;
+    srcVec.init_filled(pxLen, 0u8);
+    vec::Vec<u8> encVec;
+    encVec.init_filled(maxEnc, 0u8);
+    vec::Vec<u8> decVec;
+    decVec.init_filled(pxLen, 0u8);
+    u8 srcData[] = srcVec.as_slice();
+    u8 encData[] = encVec.as_slice();
+    u8 decData[] = decVec.as_slice();
 
     // Deterministic synthetic image with gradients, flat runs, and noise edges
     // (exercises OP_RUN, OP_INDEX, OP_DIFF, OP_LUMA, OP_RGB, and OP_RGBA).
@@ -360,15 +324,15 @@ int main() {
         for (int x = 0; x < W; ++x) {
             int off = (y * W + x) * 4;
             if ((x & 31) < 12 && (y & 31) < 12) {
-                src.data[off] = 40u8;
-                src.data[off + 1] = 120u8;
-                src.data[off + 2] = 200u8;
-                src.data[off + 3] = 255u8;
+                srcData[off] = 40u8;
+                srcData[off + 1] = 120u8;
+                srcData[off + 2] = 200u8;
+                srcData[off + 3] = 255u8;
             } else {
-                src.data[off] = (u8)((x + y) & 255);
-                src.data[off + 1] = (u8)((x * 3) & 255);
-                src.data[off + 2] = (u8)((y * 5) & 255);
-                src.data[off + 3] = (u8)(((x ^ y) & 15) == 0 ? 180 : 255);
+                srcData[off] = (u8)((x + y) & 255);
+                srcData[off + 1] = (u8)((x * 3) & 255);
+                srcData[off + 2] = (u8)((y * 5) & 255);
+                srcData[off + 3] = (u8)(((x ^ y) & 15) == 0 ? 180 : 255);
             }
         }
     }
@@ -377,7 +341,7 @@ int main() {
     int encLen = 0;
     i64 t0 = time::now_ns();
     for (int r = 0; r < reps; ++r) {
-        encLen = qoi_encode(src.data, W, H, enc.data, maxEnc);
+        encLen = qoi_encode(srcData, W, H, encData, maxEnc);
     }
     i64 t1 = time::now_ns();
     if (encLen <= 0) { return 1; }
@@ -387,20 +351,20 @@ int main() {
     int decLen = 0;
     i64 t2 = time::now_ns();
     for (int r = 0; r < reps; ++r) {
-        decLen = qoi_decode(enc.data, encLen, dec.data, pxLen, outW, outH);
+        decLen = qoi_decode(encData, encLen, decData, pxLen, outW, outH);
     }
     i64 t3 = time::now_ns();
     if (decLen != pxLen || outW != W || outH != H) { return 2; }
 
     // Bit-exact roundtrip verification
     for (int i = 0; i < pxLen; ++i) {
-        if (src.data[i] != dec.data[i]) { return 3; }
+        if (srcData[i] != decData[i]) { return 3; }
     }
 
-    int fuzzOk = run_fuzz_gauntlet(enc.data, encLen, dec.data, pxLen);
+    int fuzzOk = run_fuzz_gauntlet(encData, encLen, decData, pxLen);
     if (fuzzOk != 1006) { return 4; }
 
-    u64 encHash = fnv1a(enc.data, encLen);
+    u64 encHash = fnv1a(encData, encLen);
     double encMs = time::elapsed_ms(t0, t1);
     double decMs = time::elapsed_ms(t2, t3);
     double rawMB = ((double)pxLen * (double)reps) / (1024.0 * 1024.0);
@@ -426,8 +390,8 @@ int main() {
     io::printlnInt(fuzzOk);
     hs.release();
 
-    dec.release();
-    enc.release();
-    src.release();
+    decVec.release();
+    encVec.release();
+    srcVec.release();
     return 0;
 }

@@ -129,10 +129,12 @@ public:
         this.capacity = realCap;
         this.closed = 0;
         this.mask = (long)(realCap - 1);
-        this.buffer = __builtin_alloc<T>(realCap);
-        this.sequence = __builtin_alloc<long>(realCap);
-        for (int i = 0; i < realCap; i++) {
-            __builtin_set_unchecked<long>(this.sequence, i, (long)i);
+        unsafe {
+            this.buffer = __builtin_alloc<T>(realCap);
+            this.sequence = __builtin_alloc<long>(realCap);
+            for (int i = 0; i < realCap; i++) {
+                __builtin_set_unchecked<long>(this.sequence, i, (long)i);
+            }
         }
         this.enqueue_pos = 0;
         this.dequeue_pos = 0;
@@ -144,8 +146,10 @@ public:
 
     void release() {
         if (this.capacity > 0) {
-            __builtin_free(this.buffer);
-            __builtin_free(this.sequence);
+            unsafe {
+                __builtin_free(this.buffer);
+                __builtin_free(this.sequence);
+            }
             this.capacity = 0;
             this.closed = 1;
         }
@@ -173,7 +177,7 @@ public:
             long dif = seq - pos;
             if (dif == 0) {
                 if (__builtin_atomic_cmpxchg<long>(this.enqueue_pos, pos, pos + 1)) {
-                    __builtin_set_unchecked<T>(this.buffer, idx, val);
+                    unsafe { __builtin_set_unchecked<T>(this.buffer, idx, val); }
                     __builtin_atomic_store<long>(this.sequence[idx], pos + 1);
                     return true;
                 }
@@ -206,7 +210,7 @@ public:
             long dif = seq - (pos + 1);
             if (dif == 0) {
                 if (__builtin_atomic_cmpxchg<long>(this.dequeue_pos, pos, pos + 1)) {
-                    outVal = __builtin_get_unchecked<T>(this.buffer, idx);
+                    unsafe { outVal = __builtin_get_unchecked<T>(this.buffer, idx); }
                     __builtin_atomic_store<long>(this.sequence[idx], pos + this.mask + 1);
                     return true;
                 }
@@ -229,17 +233,18 @@ public:
             long dif = seq - (pos + 1);
             if (dif == 0) {
                 if (__builtin_atomic_cmpxchg<long>(this.dequeue_pos, pos, pos + 1)) {
-                    T item = __builtin_get_unchecked<T>(this.buffer, idx);
+                    T item;
+                    unsafe { item = __builtin_get_unchecked<T>(this.buffer, idx); }
                     __builtin_atomic_store<long>(this.sequence[idx], pos + this.mask + 1);
                     return item;
                 }
             } else if (dif < 0) {
                 if (__builtin_atomic_load<int>(this.closed) != 0) {
-                    return __builtin_get_unchecked<T>(this.buffer, 0);
+                    unsafe { return __builtin_get_unchecked<T>(this.buffer, 0); }
                 }
             }
         }
-        return __builtin_get_unchecked<T>(this.buffer, 0);
+        unsafe { return __builtin_get_unchecked<T>(this.buffer, 0); }
     }
 
     bool is_empty() {

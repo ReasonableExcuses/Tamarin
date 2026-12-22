@@ -26,6 +26,7 @@ struct Symbol {
     bool           isPublic     = false;
     bool           isGlobal     = false;
     bool           isAsync      = false;
+    bool           isUnsafe     = false;
     uint64_t       bindingId    = 0; // Unique identity for provenance maps across shadowing.
     uint64_t       regionId     = 0; // Owning lexical region ID, or 0 for stack/global storage.
     ProvenanceSet  provenance;

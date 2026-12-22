@@ -3551,7 +3551,7 @@ TAMARIN_TEST(Sema, Audit_MovesFFIAndConcurrency) {
     EXPECT_TRUE(expectSemaRejects(
         "int main() {\n"
         "    int arr[4] = {1, 2, 3, 4};\n"
-        "    __builtin_free((void*)&arr[0]);\n"
+        "    unsafe { __builtin_free((void*)&arr[0]); }\n"
         "    return 0;\n"
         "}\n",
         "stack"));
@@ -3561,6 +3561,109 @@ TAMARIN_TEST(Sema, Audit_MovesFFIAndConcurrency) {
         "    return 0;\n"
         "}\n",
         "string literal"));
+
+    // Reject unchecked and manual-allocation built-ins outside unsafe context
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    int arr[4] = {1, 2, 3, 4};\n"
+        "    return __builtin_get_unchecked<int>(arr, 0);\n"
+        "}\n",
+        "unsafe"));
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    int arr[4] = {1, 2, 3, 4};\n"
+        "    __builtin_set_unchecked<int>(arr, 0, 9);\n"
+        "    return 0;\n"
+        "}\n",
+        "unsafe"));
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    int buf[] = __builtin_alloc<int>(4);\n"
+        "    return buf.len;\n"
+        "}\n",
+        "unsafe"));
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    int buf[];\n"
+        "    unsafe { buf = __builtin_alloc<int>(4); }\n"
+        "    __builtin_free(buf);\n"
+        "    return 0;\n"
+        "}\n",
+        "unsafe"));
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    int buf[];\n"
+        "    unsafe { buf = __builtin_alloc<int>(4); }\n"
+        "    buf = __builtin_realloc<int>(buf, 8);\n"
+        "    return 0;\n"
+        "}\n",
+        "unsafe"));
+    // Reject calling unsafe function or method outside unsafe
+    EXPECT_TRUE(expectSemaRejects(
+        "unsafe int peek0(int a[]) { return __builtin_get_unchecked<int>(a, 0); }\n"
+        "int main() {\n"
+        "    int a[2] = {1, 2};\n"
+        "    return peek0(a);\n"
+        "}\n",
+        "unsafe"));
+    EXPECT_TRUE(expectSemaRejects(
+        "struct Raw {\n"
+        "    int data[2];\n"
+        "    unsafe int read0() { return __builtin_get_unchecked<int>(this.data, 0); }\n"
+        "};\n"
+        "int main() {\n"
+        "    Raw r;\n"
+        "    r.data[0] = 5;\n"
+        "    return r.read0();\n"
+        "}\n",
+        "unsafe"));
+    // Reject smuggling unsafe capability into a lambda created inside unsafe
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    int a[2] = {1, 2};\n"
+        "    unsafe {\n"
+        "        auto f = () => __builtin_get_unchecked<int>(a, 0);\n"
+        "        return f();\n"
+        "    }\n"
+        "}\n",
+        "unsafe"));
+    // Reject referencing unsafe function pointer outside unsafe
+    EXPECT_TRUE(expectSemaRejects(
+        "unsafe int danger(int x) { return x; }\n"
+        "int main() {\n"
+        "    auto fp = danger;\n"
+        "    return fp(1);\n"
+        "}\n",
+        "unsafe"));
+    // Data-race checks remain enforced even inside unsafe
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    int a[8] = {0, 0, 0, 0, 0, 0, 0, 0};\n"
+        "    unsafe {\n"
+        "        parallel for (int i = 0; i < 8; ++i) {\n"
+        "            __builtin_set_unchecked<int>(a, i, i);\n"
+        "        }\n"
+        "    }\n"
+        "    return 0;\n"
+        "}\n",
+        "data-race"));
+    // Safe bounds-checked memory ops do NOT require unsafe
+    EXPECT_TRUE(expectSemaOk(
+        "int main() {\n"
+        "    int a[4] = {1, 2, 3, 4};\n"
+        "    int b[4];\n"
+        "    __builtin_memset<int>(b, 0, 0, 4);\n"
+        "    __builtin_memcpy<int>(b, 0, a, 0, 4);\n"
+        "    __builtin_memmove<int>(b, 0, b, 0, 4);\n"
+        "    return b[3];\n"
+        "}\n"));
+    // Explicit unsafe block and unsafe function/method calls accepted
+    EXPECT_TRUE(expectSemaOk(
+        "unsafe int peek0(int a[]) { return __builtin_get_unchecked<int>(a, 0); }\n"
+        "int main() {\n"
+        "    int a[2] = {7, 8};\n"
+        "    unsafe { return peek0(a); }\n"
+        "}\n"));
 
     // SEMA-014: parallel for outer field write & spawn conflict rejected; disjoint results[0/1] allowed
     EXPECT_TRUE(expectSemaRejects(

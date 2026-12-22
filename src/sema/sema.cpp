@@ -421,6 +421,7 @@ bool Sema::analyzeModules(const std::vector<std::shared_ptr<driver::Module>>& mo
                             im.isConst, im.isVirtual, im.isOverride, im.isPureVirtual, im.isOperator, im.access, im.loc
                         };
                         md.isAsync = im.isAsync;
+                        md.isUnsafe = im.isUnsafe;
                         targetSd->methods.push_back(std::move(md));
                     }
                 }
@@ -703,6 +704,7 @@ bool Sema::analyzeModules(const std::vector<std::shared_ptr<driver::Module>>& mo
                     .isParameter = false,
                     .isPublic = fn.isPublic,
                     .isAsync = fn.isAsync,
+                    .isUnsafe = fn.isUnsafe,
                     .loc = fn.loc,
                 };
                 modScope->symbols[origName] = sym;
@@ -957,9 +959,11 @@ void Sema::checkFunctionBodies(ast::Program& prog) {
             }
 
             if (fn.body) {
+                if (fn.isUnsafe) checker_.enterUnsafeScope();
                 for (auto& stmt : fn.body->stmts) {
                     checker_.checkStmt(*stmt, retTy);
                 }
+                if (fn.isUnsafe) checker_.exitUnsafeScope();
 
                 FunctionBorrowSummary summary;
                 summary.functionName = fn.name;
@@ -1170,9 +1174,11 @@ void Sema::checkFunctionBodies(ast::Program& prog) {
                     }
                 }
 
+                if (m.isUnsafe) checker_.enterUnsafeScope();
                 for (auto& s : m.body->stmts) {
                     checker_.checkStmt(*s, retTy);
                 }
+                if (m.isUnsafe) checker_.exitUnsafeScope();
 
                 FunctionBorrowSummary mSummary;
                 mSummary.functionName = methodMangled;

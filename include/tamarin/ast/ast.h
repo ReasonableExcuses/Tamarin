@@ -491,8 +491,9 @@ struct ReturnStmt : Stmt {
 
 struct BlockStmt : Stmt {
   std::vector<StmtPtr> stmts;
-  BlockStmt(std::vector<StmtPtr> s, SourceLocation l)
-      : Stmt(StmtKind::Block, l), stmts(std::move(s)) {}
+  bool isUnsafe = false;
+  BlockStmt(std::vector<StmtPtr> s, SourceLocation l, bool unsafeBlock = false)
+      : Stmt(StmtKind::Block, l), stmts(std::move(s)), isUnsafe(unsafeBlock) {}
 };
 
 struct IfStmt : Stmt {
@@ -835,6 +836,7 @@ struct FunctionDecl : Decl {
   bool isAsync = false;
   bool isVariadic = false;
   bool isStatic = false;
+  bool isUnsafe = false;
   FunctionDecl(TypePtr ret, std::string n, std::vector<ParamDecl> p,
                std::unique_ptr<BlockStmt> b, SourceLocation l, bool pub = false,
                bool noInline = false, bool alwaysInline = false)
@@ -889,6 +891,7 @@ struct MethodDecl {
   AccessSpecifier access = AccessSpecifier::Public;
   SourceLocation loc;
   bool isAsync = false;
+  bool isUnsafe = false;
   std::vector<std::string> typeParams;
   std::vector<std::pair<std::string, std::string>> traitBounds;
 };

@@ -3,6 +3,7 @@
 // Showcases: std.fs (read_dir, is_dir, is_file, metadata_size), std.env (args),
 //            std.file, std.string, std.time, std.io — ZERO unsafe blocks.
 // ============================================================================
+import std.collections.vec as vec;
 import std.env as env;
 import std.fs as fs;
 import std.file as file;
@@ -72,44 +73,52 @@ int horspool_find(const u8 buf[], int bufLen, int start,
                   const u8 pat[], int patLen, const int skip[],
                   const u8 lowerTab[], bool ignoreCase) {
     if (patLen <= 0 || start < 0 || bufLen - start < patLen) { return -1; }
-    if (bufLen > (int)len(buf) || patLen > (int)len(pat) || (int)len(skip) < 256 || (int)len(lowerTab) < 256) { return -1; }
-    int last = patLen - 1;
-    int maxPos = bufLen - patLen;
-    int pos = start;
+    if (bufLen < 0 || (u64)bufLen > len(buf) || (u64)patLen > len(pat) || len(skip) < 256u64 || len(lowerTab) < 256u64) { return -1; }
+    u64 bufLenU = (u64)bufLen;
+    u64 patLenU = (u64)patLen;
+    u64 last = patLenU - 1u64;
+    u64 maxPos = bufLenU - patLenU;
+    u64 pos = (u64)start;
 
     if (!ignoreCase) {
-        u8 lastByte = __builtin_get_unchecked<u8>(pat, last);
+        u8 lastByte = pat[last];
         while (pos <= maxPos) {
-            u8 c = __builtin_get_unchecked<u8>(buf, pos + last);
+            u8 c = buf[pos + last];
             if (c == lastByte) {
-                int j = last - 1;
-                while (j >= 0 && __builtin_get_unchecked<u8>(buf, pos + j) == __builtin_get_unchecked<u8>(pat, j)) {
-                    j = j - 1;
+                u64 j = last;
+                while (j > 0u64) {
+                    j = j - 1u64;
+                    if (buf[pos + j] != pat[j]) {
+                        j = patLenU;
+                        break;
+                    }
                 }
-                if (j < 0) {
-                    return pos;
+                if (j == 0u64) {
+                    return (int)pos;
                 }
             }
-            pos = pos + __builtin_get_unchecked<int>(skip, (int)c);
+            pos = pos + (u64)skip[(int)c];
         }
         return -1;
     }
 
-    u8 lastLo = __builtin_get_unchecked<u8>(lowerTab, (int)__builtin_get_unchecked<u8>(pat, last));
+    u8 lastLo = lowerTab[(int)pat[last]];
     while (pos <= maxPos) {
-        u8 c = __builtin_get_unchecked<u8>(buf, pos + last);
-        if (__builtin_get_unchecked<u8>(lowerTab, (int)c) == lastLo) {
-            int j = last - 1;
-            while (j >= 0 &&
-                   __builtin_get_unchecked<u8>(lowerTab, (int)__builtin_get_unchecked<u8>(buf, pos + j)) ==
-                   __builtin_get_unchecked<u8>(lowerTab, (int)__builtin_get_unchecked<u8>(pat, j))) {
-                j = j - 1;
+        u8 c = buf[pos + last];
+        if (lowerTab[(int)c] == lastLo) {
+            u64 j = last;
+            while (j > 0u64) {
+                j = j - 1u64;
+                if (lowerTab[(int)buf[pos + j]] != lowerTab[(int)pat[j]]) {
+                    j = patLenU;
+                    break;
+                }
             }
-            if (j < 0) {
-                return pos;
+            if (j == 0u64) {
+                return (int)pos;
             }
         }
-        pos = pos + __builtin_get_unchecked<int>(skip, (int)c);
+        pos = pos + (u64)skip[(int)c];
     }
     return -1;
 }
@@ -150,31 +159,24 @@ void print_match_line(const char path[], int lineNum, const u8 buf[], int bufLen
 }
 
 struct ByteBuf {
-    u8 data[];
-    int cap;
+    vec::Vec<u8> buf;
 
     void init(int initialCap) {
-        this.cap = initialCap;
-        this.data = __builtin_alloc<u8>(initialCap);
+        this.buf.init_filled(initialCap, 0u8);
     }
 
     void ensure(int need) {
-        if (need <= this.cap) { return; }
-        int newCap = this.cap;
+        if (need <= this.buf.size()) { return; }
+        int newCap = this.buf.size();
         if (newCap < 65536) { newCap = 65536; }
         while (newCap < need) {
             newCap = newCap * 2;
         }
-        this.data = __builtin_realloc<u8>(this.data, newCap);
-        this.cap = newCap;
+        this.buf.resize(newCap, 0u8);
     }
 
     void release() {
-        if (this.cap > 0) {
-            __builtin_free(this.data);
-            this.data = __builtin_alloc<u8>(0);
-            this.cap = 0;
-        }
+        this.buf.release();
     }
 
     ~ByteBuf() {
@@ -203,12 +205,13 @@ void search_file(const char path[], long knownSize,
     if (!f.open(path, "rb")) {
         return;
     }
-    int n = f.read_bytes(scratch.data, need);
+    u8 buf[] = scratch.buf.as_slice();
+    int n = f.read_bytes(buf, need);
     f.close();
     if (n <= 0) {
         return;
     }
-    if (is_binary_prefix(scratch.data, n)) {
+    if (is_binary_prefix(buf, n)) {
         return;
     }
 
@@ -221,23 +224,23 @@ void search_file(const char path[], long knownSize,
     int lastCounted = 0;
 
     while (pos <= n - patLen) {
-        int hit = horspool_find(scratch.data, n, pos, pat, patLen, skip, lowerTab, ignoreCase);
+        int hit = horspool_find(buf, n, pos, pat, patLen, skip, lowerTab, ignoreCase);
         if (hit < 0) {
             break;
         }
-        lineNum = lineNum + count_newlines(scratch.data, lastCounted, hit);
+        lineNum = lineNum + count_newlines(buf, lastCounted, hit);
         lastCounted = hit;
         fileMatches = fileMatches + 1;
         totalMatches = totalMatches + 1L;
         lineSum = lineSum + (long)lineNum;
 
         if (!benchMode && !countOnly) {
-            print_match_line(path, lineNum, scratch.data, n, hit);
+            print_match_line(path, lineNum, buf, n, hit);
         }
 
         // Advance to start of next line so each matching line counts once.
         int nl = hit;
-        while (nl < n && scratch.data[nl] != 10u8) {
+        while (nl < n && buf[nl] != 10u8) {
             nl = nl + 1;
         }
         if (nl >= n) {

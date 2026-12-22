@@ -1,15 +1,15 @@
 // std.mem - Heap allocation, raw memory ops, and unchecked slice accessors.
 
-// Allocates count elements; caller owns the returned slice and must call free().
-public T[] alloc<T>(int count) {
+// Allocates count uninitialized elements; caller owns the returned slice and must call free().
+unsafe public T[] alloc<T>(int count) {
     return __builtin_alloc<T>(count);
 }
 
-public T[] realloc<T>(T slice[], int newCount) {
+unsafe public T[] realloc<T>(T slice[], int newCount) {
     return __builtin_realloc<T>(slice, newCount);
 }
 
-public void free<T>(T slice[]) {
+unsafe public void free<T>(T slice[]) {
     __builtin_free(slice);
 }
 
@@ -26,10 +26,10 @@ public void set<T>(T dst[], int dstOffset, int byteVal, int count) {
 }
 
 // Skips bounds checking; caller must guarantee 0 <= idx < len(slice).
-public T get_unchecked<T>(const T slice[], int idx) {
+unsafe public T get_unchecked<T>(const T slice[], int idx) {
     return __builtin_get_unchecked<T>(slice, idx);
 }
 
-public void set_unchecked<T>(T slice[], int idx, T val) {
+unsafe public void set_unchecked<T>(T slice[], int idx, T val) {
     __builtin_set_unchecked<T>(slice, idx, val);
 }

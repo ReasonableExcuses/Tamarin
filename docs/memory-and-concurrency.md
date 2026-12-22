@@ -80,3 +80,16 @@ Passing safe stack buffers to strictly non-escaping, non-aliasing libc and Tamar
 ## 6. Region Arenas (`region`)
 
 Scoped page-backed bump arenas (`region Arena { ... }`) provide O(1) bump allocation and bulk page reclamation on scope exit, with escape checks preventing arena pointers from outliving the `region` block.
+
+---
+
+## 7. Explicit `unsafe` Safety Boundary
+
+Low-level unchecked and manual-allocation primitives cannot be called in safe code and require an explicit `unsafe { ... }` block or `unsafe` function/method qualifier:
+- Raw heap allocation/deallocation: `__builtin_alloc` (`mem::alloc`), `__builtin_realloc` (`mem::realloc`), `__builtin_free` (`mem::free`).
+- Unchecked slice access: `__builtin_get_unchecked` (`mem::get_unchecked`, `Vec::get_unchecked`, `String::get_unchecked`), `__builtin_set_unchecked` (`mem::set_unchecked`, `Vec::push_unchecked`, `Vec::set_unchecked`, `String::set_unchecked`).
+- Calling an `unsafe` function/method or referencing an `unsafe` function pointer.
+
+Standard library containers (`Vec<T>`, `String`, `HashMap<K, V>`, `BTreeMap<K, V>`, `Deque<T>`, `BinaryHeap<T>`, `BitSet`, `Channel<T>`, `JsonDocument`) encapsulate narrow internal `unsafe` blocks while keeping their public APIs safe (including zero-initialized `Vec::init_filled` and `Vec::resize`).
+
+Bounds-checked bulk memory operations (`__builtin_memcpy`, `__builtin_memmove`, `__builtin_memset`) remain **safe**. Inside `unsafe { ... }`, borrow checking, lifetime escape checks, definite initialization, and `parallel for` data-race restrictions remain **strictly enforced**; lambdas cannot smuggle an outer `unsafe` scope.
