@@ -53,22 +53,21 @@ jobs:
         run: |
           cmake --build build-asan --target tamarin tamarin_tests --parallel
 
+      - name: Build plain runtime archives for generated test binaries
+        run: |
+          cmake -B build-runtime -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLLVM_DIR="${{ env.LLVM_DIR }}"
+          cmake --build build-runtime --target tamarin_runtime tamarin_runtime_static --parallel
+
       - name: Run unit tests under ASan + UBSan
         env:
           ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1:abort_on_error=1"
           UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
         run: |
-          cat <<'EOF' > /tmp/asan-clang
-          #!/usr/bin/env bash
-          for arg in "$@"; do
-            if [[ "$arg" == *tamarin_runtime* ]]; then
-              exec clang "$@" -fsanitize=address,undefined
-            fi
-          done
-          exec clang "$@"
-          EOF
-          chmod +x /tmp/asan-clang
-          TAMARIN_CLANG=/tmp/asan-clang ./build-asan/tamarin_tests
+          TAMARIN_RUNTIME_LIB="$PWD/build-runtime/libtamarin_runtime.a" \
+          TAMARIN_RUNTIME_STATIC_LIB="$PWD/build-runtime/libtamarin_runtime_static.a" \
+          ./build-asan/tamarin_tests
 
       - name: Run compiler fuzz smoke test under ASan + UBSan
         env:
