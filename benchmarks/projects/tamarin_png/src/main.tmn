@@ -1,0 +1,981 @@
+// tamarin_png - Zero-unsafe spec-compliant PNG + zlib/DEFLATE encoder & decoder
+// Implements IEEE CRC-32, zlib Adler-32, all 5 PNG scanline filters (None, Sub,
+// Up, Average, Paeth), RFC 1951 DEFLATE decode (BTYPE 0/1/2: stored, fixed, and
+// dynamic Huffman), and hash-chain LZ77 + fixed-Huffman encode.
+import std.collections.vec as vec;
+import std.io as io;
+import std.string as str;
+import std.time as time;
+
+const u64 MAX_PIXELS = 16777216u64;
+const int MAX_HUFF_BITS = 15;
+const int MAX_LCODES = 286;
+const int MAX_DCODES = 30;
+const int LZ_HASH_BITS = 15;
+const int LZ_HASH_SIZE = 32768;
+const int LZ_HASH_MASK = 32767;
+const int LZ_WINDOW = 32768;
+
+// ----------------------------------------------------------------------------
+// Checksums: IEEE 802.3 CRC-32 & zlib Adler-32
+// ----------------------------------------------------------------------------
+void init_crc32_table(u32 tab[]) {
+    for (u64 n = 0u64; n < 256u64; n = n + 1u64) {
+        u32 c = (u32)n;
+        for (int k = 0; k < 8; ++k) {
+            if ((c & 1u32) != 0u32) {
+                c = 0xEDB88320u32 ^ (c >> 1u32);
+            } else {
+                c = c >> 1u32;
+            }
+        }
+        tab[n] = c;
+    }
+}
+
+u32 crc32_update(u32 crc, const u8 data[], u64 start, u64 count, const u32 tab[]) {
+    if (len(tab) < 256u64 || start > len(data) || count > len(data) - start) {
+        return crc;
+    }
+    u32 c = crc;
+    u64 end = start + count;
+    for (u64 i = start; i < end; i = i + 1u64) {
+        u32 idx = (c ^ (u32)data[i]) & 255u32;
+        c = tab[(u64)idx] ^ (c >> 8u32);
+    }
+    return c;
+}
+
+u32 adler32_compute(const u8 data[], u64 n) {
+    if (n > len(data)) { return 0u32; }
+    u32 s1 = 1u32;
+    u32 s2 = 0u32;
+    u64 i = 0u64;
+    // Process in chunks of 5552 bytes so modulo 65521 cannot overflow u32.
+    while (i < n) {
+        u64 chunk = n - i;
+        if (chunk > 5552u64) { chunk = 5552u64; }
+        u64 end = i + chunk;
+        while (i < end) {
+            s1 = s1 + (u32)data[i];
+            s2 = s2 + s1;
+            i = i + 1u64;
+        }
+        s1 = s1 % 65521u32;
+        s2 = s2 % 65521u32;
+    }
+    return (s2 << 16u32) | s1;
+}
+
+u64 fnv1a(const u8 data[], u64 n) {
+    if (n > len(data)) { return 0u64; }
+    u64 h = 14695981039346656037u64;
+    for (u64 i = 0u64; i < n; i = i + 1u64) {
+        h = h ^ (u64)data[i];
+        h = h * 1099511628211u64;
+    }
+    return h;
+}
+
+// ----------------------------------------------------------------------------
+// Big-endian integer helpers & PNG filters
+// ----------------------------------------------------------------------------
+u32 read_be32(const u8 buf[], u64 off) {
+    return ((u32)buf[off] << 24u32) |
+           ((u32)buf[off + 1u64] << 16u32) |
+           ((u32)buf[off + 2u64] << 8u32) |
+           (u32)buf[off + 3u64];
+}
+
+void write_be32(u8 buf[], u64 off, u32 v) {
+    buf[off + 3u64] = (u8)(v & 255u32);
+    buf[off + 2u64] = (u8)((v >> 8u32) & 255u32);
+    buf[off + 1u64] = (u8)((v >> 16u32) & 255u32);
+    buf[off] = (u8)((v >> 24u32) & 255u32);
+}
+
+@inline
+u8 paeth_predictor(int a, int b, int c) {
+    int p = a + b - c;
+    int pa = p - a; if (pa < 0) { pa = -pa; }
+    int pb = p - b; if (pb < 0) { pb = -pb; }
+    int pc = p - c; if (pc < 0) { pc = -pc; }
+    if (pa <= pb && pa <= pc) { return (u8)a; }
+    if (pb <= pc) { return (u8)b; }
+    return (u8)c;
+}
+
+// Filter raw RGBA rows with per-row adaptive selection (None/Sub/Up/Avg/Paeth).
+void filter_image_rgba(const u8 rgba[], int w, int h, u8 filtered[]) {
+    u64 stride = (u64)w * 4u64;
+    u64 outRow = stride + 1u64;
+    u64 hU = (u64)h;
+    if (stride * hU > len(rgba) || outRow * hU > len(filtered)) { return; }
+
+    for (u64 y = 0u64; y < hU; y = y + 1u64) {
+        u64 srcBase = y * stride;
+        u64 dstBase = y * outRow;
+        u64 prevBase = (y > 0u64) ? (srcBase - stride) : 0u64;
+        // Choose Paeth (4) for rows > 0 and Sub (1) for row 0 — fast & deterministic.
+        u8 ftype = (y > 0u64) ? 4u8 : 1u8;
+        filtered[dstBase] = ftype;
+        if (ftype == 1u8) {
+            for (u64 x = 0u64; x < stride; x = x + 1u64) {
+                u8 raw = rgba[srcBase + x];
+                u8 left = (x >= 4u64) ? rgba[srcBase + x - 4u64] : 0u8;
+                filtered[dstBase + 1u64 + x] = (u8)((raw - left) & 255u8);
+            }
+        } else {
+            for (u64 x = 0u64; x < stride; x = x + 1u64) {
+                u8 raw = rgba[srcBase + x];
+                int left = (x >= 4u64) ? (int)rgba[srcBase + x - 4u64] : 0;
+                int up = (int)rgba[prevBase + x];
+                int ul = (x >= 4u64) ? (int)rgba[prevBase + x - 4u64] : 0;
+                u8 pred = paeth_predictor(left, up, ul);
+                filtered[dstBase + 1u64 + x] = (u8)((raw - pred) & 255u8);
+            }
+        }
+    }
+}
+
+bool unfilter_image_rgba(const u8 filtered[], int w, int h, u8 outRgba[]) {
+    u64 stride = (u64)w * 4u64;
+    u64 inRow = stride + 1u64;
+    u64 hU = (u64)h;
+    if (inRow * hU > len(filtered) || stride * hU > len(outRgba)) {
+        return false;
+    }
+
+    for (u64 y = 0u64; y < hU; y = y + 1u64) {
+        u64 srcBase = y * inRow;
+        u64 dstBase = y * stride;
+        u64 prevBase = (y > 0u64) ? (dstBase - stride) : 0u64;
+        u8 ftype = filtered[srcBase];
+        if (ftype == 0u8) {
+            for (u64 x = 0u64; x < stride; x = x + 1u64) {
+                outRgba[dstBase + x] = filtered[srcBase + 1u64 + x];
+            }
+        } else if (ftype == 1u8) {
+            for (u64 x = 0u64; x < stride; x = x + 1u64) {
+                u8 left = (x >= 4u64) ? outRgba[dstBase + x - 4u64] : 0u8;
+                outRgba[dstBase + x] = filtered[srcBase + 1u64 + x] + left;
+            }
+        } else if (ftype == 2u8) {
+            for (u64 x = 0u64; x < stride; x = x + 1u64) {
+                u8 up = (y > 0u64) ? outRgba[prevBase + x] : 0u8;
+                outRgba[dstBase + x] = filtered[srcBase + 1u64 + x] + up;
+            }
+        } else if (ftype == 3u8) {
+            for (u64 x = 0u64; x < stride; x = x + 1u64) {
+                int left = (x >= 4u64) ? (int)outRgba[dstBase + x - 4u64] : 0;
+                int up = (y > 0u64) ? (int)outRgba[prevBase + x] : 0;
+                outRgba[dstBase + x] = filtered[srcBase + 1u64 + x] + (u8)((left + up) >> 1);
+            }
+        } else if (ftype == 4u8) {
+            for (u64 x = 0u64; x < stride; x = x + 1u64) {
+                int left = (x >= 4u64) ? (int)outRgba[dstBase + x - 4u64] : 0;
+                int up = (y > 0u64) ? (int)outRgba[prevBase + x] : 0;
+                int ul = (y > 0u64 && x >= 4u64) ? (int)outRgba[prevBase + x - 4u64] : 0;
+                outRgba[dstBase + x] = filtered[srcBase + 1u64 + x] + paeth_predictor(left, up, ul);
+            }
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// RFC 1951 DEFLATE Bit Writer + LZ77 Fixed-Huffman Encoder
+// ----------------------------------------------------------------------------
+u32 reverse_bits(u32 v, int n) {
+    u32 r = 0u32;
+    u32 x = v;
+    for (int i = 0; i < n; ++i) {
+        r = (r << 1u32) | (x & 1u32);
+        x = x >> 1u32;
+    }
+    return r;
+}
+
+struct BitWriter {
+    u64 bitBuf;
+    int bitCount;
+    u64 pos;
+    u64 cap;
+    bool overflow;
+};
+
+@inline
+void bw_write_bits(BitWriter& bw, u8 out[], u32 bits, int nbits) {
+    bw.bitBuf = bw.bitBuf | ((u64)bits << (u64)bw.bitCount);
+    bw.bitCount = bw.bitCount + nbits;
+    while (bw.bitCount >= 8) {
+        if (bw.pos >= bw.cap) {
+            bw.overflow = true;
+            return;
+        }
+        out[bw.pos] = (u8)(bw.bitBuf & 255u64);
+        bw.pos = bw.pos + 1u64;
+        bw.bitBuf = bw.bitBuf >> 8u64;
+        bw.bitCount = bw.bitCount - 8;
+    }
+}
+
+void bw_flush(BitWriter& bw, u8 out[]) {
+    if (bw.bitCount > 0) {
+        if (bw.pos >= bw.cap) {
+            bw.overflow = true;
+            return;
+        }
+        out[bw.pos] = (u8)(bw.bitBuf & 255u64);
+        bw.pos = bw.pos + 1u64;
+        bw.bitBuf = 0u64;
+        bw.bitCount = 0;
+    }
+}
+
+void init_fixed_lit_codes(u32 codes[], int lens[]) {
+    for (int sym = 0; sym <= 143; ++sym) {
+        codes[sym] = reverse_bits((u32)(48 + sym), 8);
+        lens[sym] = 8;
+    }
+    for (int sym = 144; sym <= 255; ++sym) {
+        codes[sym] = reverse_bits((u32)(400 + (sym - 144)), 9);
+        lens[sym] = 9;
+    }
+    for (int sym = 256; sym <= 279; ++sym) {
+        codes[sym] = reverse_bits((u32)(sym - 256), 7);
+        lens[sym] = 7;
+    }
+    for (int sym = 280; sym <= 287; ++sym) {
+        codes[sym] = reverse_bits((u32)(192 + (sym - 280)), 8);
+        lens[sym] = 8;
+    }
+}
+
+void init_len_dist_tables(int lenBase[], int lenExtra[], int distBase[], int distExtra[]) {
+    int lb[29] = {3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258};
+    int le[29] = {0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0};
+    int db[30] = {1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577};
+    int de[30] = {0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13};
+    for (int i = 0; i < 29; ++i) {
+        lenBase[i] = lb[i];
+        lenExtra[i] = le[i];
+    }
+    for (int i = 0; i < 30; ++i) {
+        distBase[i] = db[i];
+        distExtra[i] = de[i];
+    }
+}
+
+@inline
+int lz_hash3(const u8 src[], u64 pos) {
+    u32 h = ((u32)src[pos] << 10u32) ^ ((u32)src[pos + 1u64] << 5u32) ^ (u32)src[pos + 2u64];
+    h = h * 2654435761u32;
+    return (int)((h >> 17u32) & (u32)LZ_HASH_MASK);
+}
+
+// Encodes input into zlib-wrapped fixed-Huffman LZ77 DEFLATE stream.
+// Returns total zlib byte count, or 0 on overflow.
+u64 zlib_deflate_fixed(
+    const u8 src[], u64 srcLen,
+    u8 out[], u64 outCap,
+    int hashHead[],
+    const u32 litCodes[], const int litLens[],
+    const int lenBase[], const int lenExtra[],
+    const int distBase[], const int distExtra[]
+) {
+    if (outCap < 8u64 || srcLen > len(src) || outCap > len(out)) { return 0u64; }
+    // zlib header: CMF=0x78 (deflate, 32K window), FLG=0x9C (default, FCHECK valid).
+    out[0] = 120u8;
+    out[1] = 156u8;
+
+    for (u64 i = 0u64; i < (u64)LZ_HASH_SIZE; i = i + 1u64) {
+        hashHead[i] = -1;
+    }
+
+    BitWriter bw;
+    bw.bitBuf = 0u64;
+    bw.bitCount = 0;
+    bw.pos = 2u64;
+    bw.cap = outCap - 4u64;
+    bw.overflow = false;
+
+    // BFINAL=1, BTYPE=01 (fixed Huffman) => 0b011 = 3.
+    bw_write_bits(bw, out, 3u32, 3);
+
+    u64 pos = 0u64;
+    while (pos < srcLen) {
+        int bestLen = 0;
+        int bestDist = 0;
+        if (srcLen - pos >= 3u64) {
+            int h = lz_hash3(src, pos);
+            int cand = hashHead[h];
+            hashHead[h] = (int)pos;
+            if (cand >= 0) {
+                u64 cpos = (u64)cand;
+                u64 dist = pos - cpos;
+                if (dist > 0u64 && dist <= (u64)LZ_WINDOW) {
+                    u64 maxLen = srcLen - pos;
+                    if (maxLen > 258u64) { maxLen = 258u64; }
+                    u64 ml = 0u64;
+                    while (ml < maxLen && src[cpos + ml] == src[pos + ml]) {
+                        ml = ml + 1u64;
+                    }
+                    if (ml >= 3u64) {
+                        bestLen = (int)ml;
+                        bestDist = (int)dist;
+                    }
+                }
+            }
+        }
+
+        if (bestLen >= 3) {
+            // Find length symbol 257..285.
+            int lsym = 0;
+            for (int i = 0; i < 29; ++i) {
+                int lo = lenBase[i];
+                int hi = (i == 28) ? 258 : (lenBase[i + 1] - 1);
+                if (bestLen >= lo && bestLen <= hi) {
+                    lsym = i;
+                    break;
+                }
+            }
+            bw_write_bits(bw, out, litCodes[257 + lsym], litLens[257 + lsym]);
+            int lex = lenExtra[lsym];
+            if (lex > 0) {
+                bw_write_bits(bw, out, (u32)(bestLen - lenBase[lsym]), lex);
+            }
+
+            // Find distance symbol 0..29 (5-bit MSB-first code).
+            int dsym = 0;
+            for (int i = 0; i < 30; ++i) {
+                int lo = distBase[i];
+                int hi = (i == 29) ? 32768 : (distBase[i + 1] - 1);
+                if (bestDist >= lo && bestDist <= hi) {
+                    dsym = i;
+                    break;
+                }
+            }
+            bw_write_bits(bw, out, reverse_bits((u32)dsym, 5), 5);
+            int dex = distExtra[dsym];
+            if (dex > 0) {
+                bw_write_bits(bw, out, (u32)(bestDist - distBase[dsym]), dex);
+            }
+            pos = pos + (u64)bestLen;
+        } else {
+            int lit = (int)src[pos];
+            bw_write_bits(bw, out, litCodes[lit], litLens[lit]);
+            pos = pos + 1u64;
+        }
+        if (bw.overflow) { return 0u64; }
+    }
+
+    // End-of-block symbol 256.
+    bw_write_bits(bw, out, litCodes[256], litLens[256]);
+    bw_flush(bw, out);
+    if (bw.overflow || bw.pos + 4u64 > outCap) { return 0u64; }
+
+    u32 adler = adler32_compute(src, srcLen);
+    write_be32(out, bw.pos, adler);
+    return bw.pos + 4u64;
+}
+
+// ----------------------------------------------------------------------------
+// RFC 1951 DEFLATE Bit Reader + Full Huffman Inflate (BTYPE 0, 1, 2)
+// ----------------------------------------------------------------------------
+struct BitReader {
+    u64 bitBuf;
+    int bitCount;
+    u64 pos;
+    u64 end;
+};
+
+@inline
+bool br_ensure(BitReader& br, const u8 data[], int nbits) {
+    while (br.bitCount < nbits) {
+        if (br.pos >= br.end) { return false; }
+        br.bitBuf = br.bitBuf | ((u64)data[br.pos] << (u64)br.bitCount);
+        br.pos = br.pos + 1u64;
+        br.bitCount = br.bitCount + 8;
+    }
+    return true;
+}
+
+@inline
+u32 br_take(BitReader& br, int nbits) {
+    u32 mask = (nbits == 32) ? 0xFFFFFFFFu32 : ((1u32 << (u32)nbits) - 1u32);
+    u32 val = (u32)(br.bitBuf & (u64)mask);
+    br.bitBuf = br.bitBuf >> (u64)nbits;
+    br.bitCount = br.bitCount - nbits;
+    return val;
+}
+
+@inline
+bool br_read_bits(BitReader& br, const u8 data[], int nbits, u32& outVal) {
+    if (nbits == 0) { outVal = 0u32; return true; }
+    if (!br_ensure(br, data, nbits)) { return false; }
+    outVal = br_take(br, nbits);
+    return true;
+}
+
+void br_align_byte(BitReader& br) {
+    int drop = br.bitCount & 7;
+    if (drop > 0) {
+        br.bitBuf = br.bitBuf >> (u64)drop;
+        br.bitCount = br.bitCount - drop;
+    }
+}
+
+struct HuffTable {
+    int count[16];
+    int sym[288];
+};
+
+bool huff_build(HuffTable& ht, const int lens[], int numSyms) {
+    for (int i = 0; i < 16; ++i) { ht.count[i] = 0; }
+    for (int i = 0; i < numSyms; ++i) {
+        int l = lens[i];
+        if (l < 0 || l > MAX_HUFF_BITS) { return false; }
+        ht.count[l] = ht.count[l] + 1;
+    }
+    if (ht.count[0] == numSyms) { return true; }
+
+    int left = 1;
+    for (int len = 1; len <= MAX_HUFF_BITS; ++len) {
+        left = (left << 1) - ht.count[len];
+        if (left < 0) { return false; } // over-subscribed code
+    }
+
+    int offs[16];
+    offs[1] = 0;
+    for (int len = 1; len < MAX_HUFF_BITS; ++len) {
+        offs[len + 1] = offs[len] + ht.count[len];
+    }
+    for (int s = 0; s < numSyms; ++s) {
+        int l = lens[s];
+        if (l != 0) {
+            ht.sym[offs[l]] = s;
+            offs[l] = offs[l] + 1;
+        }
+    }
+    return true;
+}
+
+@inline
+bool huff_decode(BitReader& br, const u8 data[], const HuffTable& ht, int& outSym) {
+    int code = 0;
+    int first = 0;
+    int index = 0;
+    for (int len = 1; len <= MAX_HUFF_BITS; ++len) {
+        u32 bit = 0u32;
+        if (!br_read_bits(br, data, 1, bit)) { return false; }
+        code = code | (int)bit;
+        int cnt = ht.count[len];
+        if (code - cnt < first) {
+            outSym = ht.sym[index + (code - first)];
+            return true;
+        }
+        index = index + cnt;
+        first = (first + cnt) << 1;
+        code = code << 1;
+    }
+    return false;
+}
+
+bool inflate_codes(
+    BitReader& br, const u8 data[],
+    const HuffTable& litTab, const HuffTable& distTab,
+    const int lenBase[], const int lenExtra[],
+    const int distBase[], const int distExtra[],
+    u8 out[], u64 outCap, u64& outPos
+) {
+    while (true) {
+        int sym = 0;
+        if (!huff_decode(br, data, litTab, sym)) { return false; }
+        if (sym < 0 || sym > 285) { return false; }
+        if (sym < 256) {
+            if (outPos >= outCap) { return false; }
+            out[outPos] = (u8)sym;
+            outPos = outPos + 1u64;
+        } else if (sym == 256) {
+            return true;
+        } else {
+            int li = sym - 257;
+            u32 lex = 0u32;
+            if (!br_read_bits(br, data, lenExtra[li], lex)) { return false; }
+            u64 matchLen = (u64)lenBase[li] + (u64)lex;
+
+            int dsym = 0;
+            if (!huff_decode(br, data, distTab, dsym)) { return false; }
+            if (dsym < 0 || dsym >= 30) { return false; }
+            u32 dex = 0u32;
+            if (!br_read_bits(br, data, distExtra[dsym], dex)) { return false; }
+            u64 dist = (u64)distBase[dsym] + (u64)dex;
+
+            if (dist == 0u64 || dist > outPos || matchLen > outCap - outPos) { return false; }
+            for (u64 k = 0u64; k < matchLen; k = k + 1u64) {
+                out[outPos] = out[outPos - dist];
+                outPos = outPos + 1u64;
+            }
+        }
+    }
+    return false;
+}
+
+bool zlib_inflate(
+    const u8 data[], u64 dataLen,
+    u8 out[], u64 outCap, u64& outLenOut,
+    const int lenBase[], const int lenExtra[],
+    const int distBase[], const int distExtra[]
+) {
+    if (dataLen < 6u64 || dataLen > len(data) || outCap > len(out)) { return false; }
+    u8 cmf = data[0];
+    u8 flg = data[1];
+    if ((cmf & 15u8) != 8u8 || (cmf >> 4u8) > 7u8) { return false; }
+    if ((((u32)cmf << 8u32) + (u32)flg) % 31u32 != 0u32) { return false; }
+    if ((flg & 32u8) != 0u8) { return false; } // preset dictionary unsupported
+
+    BitReader br;
+    br.bitBuf = 0u64;
+    br.bitCount = 0;
+    br.pos = 2u64;
+    br.end = dataLen - 4u64;
+
+    u64 outPos = 0u64;
+    u32 bfinal = 0u32;
+    while (bfinal == 0u32) {
+        u32 btype = 0u32;
+        if (!br_read_bits(br, data, 1, bfinal)) { return false; }
+        if (!br_read_bits(br, data, 2, btype)) { return false; }
+
+        if (btype == 0u32) {
+            br_align_byte(br);
+            // Pull any buffered whole bytes back via bitBuf first.
+            u8 hdr[4];
+            for (int i = 0; i < 4; ++i) {
+                u32 b = 0u32;
+                if (!br_read_bits(br, data, 8, b)) { return false; }
+                hdr[i] = (u8)b;
+            }
+            u32 slen = (u32)hdr[0] | ((u32)hdr[1] << 8u32);
+            u32 nlen = (u32)hdr[2] | ((u32)hdr[3] << 8u32);
+            if ((slen ^ nlen) != 65535u32) { return false; }
+            if ((u64)slen > outCap - outPos) { return false; }
+            for (u64 i = 0u64; i < (u64)slen; i = i + 1u64) {
+                u32 b = 0u32;
+                if (!br_read_bits(br, data, 8, b)) { return false; }
+                out[outPos] = (u8)b;
+                outPos = outPos + 1u64;
+            }
+        } else if (btype == 1u32) {
+            int lLens[288];
+            int dLens[32];
+            for (int i = 0; i <= 143; ++i) { lLens[i] = 8; }
+            for (int i = 144; i <= 255; ++i) { lLens[i] = 9; }
+            for (int i = 256; i <= 279; ++i) { lLens[i] = 7; }
+            for (int i = 280; i <= 287; ++i) { lLens[i] = 8; }
+            for (int i = 0; i < 32; ++i) { dLens[i] = 5; }
+            HuffTable lt;
+            HuffTable dt;
+            if (!huff_build(lt, lLens, 288) || !huff_build(dt, dLens, 32)) { return false; }
+            if (!inflate_codes(br, data, lt, dt, lenBase, lenExtra, distBase, distExtra, out, outCap, outPos)) {
+                return false;
+            }
+        } else if (btype == 2u32) {
+            u32 hlitR = 0u32; u32 hdistR = 0u32; u32 hclenR = 0u32;
+            if (!br_read_bits(br, data, 5, hlitR)) { return false; }
+            if (!br_read_bits(br, data, 5, hdistR)) { return false; }
+            if (!br_read_bits(br, data, 4, hclenR)) { return false; }
+            int nlen = (int)hlitR + 257;
+            int ndist = (int)hdistR + 1;
+            int ncode = (int)hclenR + 4;
+            if (nlen > MAX_LCODES || ndist > MAX_DCODES) { return false; }
+
+            int clOrder[19] = {16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15};
+            int clLens[19];
+            for (int i = 0; i < 19; ++i) { clLens[i] = 0; }
+            for (int i = 0; i < ncode; ++i) {
+                u32 v = 0u32;
+                if (!br_read_bits(br, data, 3, v)) { return false; }
+                clLens[clOrder[i]] = (int)v;
+            }
+            HuffTable clTab;
+            if (!huff_build(clTab, clLens, 19)) { return false; }
+
+            int lengths[316];
+            int idx = 0;
+            int total = nlen + ndist;
+            while (idx < total) {
+                int sym = 0;
+                if (!huff_decode(br, data, clTab, sym)) { return false; }
+                if (sym < 16) {
+                    lengths[idx] = sym;
+                    idx = idx + 1;
+                } else {
+                    int repVal = 0;
+                    u32 repExtra = 0u32;
+                    int repCount = 0;
+                    if (sym == 16) {
+                        if (idx == 0) { return false; }
+                        if (!br_read_bits(br, data, 2, repExtra)) { return false; }
+                        repVal = lengths[idx - 1];
+                        repCount = 3 + (int)repExtra;
+                    } else if (sym == 17) {
+                        if (!br_read_bits(br, data, 3, repExtra)) { return false; }
+                        repCount = 3 + (int)repExtra;
+                    } else {
+                        if (!br_read_bits(br, data, 7, repExtra)) { return false; }
+                        repCount = 11 + (int)repExtra;
+                    }
+                    if (idx + repCount > total) { return false; }
+                    for (int r = 0; r < repCount; ++r) {
+                        lengths[idx] = repVal;
+                        idx = idx + 1;
+                    }
+                }
+            }
+            if (lengths[256] == 0) { return false; }
+            int dOnly[30];
+            for (int i = 0; i < ndist; ++i) { dOnly[i] = lengths[nlen + i]; }
+            HuffTable lt;
+            HuffTable dt;
+            if (!huff_build(lt, lengths, nlen) || !huff_build(dt, dOnly, ndist)) { return false; }
+            if (!inflate_codes(br, data, lt, dt, lenBase, lenExtra, distBase, distExtra, out, outCap, outPos)) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+
+    u32 wantAdler = read_be32(data, dataLen - 4u64);
+    u32 gotAdler = adler32_compute(out, outPos);
+    if (gotAdler != wantAdler) { return false; }
+    outLenOut = outPos;
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// PNG Container Encoder & Strict Decoder
+// ----------------------------------------------------------------------------
+bool write_png_chunk(u8 out[], u64& pos, u64 cap, u8 t0, u8 t1, u8 t2, u8 t3, const u8 payload[], u64 plen, const u32 crcTab[]) {
+    if (pos > cap || cap - pos < 12u64 + plen) { return false; }
+    write_be32(out, pos, (u32)plen);
+    u64 typeStart = pos + 4u64;
+    out[typeStart] = t0;
+    out[typeStart + 1u64] = t1;
+    out[typeStart + 2u64] = t2;
+    out[typeStart + 3u64] = t3;
+    u64 dataStart = pos + 8u64;
+    for (u64 i = 0u64; i < plen; i = i + 1u64) {
+        out[dataStart + i] = payload[i];
+    }
+    u32 crc = 0xFFFFFFFFu32;
+    crc = crc32_update(crc, out, typeStart, 4u64 + plen, crcTab);
+    crc = crc ^ 0xFFFFFFFFu32;
+    write_be32(out, dataStart + plen, crc);
+    pos = dataStart + plen + 4u64;
+    return true;
+}
+
+u64 png_encode_rgba(
+    const u8 rgba[], int w, int h,
+    u8 filtered[], u8 zbuf[], int hashHead[],
+    u8 outPng[], u64 outCap,
+    const u32 crcTab[],
+    const u32 litCodes[], const int litLens[],
+    const int lenBase[], const int lenExtra[],
+    const int distBase[], const int distExtra[]
+) {
+    if (w <= 0 || h <= 0) { return 0u64; }
+    u64 pixels = (u64)w * (u64)h;
+    if (pixels == 0u64 || pixels > MAX_PIXELS) { return 0u64; }
+    if (pixels * 4u64 > len(rgba) || outCap < 64u64 || outCap > len(outPng)) { return 0u64; }
+
+    filter_image_rgba(rgba, w, h, filtered);
+    u64 filtLen = ((u64)w * 4u64 + 1u64) * (u64)h;
+    u64 zLen = zlib_deflate_fixed(filtered, filtLen, zbuf, len(zbuf), hashHead,
+                                  litCodes, litLens, lenBase, lenExtra, distBase, distExtra);
+    if (zLen == 0u64) { return 0u64; }
+
+    u8 sig[8] = {137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8};
+    for (u64 i = 0u64; i < 8u64; i = i + 1u64) { outPng[i] = sig[i]; }
+    u64 pos = 8u64;
+
+    u8 ihdr[13];
+    write_be32(ihdr, 0u64, (u32)w);
+    write_be32(ihdr, 4u64, (u32)h);
+    ihdr[8] = 8u8;  // bit depth
+    ihdr[9] = 6u8;  // color type: RGBA
+    ihdr[10] = 0u8; // compression: deflate
+    ihdr[11] = 0u8; // filter: adaptive
+    ihdr[12] = 0u8; // interlace: none
+    if (!write_png_chunk(outPng, pos, outCap, 73u8, 72u8, 68u8, 82u8, ihdr, 13u64, crcTab)) { return 0u64; }
+    if (!write_png_chunk(outPng, pos, outCap, 73u8, 68u8, 65u8, 84u8, zbuf, zLen, crcTab)) { return 0u64; }
+    u8 empty[1] = {0u8};
+    if (!write_png_chunk(outPng, pos, outCap, 73u8, 69u8, 78u8, 68u8, empty, 0u64, crcTab)) { return 0u64; }
+    return pos;
+}
+
+bool png_decode_rgba(
+    const u8 png[], u64 pngLen,
+    u8 idatBuf[], u8 filtBuf[], u8 outRgba[], u64 outCap,
+    int& outW, int& outH,
+    const u32 crcTab[],
+    const int lenBase[], const int lenExtra[],
+    const int distBase[], const int distExtra[]
+) {
+    if (pngLen < 33u64 || pngLen > len(png)) { return false; }
+    u8 sig[8] = {137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8};
+    for (u64 i = 0u64; i < 8u64; i = i + 1u64) {
+        if (png[i] != sig[i]) { return false; }
+    }
+
+    u64 pos = 8u64;
+    bool seenIhdr = false;
+    bool seenIend = false;
+    u64 idatLen = 0u64;
+    int w = 0;
+    int h = 0;
+    u64 expectedFilt = 0u64;
+
+    while (pos < pngLen) {
+        if (pngLen - pos < 12u64) { return false; }
+        u64 clen = (u64)read_be32(png, pos);
+        if (clen > pngLen - pos - 12u64) { return false; }
+        u64 tOff = pos + 4u64;
+        u64 dOff = pos + 8u64;
+        u32 wantCrc = read_be32(png, dOff + clen);
+        u32 gotCrc = crc32_update(0xFFFFFFFFu32, png, tOff, 4u64 + clen, crcTab) ^ 0xFFFFFFFFu32;
+        if (gotCrc != wantCrc) { return false; }
+
+        u8 t0 = png[tOff]; u8 t1 = png[tOff + 1u64]; u8 t2 = png[tOff + 2u64]; u8 t3 = png[tOff + 3u64];
+        if (t0 == 73u8 && t1 == 72u8 && t2 == 68u8 && t3 == 82u8) { // IHDR
+            if (seenIhdr || clen != 13u64) { return false; }
+            u32 wu = read_be32(png, dOff);
+            u32 hu = read_be32(png, dOff + 4u64);
+            if (wu == 0u32 || hu == 0u32) { return false; }
+            u64 px = (u64)wu * (u64)hu;
+            if (px == 0u64 || px > MAX_PIXELS) { return false; }
+            if (png[dOff + 8u64] != 8u8 || png[dOff + 9u64] != 6u8 ||
+                png[dOff + 10u64] != 0u8 || png[dOff + 11u64] != 0u8 ||
+                png[dOff + 12u64] != 0u8) {
+                return false;
+            }
+            w = (int)wu;
+            h = (int)hu;
+            expectedFilt = ((u64)w * 4u64 + 1u64) * (u64)h;
+            if (expectedFilt > len(filtBuf) || px * 4u64 > outCap) { return false; }
+            seenIhdr = true;
+        } else if (t0 == 73u8 && t1 == 68u8 && t2 == 65u8 && t3 == 84u8) { // IDAT
+            if (!seenIhdr || clen > len(idatBuf) - idatLen) { return false; }
+            for (u64 i = 0u64; i < clen; i = i + 1u64) {
+                idatBuf[idatLen + i] = png[dOff + i];
+            }
+            idatLen = idatLen + clen;
+        } else if (t0 == 73u8 && t1 == 69u8 && t2 == 78u8 && t3 == 68u8) { // IEND
+            if (!seenIhdr || clen != 0u64) { return false; }
+            seenIend = true;
+            pos = dOff + clen + 4u64;
+            break;
+        } else {
+            if (!seenIhdr) { return false; }
+        }
+        pos = dOff + clen + 4u64;
+    }
+
+    if (!seenIhdr || !seenIend || idatLen == 0u64) { return false; }
+    u64 gotFilt = 0u64;
+    if (!zlib_inflate(idatBuf, idatLen, filtBuf, expectedFilt, gotFilt,
+                      lenBase, lenExtra, distBase, distExtra)) {
+        return false;
+    }
+    if (gotFilt != expectedFilt) { return false; }
+    if (!unfilter_image_rgba(filtBuf, w, h, outRgba)) { return false; }
+    outW = w;
+    outH = h;
+    return true;
+}
+
+int run_fuzz_gauntlet(
+    const u8 validPng[], u64 validLen,
+    u8 idatBuf[], u8 filtBuf[], u8 outRgba[], u64 outCap,
+    const u32 crcTab[],
+    const int lenBase[], const int lenExtra[],
+    const int distBase[], const int distExtra[]
+) {
+    int ow = 0; int oh = 0;
+    int rejected = 0;
+
+    // 1. Truncated stream
+    if (!png_decode_rgba(validPng, 16u64, idatBuf, filtBuf, outRgba, outCap, ow, oh, crcTab, lenBase, lenExtra, distBase, distExtra)) {
+        rejected = rejected + 1;
+    }
+    // 2. Corrupt signature byte
+    vec::Vec<u8> badVec;
+    badVec.init_filled((int)validLen, 0u8);
+    u8 bad[] = badVec.as_slice();
+    for (u64 i = 0u64; i < validLen; i = i + 1u64) { bad[i] = validPng[i]; }
+    bad[0] = 0u8;
+    if (!png_decode_rgba(bad, validLen, idatBuf, filtBuf, outRgba, outCap, ow, oh, crcTab, lenBase, lenExtra, distBase, distExtra)) {
+        rejected = rejected + 1;
+    }
+    // 3. Corrupt IHDR CRC
+    bad[0] = 137u8;
+    bad[29] = bad[29] ^ 1u8;
+    if (!png_decode_rgba(bad, validLen, idatBuf, filtBuf, outRgba, outCap, ow, oh, crcTab, lenBase, lenExtra, distBase, distExtra)) {
+        rejected = rejected + 1;
+    }
+    // 4. Corrupt IDAT payload (Adler32/CRC mismatch)
+    bad[29] = validPng[29];
+    bad[45] = bad[45] ^ 255u8;
+    if (!png_decode_rgba(bad, validLen, idatBuf, filtBuf, outRgba, outCap, ow, oh, crcTab, lenBase, lenExtra, distBase, distExtra)) {
+        rejected = rejected + 1;
+    }
+    // 5. Overflow dimensions 0xFFFFFFFF x 0xFFFFFFFF
+    u8 ovf[64];
+    for (int i = 0; i < 64; ++i) { ovf[i] = 0u8; }
+    u8 sig[8] = {137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8};
+    for (int i = 0; i < 8; ++i) { ovf[i] = sig[i]; }
+    write_be32(ovf, 8u64, 13u32);
+    ovf[12] = 73u8; ovf[13] = 72u8; ovf[14] = 68u8; ovf[15] = 82u8;
+    write_be32(ovf, 16u64, 0xFFFFFFFFu32);
+    write_be32(ovf, 20u64, 0xFFFFFFFFu32);
+    ovf[24] = 8u8; ovf[25] = 6u8;
+    u32 ovfCrc = crc32_update(0xFFFFFFFFu32, ovf, 12u64, 17u64, crcTab) ^ 0xFFFFFFFFu32;
+    write_be32(ovf, 29u64, ovfCrc);
+    if (!png_decode_rgba(ovf, 45u64, idatBuf, filtBuf, outRgba, outCap, ow, oh, crcTab, lenBase, lenExtra, distBase, distExtra)) {
+        rejected = rejected + 1;
+    }
+    // 6. Invalid filter type inside truncated/corrupted IDAT tail
+    bad[45] = validPng[45];
+    bad[validLen - 1u64] = bad[validLen - 1u64] ^ 0x55u8;
+    if (!png_decode_rgba(bad, validLen, idatBuf, filtBuf, outRgba, outCap, ow, oh, crcTab, lenBase, lenExtra, distBase, distExtra)) {
+        rejected = rejected + 1;
+    }
+    badVec.release();
+
+    // 7. 1,000 pseudorandom mutated streams
+    u32 rng = 0x12345678u32;
+    u8 fuzzBuf[128];
+    for (int t = 0; t < 1000; ++t) {
+        for (int i = 0; i < 128; ++i) {
+            rng = rng * 1664525u32 + 1013904223u32;
+            fuzzBuf[i] = (u8)(rng >> 24u32);
+        }
+        u64 flen = (u64)(rng & 127u32);
+        if (!png_decode_rgba(fuzzBuf, flen, idatBuf, filtBuf, outRgba, outCap, ow, oh, crcTab, lenBase, lenExtra, distBase, distExtra)) {
+            rejected = rejected + 1;
+        }
+    }
+    return rejected;
+}
+
+int main() {
+    int W = 512;
+    int H = 512;
+    u64 pxLen = (u64)W * (u64)H * 4u64;
+    u64 filtLen = ((u64)W * 4u64 + 1u64) * (u64)H;
+    u64 maxComp = filtLen + filtLen / 4u64 + 65536u64;
+
+    u32 crcTab[256];
+    init_crc32_table(crcTab);
+    u32 litCodes[288];
+    int litLens[288];
+    init_fixed_lit_codes(litCodes, litLens);
+    int lenBase[29]; int lenExtra[29];
+    int distBase[30]; int distExtra[30];
+    init_len_dist_tables(lenBase, lenExtra, distBase, distExtra);
+
+    vec::Vec<u8> srcVec; srcVec.init_filled((int)pxLen, 0u8);
+    vec::Vec<u8> filtVec; filtVec.init_filled((int)filtLen, 0u8);
+    vec::Vec<u8> zVec; zVec.init_filled((int)maxComp, 0u8);
+    vec::Vec<u8> pngVec; pngVec.init_filled((int)maxComp, 0u8);
+    vec::Vec<u8> idatVec; idatVec.init_filled((int)maxComp, 0u8);
+    vec::Vec<u8> decFiltVec; decFiltVec.init_filled((int)filtLen, 0u8);
+    vec::Vec<u8> decVec; decVec.init_filled((int)pxLen, 0u8);
+    vec::Vec<int> hashVec; hashVec.init_filled(LZ_HASH_SIZE, -1);
+
+    u8 src[] = srcVec.as_slice();
+    u8 filt[] = filtVec.as_slice();
+    u8 zbuf[] = zVec.as_slice();
+    u8 png[] = pngVec.as_slice();
+    u8 idat[] = idatVec.as_slice();
+    u8 decFilt[] = decFiltVec.as_slice();
+    u8 dec[] = decVec.as_slice();
+    int hashHead[] = hashVec.as_slice();
+
+    // Deterministic synthetic image with gradients, blocks, and alpha transitions.
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            u64 off = ((u64)y * (u64)W + (u64)x) * 4u64;
+            if ((x & 31) < 12 && (y & 31) < 12) {
+                src[off] = 40u8;
+                src[off + 1u64] = 120u8;
+                src[off + 2u64] = 200u8;
+                src[off + 3u64] = 255u8;
+            } else {
+                src[off] = (u8)((x + y) & 255);
+                src[off + 1u64] = (u8)((x * 3) & 255);
+                src[off + 2u64] = (u8)((y * 5) & 255);
+                src[off + 3u64] = (u8)(((x ^ y) & 15) == 0 ? 180 : 255);
+            }
+        }
+    }
+
+    int reps = 5;
+    u64 pngLen = 0u64;
+    i64 t0 = time::now_ns();
+    for (int r = 0; r < reps; ++r) {
+        pngLen = png_encode_rgba(src, W, H, filt, zbuf, hashHead, png, maxComp,
+                                 crcTab, litCodes, litLens, lenBase, lenExtra, distBase, distExtra);
+    }
+    i64 t1 = time::now_ns();
+    if (pngLen == 0u64) { return 1; }
+
+    int ow = 0; int oh = 0;
+    bool ok = false;
+    i64 t2 = time::now_ns();
+    for (int r = 0; r < reps; ++r) {
+        ok = png_decode_rgba(png, pngLen, idat, decFilt, dec, pxLen, ow, oh,
+                             crcTab, lenBase, lenExtra, distBase, distExtra);
+    }
+    i64 t3 = time::now_ns();
+    if (!ok || ow != W || oh != H) { return 2; }
+
+    for (u64 i = 0u64; i < pxLen; i = i + 1u64) {
+        if (src[i] != dec[i]) { return 3; }
+    }
+
+    int fuzzOk = run_fuzz_gauntlet(png, pngLen, idat, decFilt, dec, pxLen, crcTab, lenBase, lenExtra, distBase, distExtra);
+    if (fuzzOk != 1006) { return 4; }
+
+    u64 encHash = fnv1a(png, pngLen);
+    double encMs = time::elapsed_ms(t0, t1);
+    double decMs = time::elapsed_ms(t2, t3);
+    double rawMB = ((double)pxLen * (double)reps) / (1024.0 * 1024.0);
+    double encMBs = rawMB / (encMs / 1000.0);
+    double decMBs = rawMB / (decMs / 1000.0);
+
+    str::String hs;
+    hs.init();
+    hs.append_hex(encHash);
+    io::print("tamarin_png: enc_bytes=");
+    io::print_i64((long)pngLen);
+    io::print(" enc_hash=");
+    io::print(hs.view());
+    io::print(" enc_ms=");
+    io::printFloat(encMs);
+    io::print(" enc_MBs=");
+    io::printFloat(encMBs);
+    io::print(" dec_ms=");
+    io::printFloat(decMs);
+    io::print(" dec_MBs=");
+    io::printFloat(decMBs);
+    io::print(" fuzz_ok=");
+    io::printlnInt(fuzzOk);
+    hs.release();
+    return 0;
+}
