@@ -4892,6 +4892,101 @@ TAMARIN_TEST(BCE, PassEliminationVerification) {
     return true;
 }
 
+TAMARIN_TEST(BCE, IntraBlockDominatedAndDuplicateChecks) {
+    auto countBce = [](const std::string& src, size_t& before, size_t& after, size_t& elided) -> bool {
+        SourceManager sm;
+        auto fileId = sm.addSource("test_bce_dom.tmn", src);
+        std::ostringstream errs;
+        DiagnosticEngine diag(sm, errs);
+        lexer::Lexer lex(sm, fileId, diag);
+        parser::Parser p(lex, diag);
+        auto prog = p.parseProgram();
+        sema::Sema sema(diag);
+        if (!sema.analyze(prog)) return false;
+        ir::IRBuilder irBuilder(sema.checker());
+        auto mod = irBuilder.buildModule(prog, "test_bce_dom");
+        if (!mod) return false;
+        before = 0;
+        for (auto& fn : mod->functions) {
+            for (auto& blk : fn->blocks) {
+                for (auto& inst : blk->instructions) {
+                    if (inst.opcode == ir::Opcode::BoundsCheck) before++;
+                }
+            }
+        }
+        ir::opt::BoundsCheckEliminationPass bce;
+        for (auto& fn : mod->functions) {
+            bce.runOnFunction(*fn, &sema.checker().context());
+        }
+        elided = bce.getEliminatedCount();
+        after = 0;
+        for (auto& fn : mod->functions) {
+            for (auto& blk : fn->blocks) {
+                for (auto& inst : blk->instructions) {
+                    if (inst.opcode == ir::Opcode::BoundsCheck) after++;
+                }
+            }
+        }
+        return true;
+    };
+
+    // Duplicate same-block access eliminates the second check.
+    size_t b1 = 0, a1 = 0, e1 = 0;
+    EXPECT_TRUE(countBce(
+        "int bump(int arr[], int i) { arr[i] = arr[i] + 1; return arr[i]; }\n"
+        "int main() { return 0; }\n",
+        b1, a1, e1));
+    EXPECT_TRUE(b1 >= 3);
+    EXPECT_TRUE(e1 >= 2);
+    EXPECT_EQ(a1, 1);
+
+    // Aligned px * 4 offset: checking off + 3 eliminates off + 2, off + 1, off.
+    size_t b2 = 0, a2 = 0, e2 = 0;
+    EXPECT_TRUE(countBce(
+        "u32 load_px(const u8 pix[], u64 px) {\n"
+        "    u64 off = px * 4u64;\n"
+        "    u8 a = pix[off + 3u64];\n"
+        "    u8 r = pix[off];\n"
+        "    u8 g = pix[off + 1u64];\n"
+        "    u8 b = pix[off + 2u64];\n"
+        "    return (u32)a + (u32)r + (u32)g + (u32)b;\n"
+        "}\n"
+        "int main() { return 0; }\n",
+        b2, a2, e2));
+    EXPECT_EQ(b2, 4);
+    EXPECT_EQ(e2, 3);
+    EXPECT_EQ(a2, 1);
+
+    // Soundness negative: unaligned u64 base + 3 could wrap past UINT64_MAX, so base must stay checked.
+    size_t b3 = 0, a3 = 0, e3 = 0;
+    EXPECT_TRUE(countBce(
+        "int read_pair(const u8 data[], u64 p) {\n"
+        "    u8 hi = data[p + 3u64];\n"
+        "    u8 lo = data[p];\n"
+        "    return (int)hi + (int)lo;\n"
+        "}\n"
+        "int main() { return 0; }\n",
+        b3, a3, e3));
+    EXPECT_EQ(b3, 2);
+    EXPECT_EQ(e3, 0);
+    EXPECT_EQ(a3, 2);
+
+    // Soundness negative: u32 base + 3 can wrap in 32-bit width, so base must stay checked.
+    size_t b4 = 0, a4 = 0, e4 = 0;
+    EXPECT_TRUE(countBce(
+        "int read_pair32(const u8 data[], u32 p) {\n"
+        "    u8 hi = data[p + 3u32];\n"
+        "    u8 lo = data[p];\n"
+        "    return (int)hi + (int)lo;\n"
+        "}\n"
+        "int main() { return 0; }\n",
+        b4, a4, e4));
+    EXPECT_EQ(b4, 2);
+    EXPECT_EQ(e4, 0);
+    EXPECT_EQ(a4, 2);
+    return true;
+}
+
 TAMARIN_TEST(BCE, CanonicalLoopArrayViewExecution) {
     const std::string src =
         "int sum_slice(int arr[]) {\n"
