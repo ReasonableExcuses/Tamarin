@@ -58,7 +58,17 @@ jobs:
           ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1:abort_on_error=1"
           UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
         run: |
-          ./build-asan/tamarin_tests
+          cat <<'EOF' > /tmp/asan-clang
+          #!/usr/bin/env bash
+          for arg in "$@"; do
+            if [[ "$arg" == *tamarin_runtime* ]]; then
+              exec clang "$@" -fsanitize=address,undefined
+            fi
+          done
+          exec clang "$@"
+          EOF
+          chmod +x /tmp/asan-clang
+          TAMARIN_CLANG=/tmp/asan-clang ./build-asan/tamarin_tests
 
       - name: Run compiler fuzz smoke test under ASan + UBSan
         env:
