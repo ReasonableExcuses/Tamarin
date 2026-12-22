@@ -1,6 +1,4 @@
-// ============================================================================
-// concurrency.h - High-Performance Structured Concurrency & Parallel Execution
-// ============================================================================
+// concurrency.h - Structured concurrency and parallel execution runtime API.
 #pragma once
 
 #include <cstdint>
@@ -13,7 +11,7 @@ extern "C" {
 /// Executes iterations in range [chunk_start, chunk_end) using captured context.
 typedef void (*tamarin_parallel_worker_fn)(int64_t chunk_start, int64_t chunk_end, void* ctx);
 
-/// Worker function signature for spawned tasks:
+/// Worker function signature for spawned tasks.
 typedef void (*tamarin_task_fn)(void* ctx);
 
 /// Worker function signature for asynchronous tasks:

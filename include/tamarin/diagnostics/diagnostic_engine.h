@@ -1,6 +1,4 @@
-// ============================================================================
-// diagnostic_engine.h - Compiler diagnostic reporting
-// ============================================================================
+// diagnostic_engine.h - Compiler diagnostic reporting and formatting.
 #pragma once
 
 #include "tamarin/source/source_location.h"
@@ -16,7 +14,7 @@ namespace tamarin {
 // Forward declaration — avoids circular header dependency.
 class SourceManager;
 
-// ── Severity ────────────────────────────────────────────────────────────────
+/// Diagnostic severity level ordered from informational to fatal.
 enum class Severity : uint8_t {
     Note,
     Warning,
@@ -26,30 +24,21 @@ enum class Severity : uint8_t {
 /// Convert severity to its display string (e.g. "error").
 [[nodiscard]] const char* severityToString(Severity sev) noexcept;
 
-// ── Diagnostic ──────────────────────────────────────────────────────────────
-/// A single diagnostic message with its associated source location.
+/// A recorded diagnostic message and its originating source position.
 struct Diagnostic {
     SourceLocation location;
     Severity       severity;
     std::string    message;
 };
 
-// ── DiagnosticEngine ────────────────────────────────────────────────────────
-/// Central hub for emitting, formatting, and counting compiler diagnostics.
-///
-/// Usage:
-///   DiagnosticEngine diag(sourceManager);
-///   diag.report(loc, Severity::Error, "undeclared identifier 'foo'");
-///   if (diag.hasErrors()) { /* abort compilation */ }
-///
+/// Records, counts, and prints compiler diagnostics with source-line snippets.
 class DiagnosticEngine {
 public:
-    /// Construct a diagnostic engine that resolves locations via `sm`.
-    /// Output is written to `os` (defaults to std::cerr).
+    /// Resolve source snippets via `sm` and stream formatted output to `os`.
     explicit DiagnosticEngine(const SourceManager& sm,
                               std::ostream& os);
 
-    /// Overload defaulting to std::cerr.
+    /// Resolve source snippets via `sm` and write formatted output to std::cerr.
     explicit DiagnosticEngine(const SourceManager& sm);
 
     ~DiagnosticEngine() = default;
@@ -60,25 +49,25 @@ public:
     DiagnosticEngine(DiagnosticEngine&&) noexcept = default;
     DiagnosticEngine& operator=(DiagnosticEngine&&) = delete;
 
-    /// Report a diagnostic at the given source location.
+    /// Record and emit a diagnostic anchored at `loc`.
     void report(SourceLocation loc, Severity sev, std::string message);
 
-    /// Report a diagnostic without a source location (e.g. driver errors).
+    /// Record and emit a locationless diagnostic (e.g., driver or CLI errors).
     void report(Severity sev, std::string message);
 
-    /// True if at least one error has been reported.
+    /// Whether any Severity::Error diagnostic has been recorded.
     [[nodiscard]] bool hasErrors() const noexcept { return errorCount_ > 0; }
 
-    /// Number of errors reported so far.
+    /// Total Severity::Error diagnostics recorded since construction or clear.
     [[nodiscard]] uint32_t errorCount() const noexcept { return errorCount_; }
 
-    /// Number of warnings reported so far.
+    /// Total Severity::Warning diagnostics recorded since construction or clear.
     [[nodiscard]] uint32_t warningCount() const noexcept { return warningCount_; }
 
-    /// Return all diagnostics recorded so far.
+    /// All recorded diagnostics in emission order.
     [[nodiscard]] const std::vector<Diagnostic>& getDiagnostics() const noexcept { return diagnostics_; }
 
-    /// Clear all diagnostics and reset counters.
+    /// Discard recorded diagnostics and zero error/warning counters.
     void clearDiagnostics() noexcept {
         diagnostics_.clear();
         errorCount_ = 0;

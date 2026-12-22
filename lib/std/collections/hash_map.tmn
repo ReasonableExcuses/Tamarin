@@ -1,17 +1,10 @@
-// ============================================================================
-// std.collections.hash_map - Production Swiss Table Flat Hash Map for TAMARIN
-// ============================================================================
+// std.collections.hash_map - Swiss Table flat hash map (RAII).
 
 import std.bits as bits;
 
-// ----------------------------------------------------------------------------
-// Generic Swiss Table: HashMap<K, V>
-// Uses 1-byte control metadata with 16-way SIMD/group probing and 87.5% load factor.
-// Control byte invariants (u8):
-//   EMPTY   = 128 (0x80)
-//   DELETED = 254 (0xFE)
-//   FULL    = 0..127 (7-bit hash fingerprint hTag)
-// ----------------------------------------------------------------------------
+// 1-byte control metadata with 16-byte mirrored tail for wrap-free group probing,
+// quadratic triangle probing, and 87.5% max load factor.
+// Control tags: EMPTY = 128 (0x80), DELETED = 254 (0xFE), FULL = 0..127 (7-bit hTag).
 
 public struct HashMap<K, V> {
     char ctrl[];
@@ -207,6 +200,7 @@ public struct HashMap<K, V> {
             this.values[existing] = val;
             return false;
         }
+        // Rehash in-place to clear tombstones when live count <= 43.75%; otherwise double.
         if (this.growth_left <= 0) {
             if (this.count <= (this.capacity / 16) * 7 || this.capacity >= 1073741824) {
                 this.rehash(this.capacity);
@@ -244,6 +238,7 @@ public struct HashMap<K, V> {
         return false;
     }
 
+    // Returns value for key, or traps via -1 index if absent; use try_get/get_or for safe lookup.
     V get(K key) {
         if (this.capacity <= 0) {
             return this.values[-1];

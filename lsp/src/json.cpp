@@ -1,6 +1,4 @@
-// ============================================================================
-// json.cpp - Lightweight JSON DOM implementation for Language Server Protocol
-// ============================================================================
+// Lightweight RFC 8259 JSON DOM, parser, and serializer.
 
 #include "lsp/json.h"
 
@@ -99,7 +97,9 @@ void JsonValue::push_back(JsonValue val) {
     arrVal_.push_back(std::move(val));
 }
 
-// ── Serialization ───────────────────────────────────────────────────────────
+// Serialization.
+
+// Escape quotes, backslashes, and ASCII control bytes (< 0x20) as \u00xx.
 
 static void escapeString(std::string_view s, std::string& out) {
     out.push_back('"');
@@ -139,6 +139,7 @@ static void serializeHelper(const JsonValue& val, std::string& out, bool pretty,
             break;
         case JsonType::Float: {
             double d = val.asFloat();
+            // JSON has no NaN/Infinity tokens; emit non-finite floats as null.
             if (std::isnan(d) || std::isinf(d)) {
                 out.append("null");
             } else {
@@ -199,12 +200,13 @@ std::string JsonValue::serialize(bool pretty) const {
     return out;
 }
 
-// ── Parser ──────────────────────────────────────────────────────────────────
+// Recursive-descent parser.
 
 namespace {
 
 class JsonParser {
 public:
+    // Bound recursion depth to avoid stack overflow on deeply nested inputs.
     static constexpr size_t kMaxDepth = 256;
 
     explicit JsonParser(std::string_view src) : src_(src) {}
@@ -367,7 +369,7 @@ private:
                         if (!cpOpt) return std::nullopt;
                         uint32_t cp = *cpOpt;
                         if (cp >= 0xD800 && cp <= 0xDBFF) {
-                            // High surrogate: check for immediately following \uXXXX low surrogate
+                            // High surrogate: pair with an immediately following low surrogate (\uDC00-\uDFFF).
                             if (pos_ + 6 <= src_.size() && src_[pos_] == '\\' && src_[pos_ + 1] == 'u') {
                                 size_t savedPos = pos_;
                                 pos_ += 2;
@@ -378,7 +380,7 @@ private:
                                     uint32_t combined = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
                                     appendUtf8(s, combined);
                                 } else {
-                                    // Lone high surrogate followed by non-low-surrogate \uXXXX
+                                    // Rewind so the following non-low-surrogate \uXXXX is parsed on the next iteration.
                                     pos_ = savedPos;
                                     appendUtf8(s, 0xFFFD);
                                 }
@@ -386,7 +388,7 @@ private:
                                 appendUtf8(s, 0xFFFD);
                             }
                         } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
-                            // Lone low surrogate
+                            // Unpaired low surrogate -> U+FFFD.
                             appendUtf8(s, 0xFFFD);
                         } else {
                             appendUtf8(s, cp);
@@ -468,7 +470,7 @@ private:
             if (ec == std::errc() && ptr == numStr.data() + numStr.size()) {
                 return JsonValue(v);
             }
-            // Fallback to double on integer overflow
+            // Fall back to double when an integer literal overflows int64_t.
             double d = 0.0;
             if (!parseJsonDouble(numStr, d)) {
                 if (error) *error = "Number out of range";
@@ -549,7 +551,7 @@ private:
 
             auto val = parseValue(error, depth);
             if (!val) return std::nullopt;
-            // Deduplicate keys (last value wins per RFC 8259 practical convention)
+            // Last value wins when an object contains duplicate keys.
             bool updated = false;
             for (auto& kv : obj) {
                 if (kv.first == key) {

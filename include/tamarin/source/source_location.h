@@ -1,6 +1,4 @@
-// ============================================================================
-// source_location.h - Source code position and range types
-// ============================================================================
+// source_location.h - Source code position and range types.
 #pragma once
 
 #include <cstdint>
@@ -8,8 +6,8 @@
 
 namespace tamarin {
 
-// ── SourceLocation ──────────────────────────────────────────────────────────
-/// A precise position within a source file.
+/// A position within a source file. Relational comparison uses `offset` and
+/// is only meaningful for locations in the same file.
 struct SourceLocation {
     std::string_view filename{};
     uint32_t line   = 0;  // 1-based line number
@@ -27,8 +25,7 @@ struct SourceLocation {
     }
 };
 
-// ── SourceRange ─────────────────────────────────────────────────────────────
-/// A contiguous range within a source file, defined by [begin, end).
+/// Half-open byte range [begin, end) within a single source file.
 struct SourceRange {
     SourceLocation begin{};
     SourceLocation end{};

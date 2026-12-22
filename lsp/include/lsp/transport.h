@@ -1,6 +1,4 @@
-// ============================================================================
-// transport.h - LSP Stream Transport (JSON-RPC 2.0 over Content-Length framing)
-// ============================================================================
+// Content-Length framed JSON-RPC 2.0 stream transport.
 #pragma once
 
 #include <iostream>
@@ -10,16 +8,15 @@
 
 namespace tamarin::lsp {
 
+/// Reads and writes Content-Length framed messages over arbitrary byte streams.
 class LspTransport {
 public:
     explicit LspTransport(std::istream& in = std::cin, std::ostream& out = std::cout);
 
-    /// Read next framed message from the input stream.
-    /// Blocks until a complete message is received, EOF, or error.
+    /// Reads the next framed payload, blocking until complete, EOF, or framing error.
     [[nodiscard]] std::optional<std::string> readMessage(std::string* error = nullptr);
 
-    /// Write framed message to the output stream.
-    /// Thread-safe via internal write lock.
+    /// Frames and flushes `payload` under `writeMutex_` so concurrent sends never interleave.
     bool sendMessage(const std::string& payload);
 
 private:

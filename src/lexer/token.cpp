@@ -1,5 +1,4 @@
-/// @file token.cpp
-/// @brief tokenKindToString implementation — maps every TokenKind to a readable name.
+// token.cpp - Human-readable names for TokenKind values.
 
 #include "tamarin/lexer/token.h"
 
@@ -7,18 +6,18 @@ namespace tamarin::lexer {
 
 const char* tokenKindToString(TokenKind kind) noexcept {
     switch (kind) {
-    // ── Special ──────────────────────────────────────────────────────
+    // Special
     case TokenKind::Eof:            return "Eof";
     case TokenKind::Invalid:        return "Invalid";
     case TokenKind::Identifier:     return "Identifier";
 
-    // ── Literals ─────────────────────────────────────────────────────
+    // Literals
     case TokenKind::IntLiteral:     return "IntLiteral";
     case TokenKind::FloatLiteral:   return "FloatLiteral";
     case TokenKind::StringLiteral:  return "StringLiteral";
     case TokenKind::CharLiteral:    return "CharLiteral";
 
-    // ── Keywords — primitive types ───────────────────────────────────
+    // Keywords - primitive types
     case TokenKind::Void:           return "void";
     case TokenKind::Bool:           return "bool";
     case TokenKind::Char:           return "char";
@@ -49,13 +48,13 @@ const char* tokenKindToString(TokenKind kind) noexcept {
     case TokenKind::Int8:           return "int8";
     case TokenKind::Int16:          return "int16";
 
-    // ── Keywords — qualifiers & storage ──────────────────────────────
+    // Keywords - qualifiers and storage
     case TokenKind::Const:          return "const";
     case TokenKind::Static:         return "static";
     case TokenKind::Extern:         return "extern";
     case TokenKind::Auto:           return "auto";
 
-    // ── Keywords — control flow ──────────────────────────────────────
+    // Keywords - control flow
     case TokenKind::If:             return "if";
     case TokenKind::Else:           return "else";
     case TokenKind::While:          return "while";
@@ -69,7 +68,7 @@ const char* tokenKindToString(TokenKind kind) noexcept {
     case TokenKind::Return:         return "return";
     case TokenKind::Match:          return "match";
 
-    // ── Keywords — declarations ──────────────────────────────────────
+    // Keywords - declarations
     case TokenKind::Struct:         return "struct";
     case TokenKind::Class:          return "class";
     case TokenKind::Interface:      return "interface";
@@ -79,7 +78,7 @@ const char* tokenKindToString(TokenKind kind) noexcept {
     case TokenKind::Typedef:        return "typedef";
     case TokenKind::Sizeof:         return "sizeof";
 
-    // ── Keywords — OOP & access ──────────────────────────────────────
+    // Keywords - OOP and access
     case TokenKind::Public:         return "public";
     case TokenKind::Private:        return "private";
     case TokenKind::Protected:      return "protected";
@@ -89,12 +88,12 @@ const char* tokenKindToString(TokenKind kind) noexcept {
     case TokenKind::Operator:       return "operator";
     case TokenKind::Fn:             return "fn";
 
-    // ── Keywords — literals / values ─────────────────────────────────
+    // Keywords - literals / values
     case TokenKind::Null:           return "null";
     case TokenKind::True:           return "true";
     case TokenKind::False:          return "false";
 
-    // ── Keywords — Tamarin extensions ────────────────────────────────
+    // Keywords - Tamarin extensions
     case TokenKind::Import:         return "import";
     case TokenKind::As:             return "as";
     case TokenKind::Region:         return "region";
@@ -120,21 +119,21 @@ const char* tokenKindToString(TokenKind kind) noexcept {
     case TokenKind::Reduction:      return "reduction";
     case TokenKind::Select:         return "select";
 
-    // ── Operators — arithmetic ───────────────────────────────────────
+    // Operators - arithmetic
     case TokenKind::Plus:           return "+";
     case TokenKind::Minus:          return "-";
     case TokenKind::Star:           return "*";
     case TokenKind::Slash:          return "/";
     case TokenKind::Percent:        return "%";
 
-    // ── Operators — bitwise ──────────────────────────────────────────
+    // Operators - bitwise
     case TokenKind::Amp:            return "&";
     case TokenKind::Pipe:           return "|";
     case TokenKind::Caret:          return "^";
     case TokenKind::Tilde:          return "~";
     case TokenKind::Bang:           return "!";
 
-    // ── Operators — comparison ───────────────────────────────────────
+    // Operators - comparison
     case TokenKind::Lt:             return "<";
     case TokenKind::Gt:             return ">";
     case TokenKind::LtEq:          return "<=";
@@ -142,11 +141,11 @@ const char* tokenKindToString(TokenKind kind) noexcept {
     case TokenKind::EqEq:          return "==";
     case TokenKind::BangEq:        return "!=";
 
-    // ── Operators — logical ──────────────────────────────────────────
+    // Operators - logical
     case TokenKind::AmpAmp:        return "&&";
     case TokenKind::PipePipe:      return "||";
 
-    // ── Operators — assignment ───────────────────────────────────────
+    // Operators - assignment
     case TokenKind::Eq:            return "=";
     case TokenKind::PlusEq:        return "+=";
     case TokenKind::MinusEq:       return "-=";
@@ -159,15 +158,15 @@ const char* tokenKindToString(TokenKind kind) noexcept {
     case TokenKind::LtLtEq:       return "<<=";
     case TokenKind::GtGtEq:       return ">>=";
 
-    // ── Operators — shift ────────────────────────────────────────────
+    // Operators - shift
     case TokenKind::LtLt:          return "<<";
     case TokenKind::GtGt:          return ">>";
 
-    // ── Operators — increment / decrement ────────────────────────────
+    // Operators - increment / decrement
     case TokenKind::PlusPlus:      return "++";
     case TokenKind::MinusMinus:    return "--";
 
-    // ── Operators — member access ────────────────────────────────────
+    // Operators - member access
     case TokenKind::Arrow:         return "->";
     case TokenKind::FatArrow:      return "=>";
     case TokenKind::Dot:           return ".";
@@ -176,7 +175,7 @@ const char* tokenKindToString(TokenKind kind) noexcept {
     case TokenKind::ColonColon:    return "::";
     case TokenKind::Colon:         return ":";
 
-    // ── Punctuation ──────────────────────────────────────────────────
+    // Punctuation
     case TokenKind::Semicolon:     return ";";
     case TokenKind::Comma:         return ",";
     case TokenKind::Question:      return "?";

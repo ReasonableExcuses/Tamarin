@@ -1,6 +1,4 @@
-// ============================================================================
-// dependency_resolver.h - Dependency Graph & Minimal Version Selection
-// ============================================================================
+// dependency_resolver.h - Dependency graph resolution and topological ordering.
 #pragma once
 
 #include "troop/manifest.h"
@@ -14,6 +12,7 @@
 
 namespace troop {
 
+/// Resolved package metadata, checkout location, and direct edges.
 struct ResolvedDependency {
     std::string name;
     SemVer version;
@@ -26,6 +25,7 @@ struct ResolvedDependency {
     Manifest manifest;
 };
 
+/// Output of resolving a root manifest's dependency DAG.
 struct ResolutionResult {
     bool success = false;
     std::string error;
@@ -35,12 +35,13 @@ struct ResolutionResult {
     Lockfile lockfile;
 };
 
+/// Resolves path and git dependencies into a cycle-free, leaves-first build order.
 class DependencyResolver {
 public:
     DependencyResolver() = default;
 
-    /// Resolves all dependencies starting from root manifest.
-    /// If includeDev is true, also resolves [dev-dependencies] of the root manifest.
+    /// Resolves the transitive graph starting from `rootManifest`.
+    /// When `includeDev` is true, also includes the root's `[dev-dependencies]`.
     ResolutionResult resolve(const Manifest& rootManifest, bool includeDev = false);
 
 private:

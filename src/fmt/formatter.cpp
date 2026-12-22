@@ -1,6 +1,4 @@
-// ============================================================================
-// formatter.cpp - Token-aware, comment-preserving formatter for Tamarin
-// ============================================================================
+// formatter.cpp - Token-aware, comment-preserving formatter for Tamarin.
 
 #include "tamarin/fmt/formatter.h"
 
@@ -58,8 +56,10 @@ bool isSpaceKeyword(std::string_view word) noexcept {
 }
 
 /// Normalize intra-line spacing for a single code line outside strings,
-/// char literals, and comments. Leaves operator spacing conservative so
-/// generics (Vec<int>), pointers (int* p), refs (T&), and unary ops stay intact.
+/// char literals, and comments. `//` comments copy verbatim through EOL with
+/// one space after preceding code; `/* ... */` preserves interior lines
+/// verbatim while still scanning code after `*/` for brace/paren deltas.
+/// Operator spacing stays conservative so generics, pointers, and refs hold.
 std::string normalizeLine(std::string_view raw, bool& inBlockComment,
                           int& braceDelta, int& parenDelta,
                           int& leadingCloseBraces, int& leadingCloseParens) {

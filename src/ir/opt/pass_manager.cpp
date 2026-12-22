@@ -1,6 +1,4 @@
-// ============================================================================
-// pass_manager.cpp - TIR Pass Pipeline Implementation
-// ============================================================================
+// pass_manager.cpp - TIR pass pipeline and constant-prop/DCE pass.
 #include "tamarin/ir/opt/pass_manager.h"
 #include "tamarin/ir/opt/bounds_check_elimination.h"
 #include "tamarin/ir/opt/alias_analysis.h"
@@ -61,6 +59,8 @@ int64_t minSignedForWidth(int width) noexcept {
     return INT64_MIN;
 }
 
+// Preconditions for DCE: opcodes listed here have no memory writes, traps, or control-flow effects.
+// Integer division/remainder are excluded because zero or INT_MIN/-1 operands can trap.
 bool isPureDeadCodeEligible(Opcode op) noexcept {
     switch (op) {
         case Opcode::Nop:
@@ -120,6 +120,7 @@ bool isPureDeadCodeEligible(Opcode op) noexcept {
 bool ConstantPropDCEPass::runOnFunction(IRFunction& fn, const sema::TypeContext* /*typeCtx*/) {
     bool changed = false;
 
+    // Bounded fixed-point loop interleaving folding and DCE.
     for (int iter = 0; iter < 4; ++iter) {
         bool iterChanged = false;
 
@@ -141,7 +142,8 @@ bool ConstantPropDCEPass::runOnFunction(IRFunction& fn, const sema::TypeContext*
             }
         }
 
-        // 1. Fold pure integer casts and arithmetic with constant operands.
+        // Fold pure integer casts and binary ops with constant operands, wrapping to dstW.
+        // Out-of-range shifts and trapping div/rem (b == 0 or INT_MIN / -1) are left intact.
         for (auto& blk : fn.blocks) {
             for (auto& inst : blk->instructions) {
                 if (inst.result == InvalidValue || !inst.type) continue;
@@ -231,7 +233,8 @@ bool ConstantPropDCEPass::runOnFunction(IRFunction& fn, const sema::TypeContext*
             }
         }
 
-        // 2. Dead code elimination for pure unused instructions and Nops.
+        // Erase Nops and unused pure instructions.
+        // StringConst.op1 encodes byte length rather than an SSA ValueId, so skip it in liveness.
         std::unordered_set<ValueId> usedValues;
         for (const auto& blk : fn.blocks) {
             for (const auto& inst : blk->instructions) {

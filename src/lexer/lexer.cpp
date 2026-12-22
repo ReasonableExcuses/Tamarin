@@ -1,6 +1,4 @@
-// ============================================================================
-// lexer.cpp - Tamarin lexer implementation
-// ============================================================================
+// lexer.cpp - Tamarin lexer implementation.
 
 #include "tamarin/lexer/lexer.h"
 
@@ -10,7 +8,7 @@
 
 namespace tamarin::lexer {
 
-// ── Keyword table ───────────────────────────────────────────────────────────
+// Keyword table (case-sensitive; tag/span/min/max are matched contextually by the parser)
 
 const std::unordered_map<std::string_view, TokenKind> Lexer::keywords_ = {
     // Primitive types
@@ -66,11 +64,12 @@ const std::unordered_map<std::string_view, TokenKind> Lexer::keywords_ = {
     {"select", TokenKind::Select},
 };
 
-// ── Constructor ─────────────────────────────────────────────────────────────
+// Constructor
 
 Lexer::Lexer(const SourceManager& sm, SourceFileId fileId, DiagnosticEngine& diag)
     : sm_(sm), fileId_(fileId), diag_(diag),
       source_(sm.getFile(fileId).content) {
+    // Skip UTF-8 BOM for in-memory buffers registered via SourceManager::addSource.
     if (source_.size() >= 3 &&
         static_cast<unsigned char>(source_[0]) == 0xEF &&
         static_cast<unsigned char>(source_[1]) == 0xBB &&
@@ -81,7 +80,7 @@ Lexer::Lexer(const SourceManager& sm, SourceFileId fileId, DiagnosticEngine& dia
     }
 }
 
-// ── Character access ────────────────────────────────────────────────────────
+// Character access
 
 char Lexer::current() const noexcept {
     return isAtEnd() ? '\0' : source_[pos_];
@@ -104,7 +103,7 @@ bool Lexer::isAtEnd() const noexcept {
     return pos_ >= source_.size();
 }
 
-// ── Token helpers ───────────────────────────────────────────────────────────
+// Token helpers
 
 SourceLocation Lexer::locationAt(uint32_t offset) const {
     return sm_.getLocation(fileId_, offset);
@@ -128,7 +127,7 @@ Token Lexer::makeToken(TokenKind kind, uint32_t startOffset, LiteralValue val) c
     };
 }
 
-// ── Whitespace & comments ───────────────────────────────────────────────────
+// Whitespace and comments
 
 void Lexer::skipWhitespace() {
     while (!isAtEnd()) {
@@ -165,7 +164,7 @@ bool Lexer::skipBlockComment() {
     return false;
 }
 
-// ── Identifier / keyword ───────────────────────────────────────────────────
+// Identifiers and keywords
 
 Token Lexer::scanIdentifierOrKeyword() {
     uint32_t start = pos_;
@@ -181,7 +180,7 @@ Token Lexer::scanIdentifierOrKeyword() {
     return makeToken(TokenKind::Identifier, start);
 }
 
-// ── Numbers ─────────────────────────────────────────────────────────────────
+// Numbers
 
 static bool isIdentCont(char c) noexcept {
     return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
@@ -197,6 +196,7 @@ Token Lexer::scanNumber() {
     uint32_t start = pos_;
     bool isFloat = false;
 
+    // Accept full uint64_t range (bit-cast to int64_t) so 64-bit unsigned hex/bin literals fit.
     auto parseIntChecked = [&](std::string_view digits, int base, int64_t& outVal) -> bool {
         auto [ptr, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), outVal, base);
         if (ec == std::errc() && ptr == digits.data() + digits.size()) {
@@ -285,7 +285,7 @@ Token Lexer::scanNumber() {
             auto numSlice = source_.substr(start, pos_ - start);
             return scanFloatSuffixAndValidate(numSlice);
         }
-        // Parse hex int — strip underscores
+        // Parse hex int after stripping digit-separator underscores.
         std::string clean;
         for (auto c : source_.substr(start + 2, pos_ - start - 2)) {
             if (c != '_') clean += c;
@@ -411,7 +411,7 @@ Token Lexer::scanNumber() {
     return makeToken(TokenKind::IntLiteral, start, val);
 }
 
-// ── String & Character Escapes ──────────────────────────────────────────────
+// String and character escapes
 
 bool Lexer::scanEscapeSequence(std::string& out, bool isCharLiteral) {
     uint32_t escStart = pos_;
@@ -427,7 +427,7 @@ bool Lexer::scanEscapeSequence(std::string& out, bool isCharLiteral) {
         case '\\': out += '\\'; advance(); return true;
         case '"':  out += '"';  advance(); return true;
         case '\'': out += '\''; advance(); return true;
-        case 'u': {
+        case 'u': { // \u{X...}: 1-6 hex digits, excluding UTF-16 surrogates, encoded as UTF-8
             advance(); // consume 'u'
             if (current() != '{') {
                 diag_.report(locationAt(escStart), Severity::Error,
@@ -493,7 +493,7 @@ bool Lexer::scanEscapeSequence(std::string& out, bool isCharLiteral) {
     }
 }
 
-// ── String ──────────────────────────────────────────────────────────────────
+// String literals (single-line; unescaped newlines are rejected)
 
 Token Lexer::scanString() {
     uint32_t start = pos_;
@@ -529,7 +529,7 @@ Token Lexer::scanString() {
     return makeToken(TokenKind::StringLiteral, start, std::move(value));
 }
 
-// ── Character literal ───────────────────────────────────────────────────────
+// Character literals (one escape or UTF-8 scalar sequence)
 
 Token Lexer::scanCharLiteral() {
     uint32_t start = pos_;
@@ -583,7 +583,7 @@ Token Lexer::scanCharLiteral() {
     return makeToken(TokenKind::CharLiteral, start, std::move(value));
 }
 
-// ── Main lex ────────────────────────────────────────────────────────────────
+// Token stream entry points
 
 const Token& Lexer::peek(size_t n) {
     while (peekBuffer_.size() <= n) {
@@ -729,11 +729,10 @@ Token Lexer::scanNextToken() {
     }
 }
 
-// ── Suffix helper ───────────────────────────────────────────────────────────
+// Integer suffixes (fixed-width tried longest-first so u128/i128 match before u8/i8)
 
 void Lexer::skipIntegerSuffix() {
-    // Check for integer suffixes: u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize
-    // or standard C suffixes: u, l, ul, lu, ll, ull, llu (case-insensitive)
+    // Check fixed-width suffixes (u8..u128, usize, i8..i128, isize) and C suffixes (u/l/ul/lu/ll/ull/llu).
     if (isAtEnd()) return;
     auto safeChar = [&](size_t offset) -> char {
         return (pos_ + offset < source_.size()) ? source_[pos_ + offset] : '\0';

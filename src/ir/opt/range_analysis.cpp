@@ -1,6 +1,4 @@
-// ============================================================================
-// range_analysis.cpp - Implementation of Symbolic Range Analysis
-// ============================================================================
+// range_analysis.cpp - Symbolic interval and loop induction analysis.
 #include "tamarin/ir/opt/range_analysis.h"
 
 #include <limits>
@@ -96,6 +94,8 @@ int64_t intMaxSignedRepresentable(const sema::Type* ty) noexcept {
     }
 }
 
+// Conservative may-alias check over symbolic access paths; invalid paths or mismatched
+// base kinds/dynamic indices assume aliasing.
 bool pathsMayAlias(const LocationPath& a, const LocationPath& b) noexcept {
     if (!a.valid || !b.valid) return true;
     if (a.baseKind != b.baseKind) return true;
@@ -143,6 +143,8 @@ bool isPointerOrAggregateCast(const sema::Type* src, const sema::Type* dst) noex
 
 } // namespace
 
+// Overflow-guarded interval arithmetic: overflowing endpoints widen to unbounded (+/-inf)
+// instead of wrapping. Analysis runs once over canonical loops without iterative widening/narrowing.
 Interval Interval::add(const Interval& other) const noexcept {
     if (isEmpty() || other.isEmpty()) {
         return Interval::empty();
@@ -288,6 +290,8 @@ ValueId RangeAnalysis::unwrapCast(ValueId v) const {
     return unwrapWideningCast(v, false);
 }
 
+// allowSignedToUnsigned is enabled only for >= 32-bit unsigned comparisons so negative signed
+// values cannot be collapsed into non-negative unsigned bounds.
 ValueId RangeAnalysis::unwrapWideningCast(ValueId v, bool allowSignedToUnsigned) const {
     std::unordered_set<ValueId> visited;
     while (true) {
@@ -572,7 +576,7 @@ void RangeAnalysis::collectConstantsAndAllocas(IRFunction& fn) {
                     markIfAlloca(inst.op3);
                     break;
                 case Opcode::Store:
-                    // op1 = target ptr is safe; storing the pointer value in op2 leaks its address!
+                    // op1 is the destination slot; passing the alloca address in op2/op3 escapes it.
                     markIfAlloca(inst.op2);
                     markIfAlloca(inst.op3);
                     break;
@@ -728,7 +732,7 @@ void RangeAnalysis::identifyCanonicalLoops(IRFunction& fn) {
             continue;
         }
 
-        // Prevent narrow induction types from wrapping against larger or unknown array bounds.
+        // Overflow guard: disallow narrow induction types from wrapping past large or dynamic lengths.
         if (boundedArr != InvalidValue) {
             int64_t knownArrSize = getKnownArraySize(boundedArr, nullptr);
             if (knownArrSize >= 0) {
@@ -1043,7 +1047,7 @@ bool RangeAnalysis::isProvenWithinBounds(const BasicBlock* block,
     const ValueId exactUnwrappedIdx = unwrapCast(idxVal);
     const ValueId wideUnwrappedIdx = unwrapWideningCast(idxVal, true);
 
-    // 1. Check if idxVal is a known constant and array has known constant size.
+    // Constant index against a known array size.
     auto checkConstIdx = [&](ValueId cand) -> bool {
         auto cIt = constantValues_.find(cand);
         if (cIt != constantValues_.end() && cIt->second >= 0 &&
@@ -1056,7 +1060,7 @@ bool RangeAnalysis::isProvenWithinBounds(const BasicBlock* block,
         return true;
     }
 
-    // 2. Check if block has canonical induction variables matching arrVal or constant bound.
+    // Canonical induction variable bounded by arrVal or a constant <= knownArrSize.
     if (block) {
         auto it = blockInductionVars_.find(block->label);
         if (it != blockInductionVars_.end()) {
@@ -1092,7 +1096,7 @@ bool RangeAnalysis::isProvenWithinBounds(const BasicBlock* block,
         }
     }
 
-    // 3. Check general interval of idxVal.
+    // General interval bound (exact sign-preserving cast chain only).
     auto checkIntervalIdx = [&](ValueId cand) -> bool {
         auto ivIt = valueIntervals_.find(cand);
         if (ivIt == valueIntervals_.end()) return false;

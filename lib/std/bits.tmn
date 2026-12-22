@@ -1,6 +1,4 @@
-// ============================================================================
-// std.bits - Hardware Bit-Twiddling Intrinsics and Bitwise Algorithms
-// ============================================================================
+// std.bits - Hardware bit-manipulation intrinsics and bitwise helpers.
 
 public int popcnt(int x) {
     return __builtin_popcnt(x);
@@ -34,12 +32,14 @@ public bool is_power_of_two(int x) {
     return x > 0 && (x & (x - 1)) == 0;
 }
 
+// Returns smallest power of two >= x, saturating at 2^30 (max signed 32-bit power of two).
 public int next_power_of_two(int x) {
     if (x <= 1) { return 1; }
     if (x > 1073741824) { return 1073741824; } // Max signed 32-bit power of two (2^30)
     return 1 << (32 - __builtin_clz(x - 1));
 }
 
+// Rotate left by (r & 31) bits using logical u32 shifts.
 public int rotl(int x, int r) {
     int shift = r & 31;
     if (shift == 0) { return x; }
@@ -48,6 +48,7 @@ public int rotl(int x, int r) {
     return (int)res;
 }
 
+// Rotate right by (r & 31) bits using logical u32 shifts.
 public int rotr(int x, int r) {
     int shift = r & 31;
     if (shift == 0) { return x; }

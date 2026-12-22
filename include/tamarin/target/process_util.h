@@ -1,6 +1,4 @@
-// ============================================================================
-// process_util.h - Safe, Shell-Free Process Spawning Utilities
-// ============================================================================
+// process_util.h - Safe, shell-free process spawning utilities.
 #pragma once
 
 #include <string>
@@ -21,7 +19,10 @@
 
 namespace tamarin::target {
 
-/// Parse a command-line string into distinct argument tokens respecting Windows & POSIX quotes and backslashes.
+/// Split a command string into argv tokens without invoking a shell.
+/// POSIX single quotes treat all characters literally; elsewhere, 2n backslashes
+/// before a quote emit n backslashes and toggle quote mode, while 2n+1 emit n
+/// backslashes and a literal quote.
 inline std::vector<std::string> splitCommandLine(std::string_view cmd) {
     std::vector<std::string> args;
     std::string current;
@@ -108,6 +109,9 @@ inline std::vector<std::string> splitCommandLine(std::string_view cmd) {
 
 #ifdef _WIN32
 
+/// Format argv for CreateProcessA using CommandLineToArgvW quoting rules:
+/// backslashes are literal except immediately before '"' or a closing quote,
+/// where they are doubled so the child decodes them back unchanged.
 inline std::string buildWindowsCommandLine(const std::vector<std::string>& args) {
     std::string cmdLine;
     for (size_t i = 0; i < args.size(); ++i) {
@@ -141,6 +145,7 @@ inline std::string buildWindowsCommandLine(const std::vector<std::string>& args)
     return cmdLine;
 }
 
+/// Spawn a process directly (no shell) and return its exit code, or -1 on launch failure.
 inline int runProcess(const std::vector<std::string>& args) {
     if (args.empty()) return -1;
     STARTUPINFOA si = { sizeof(si) };
@@ -158,6 +163,7 @@ inline int runProcess(const std::vector<std::string>& args) {
     return static_cast<int>(exitCode);
 }
 
+/// Spawn a process directly with stdout and stderr merged into the returned string.
 inline std::string runProcessWithCapture(const std::vector<std::string>& args, int& exitCode) {
     if (args.empty()) { exitCode = -1; return ""; }
 
@@ -171,6 +177,7 @@ inline std::string runProcessWithCapture(const std::vector<std::string>& args, i
         exitCode = -1;
         return "failed to create pipe";
     }
+    // Keep the read end non-inheritable so the pipe closes when the child exits.
     SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
 
     STARTUPINFOA si = { sizeof(si) };
@@ -207,6 +214,7 @@ inline std::string runProcessWithCapture(const std::vector<std::string>& args, i
 
 #else
 
+/// Spawn a process directly (no shell) and return its exit code, or -1 on launch failure.
 inline int runProcess(const std::vector<std::string>& args) {
     if (args.empty()) return -1;
     pid_t pid = fork();
@@ -230,6 +238,7 @@ inline int runProcess(const std::vector<std::string>& args) {
     return -1;
 }
 
+/// Spawn a process directly with stdout and stderr merged into the returned string.
 inline std::string runProcessWithCapture(const std::vector<std::string>& args, int& exitCode) {
     if (args.empty()) { exitCode = -1; return ""; }
     int pipefd[2];
@@ -284,11 +293,13 @@ inline std::string runProcessWithCapture(const std::vector<std::string>& args, i
 
 #endif
 
+/// Tokenize `cmdLine` via splitCommandLine() and execute it without a shell.
 inline int executeCommand(std::string_view cmdLine) {
     auto args = splitCommandLine(cmdLine);
     return runProcess(args);
 }
 
+/// Tokenize `cmdLine` and capture merged stdout/stderr without a shell.
 inline std::string executeCommandWithCapture(std::string_view cmdLine, int& exitCode) {
     auto args = splitCommandLine(cmdLine);
     return runProcessWithCapture(args, exitCode);

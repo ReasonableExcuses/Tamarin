@@ -1,6 +1,4 @@
-// ============================================================================
-// fs_os.cpp - Portable Filesystem, Metadata, mmap, and Env Runtime for TAMARIN
-// ============================================================================
+// fs_os.cpp - Portable filesystem, metadata, mmap, and process env runtime.
 
 #include <cstdint>
 #include <cstdio>
@@ -34,6 +32,7 @@ namespace {
 static std::once_flag g_argsOnce;
 static std::vector<std::string> g_args;
 
+// Loads argv once per process: Win32 __argc/__argv, macOS _NSGetArg*, Linux /proc/self/cmdline.
 static void ensureArgsLoaded() {
     std::call_once(g_argsOnce, []() {
 #ifdef _WIN32
@@ -73,6 +72,7 @@ static void ensureArgsLoaded() {
     });
 }
 
+// Copies s as NUL-terminated UTF-8/bytes into outBuf; returns byte length or -1 if truncated.
 static int copyToBuf(const std::string& s, uint8_t* outBuf, int bufCap) {
     if (!outBuf || bufCap <= 0) return -1;
     if (s.size() >= static_cast<size_t>(bufCap)) return -1;
@@ -99,6 +99,7 @@ int tamarin_fs_is_file(const char* path) {
     return std::filesystem::is_regular_file(std::filesystem::path(path), ec) ? 1 : 0;
 }
 
+// Win32 uses _stat64 for >2 GiB files; narrow paths use active code page unless UTF-8 manifest is set.
 int64_t tamarin_fs_file_size(const char* path) {
     if (!path || path[0] == '\0') return -1;
 #ifdef _WIN32
@@ -149,7 +150,9 @@ int tamarin_fs_read_dir(const char* path, uint8_t* outBuf, int bufCap) {
 
 // Writes typed records separated by '\n':
 //   "D:<name>\n"          for directories
-//   "F:<size>:<name>\n"   for regular files (reusing cached directory-entry metadata where available)
+//   "F:<size>:<name>\n"   for regular files
+// Win32 reads type and 64-bit size directly from WIN32_FIND_DATAA (skipping "." and "..")
+// to avoid per-entry stat calls; POSIX relies on directory_iterator entry metadata.
 int tamarin_fs_read_dir_typed(const char* path, uint8_t* outBuf, int bufCap) {
     if (!path || path[0] == '\0' || !outBuf || bufCap <= 0) return -1;
 #ifdef _WIN32
@@ -231,6 +234,7 @@ int tamarin_fs_read_dir_typed(const char* path, uint8_t* outBuf, int bufCap) {
 #endif
 }
 
+// FlushFileBuffers requires GENERIC_WRITE on Win32; POSIX fsync accepts an O_RDONLY fd.
 int tamarin_fs_sync(const char* path) {
     if (!path || path[0] == '\0') return -1;
 #ifdef _WIN32
@@ -254,6 +258,7 @@ int tamarin_fs_sync(const char* path) {
 #endif
 }
 
+// Maps the file read-only; closing the file/mapping handles (or fd) leaves the mapping valid.
 void* tamarin_fs_mmap_ro(const char* path, int64_t* outLen) {
     if (!path || path[0] == '\0' || !outLen) return nullptr;
     *outLen = 0;
@@ -290,6 +295,7 @@ void* tamarin_fs_mmap_ro(const char* path, int64_t* outLen) {
 #endif
 }
 
+// Win32 UnmapViewOfFile ignores len; POSIX munmap requires the original byte length.
 void tamarin_fs_munmap(void* ptr, int64_t len) {
     if (!ptr) return;
 #ifdef _WIN32
@@ -302,6 +308,7 @@ void tamarin_fs_munmap(void* ptr, int64_t len) {
 #endif
 }
 
+// Uses generic_string() (forward slashes) for consistent paths across Win32 and POSIX.
 int tamarin_env_cwd(uint8_t* outBuf, int bufCap) {
     std::error_code ec;
     auto cwd = std::filesystem::current_path(ec);

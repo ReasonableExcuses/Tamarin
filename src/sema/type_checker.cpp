@@ -1,6 +1,4 @@
-// ============================================================================
-// type_checker.cpp - Type resolution, compatibility checking implementation
-// ============================================================================
+// type_checker.cpp - Type checking, borrow/move checking, provenance, and generics.
 
 #include "tamarin/sema/type_checker.h"
 #include "tamarin/sema/monomorphizer.h"
@@ -606,6 +604,7 @@ const Type* TypeChecker::instantiateGenericStruct(
         }
     }
 
+    // Reuse cached specialization before cloning; MAX_GENERIC_DEPTH guards recursive templates.
     std::string mangledName = Monomorphizer::mangleSpecialization(tmpl.name, typeArgs);
     auto existing = tc_.findRecord(mangledName);
     if (existing) return existing;
@@ -699,6 +698,8 @@ const Type* TypeChecker::instantiateGenericFunction(
     std::string mangledName = Monomorphizer::mangleSpecialization(tmpl.name, typeArgs);
     outMangledName = mangledName;
 
+    // Return cached signature immediately, re-declaring the global symbol if a new
+    // module's symbol table does not yet contain the specialization.
     auto it = instantiatedFunctionTypes_.find(mangledName);
     if (it != instantiatedFunctionTypes_.end()) {
         if (!syms_.lookup(mangledName)) {
@@ -1205,6 +1206,8 @@ bool TypeChecker::isRegionAncestor(uint64_t ancestor, uint64_t descendant) const
     return false;
 }
 
+// Region ancestor ordering: region 0 denotes non-region (stack/global) storage;
+// a local region outlives `destRegion` iff it is an ancestor of `destRegion`.
 bool TypeChecker::doesRegionOutlive(uint64_t srcRegion, uint64_t destRegion) const {
     if (srcRegion == 0) return true;
     if (destRegion == 0) return false;
@@ -1489,6 +1492,8 @@ bool TypeChecker::canAccessMember(const std::string& definingClass, int access) 
     return true;
 }
 
+// Move eligibility check: reject references, actively borrowed values, double moves,
+// uninitialized reads, and moves of outer-scope bindings inside a loop body.
 bool TypeChecker::validateMoveVar(const std::string& varName, const std::string& /*typeName*/, SourceLocation loc) {
     auto sym = syms_.lookup(varName);
     if (!sym) {
@@ -1984,7 +1989,7 @@ void TypeChecker::recordParallelRead(const ast::Expr* expr) {
         }
     }
     if (!exactIndVar) {
-        // Non-diagonal / shifted index read (e.g. arr[i - 1], arr[0], arr[k])
+        // Non-diagonal / shifted index read (e.g. arr[i - 1], arr[0], arr[k]) may cross iteration boundaries.
         parallelLoopReadArrays_.insert(arrName);
         if (parallelLoopWrittenArrays_.count(arrName)) {
             diag_.report(expr->loc, Severity::Error,
@@ -2041,7 +2046,8 @@ void TypeChecker::validateMutationAccess(const ast::Expr* targetExpr, const std:
                     }
                 } else {
                     bool isDisjoint = false;
-                    // Only single top-level index over linear induction var expr: arr[i] / arr[i +- c] / arr[i].field
+                    // Prove injectivity conservatively: only single-dimension affine indexing
+                    // over a loop induction var (arr[i], arr[i +- c], arr[c + i]) is treated as disjoint.
                     const ast::Expr* outerIdxBase = rootIdx->array.get();
                     if (indexCount == 1 && outerIdxBase && outerIdxBase->kind == ExprKind::Identifier && rootIdx->index) {
                         for (const auto& indVar : parallelLoopInductionVars_) {
@@ -2557,6 +2563,7 @@ void TypeChecker::pushScope() {
     activeBorrowsStack_.emplace_back();
 }
 
+// Pop per-block definite-init, move-state, and active-borrow frames on lexical exit.
 void TypeChecker::popScope() {
     if (!assignedStack_.empty()) {
         assignedStack_.pop_back();
@@ -2598,6 +2605,8 @@ static std::string findActiveBorrowerRoot(
     return "";
 }
 
+// Unwrap field/index/deref chains to (targetPath, rootTarget); follow existing
+// ActiveBorrow records so reborrows inherit the underlying owner's target/root.
 static std::pair<std::string, std::string> extractBorrowTargetImpl(
     const ast::Expr* expr,
     const SymbolTable& syms,
@@ -2648,7 +2657,8 @@ bool TypeChecker::registerBorrow(const std::string& borrower, const std::string&
                                  bool isMutable, size_t scopeDepth, SourceLocation loc) {
     if (activeBorrowsStack_.empty()) return true;
 
-    // Check if target is already actively borrowed
+    // Enforce aliasing rules: reject overlapping (mut, mut), (mut, imm), and (imm, mut)
+    // borrows; element-indexed targets conflict conservatively on shared rootTarget.
     for (const auto& frame : activeBorrowsStack_) {
         for (const auto& b : frame) {
             if (b.borrower == borrower) continue;
@@ -2783,7 +2793,7 @@ void TypeChecker::checkCallSiteBorrowSafety(const std::string& calleeName,
                 }
 
                 if (!rTarget.empty()) {
-                    // 1. Data-race check inside parallel loop
+                    // Reject mutable borrows of outer variables inside parallel loops.
                     if (parallelLoopScopeDepth_ > 0) {
                         size_t targetDepth = syms_.lookupScopeDepth(rTarget);
                         if (targetDepth > 0 && targetDepth < parallelLoopScopeDepth_) {
@@ -2793,7 +2803,7 @@ void TypeChecker::checkCallSiteBorrowSafety(const std::string& calleeName,
                         }
                     }
 
-                    // 2. Call-site mutable aliasing check against other args in same call
+                    // Reject aliasing mutable arguments within the same call.
                     for (const auto& [prevT, prevR] : callMutBorrows) {
                         if (prevR == rTarget) {
                             diag_.report(args[i]->loc, Severity::Error,
@@ -2803,7 +2813,7 @@ void TypeChecker::checkCallSiteBorrowSafety(const std::string& calleeName,
                         }
                     }
 
-                    // 3. Conflict with existing active borrows
+                    // Reject conflicts with live mutable borrows from enclosing statements.
                     for (const auto& frame : activeBorrowsStack_) {
                         for (const auto& b : frame) {
                             if (b.isMutable && (b.rootTarget == rTarget || b.target == tStr)) {
@@ -3061,6 +3071,8 @@ bool TypeChecker::isFieldUninitialized(const std::string& varName, const std::st
     return false;
 }
 
+// Arrays > 256 elements use sentinel -1 to switch the set from "uninitialized"
+// indices to "initialized" indices, avoiding large per-declaration sets.
 void TypeChecker::markArrayElementAssigned(const std::string& arrName, int64_t idx) {
     for (auto it = uninitArrayElementsStack_.rbegin(); it != uninitArrayElementsStack_.rend(); ++it) {
         auto found = it->find(arrName);
@@ -3132,7 +3144,7 @@ bool TypeChecker::hasAnyUninitializedField(const std::string& varName, std::stri
     return false;
 }
 
-// ── Type Resolution ─────────────────────────────────────────────────────────
+// Type resolution.
 
 const Type* TypeChecker::resolveNamedType(const std::string& name, SourceLocation loc) {
     if (name.find("::") != std::string::npos) {
@@ -3454,6 +3466,8 @@ const Type* TypeChecker::resolveTypeImpl(const ast::TypeNode& node, int depth) {
     return tc_.getI32();
 }
 
+// C ABI boundary rules: extern "C", @export, and @c_layout reject fat-pointer
+// closures/slices, async tasks/functions, and slabs.
 void TypeChecker::checkCAbiType(const Type* ty, SourceLocation loc) {
     std::unordered_set<const Type*> visited;
     auto checkImpl = [&](auto& self, const Type* t) -> void {
@@ -3551,7 +3565,7 @@ void TypeChecker::checkStructCAbi(const ast::StructDecl& sd) {
     }
 }
 
-// ── Expression Checking ─────────────────────────────────────────────────────
+// Expression checking.
 
 const Type* TypeChecker::checkExpr(ast::Expr& expr) {
     if (++exprDepth_ > MAX_EXPR_DEPTH) {
@@ -4719,7 +4733,7 @@ const Type* TypeChecker::checkAssign(AssignExpr& expr) {
         if (!tStr.empty()) {
             registerBorrow(borrower, tStr, rTarget, !targetTy->isConstRef, syms_.depth(), expr.loc);
         } else if (!borrower.empty() && expr.op == AssignOp::Assign) {
-            // Reassigned to null or static storage: release prior borrow held by this borrower slot
+            // Reassigned to null or static storage: release prior borrow on this slot.
             for (auto& frame : activeBorrowsStack_) {
                 frame.erase(std::remove_if(frame.begin(), frame.end(),
                     [&](const ActiveBorrow& b) { return b.borrower == borrower; }), frame.end());
@@ -6172,6 +6186,8 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
         summary = getFunctionSummary(sym->mangledName);
     }
 
+    // Allowlist of libc/runtime functions verified not to retain caller stack pointers,
+    // references, or views after returning, exempting them from unknown-extern errors.
     static const auto isKnownNoEscapeLibcFn = [](std::string_view name) -> bool {
         static const std::unordered_set<std::string_view> kNoEscapeLibc = {
             "snprintf", "vsnprintf", "printf", "fprintf", "sprintf", "sscanf",
@@ -6249,7 +6265,7 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
 
     ProvenanceSet retProv;
     if (sym->isAsync) {
-        // Async functions suspend and retain all borrowed/pointer/view/closure arguments inside Task<T>
+        // Async calls suspend across points and retain all borrowed/pointer/view/closure args inside Task<T>.
         for (size_t i = 0; i < expr.args.size(); ++i) {
             retProv.merge(getExprProvenance(expr.args[i].get()));
             uint64_t aRid = getExprRegionProvenance(expr.args[i].get());
@@ -7929,7 +7945,7 @@ const Type* TypeChecker::checkLambda(ast::LambdaExpr& expr) {
     popScope();
     syms_.popScope();
 
-    // Propagate captures to outer lambdas in stack if any
+    // Propagate captures to enclosing lambdas whose scope lies inside the captured binding's scope.
     for (auto& outerCtx : activeLambdaStack_) {
         for (const auto& [name, cap] : finishedCtx.captures) {
             if (cap.scopeDepth < outerCtx.scopeDepth) {
@@ -8227,7 +8243,7 @@ void TypeChecker::checkMatchStmt(ast::MatchStmt& stmt, const Type* currentFuncRe
     }
 }
 
-// ── Statement Checking ──────────────────────────────────────────────────────
+// Statement checking.
 
 void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) {
     if (++stmtDepth_ > MAX_STMT_DEPTH) {
@@ -9151,6 +9167,8 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
             break;
         }
         case StmtKind::Switch: {
+            // Safe switch: reject duplicate defaults and constant int cases, require compatible
+            // case/condition types, and isolate each case arm in its own lexical/borrow scope.
             auto& sw = static_cast<SwitchStmt&>(stmt);
             const Type* condTy = sw.condition ? checkExpr(*sw.condition) : nullptr;
             if (!condTy) break;

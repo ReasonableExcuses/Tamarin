@@ -1,8 +1,7 @@
-// ============================================================================
-// std.bufio - Buffered File Reader and Writer for TAMARIN (built on std.file)
-// ============================================================================
+// std.bufio - 4 KiB buffered file reader and writer built on std.file.
 import std.file as file;
 
+// Buffered writer; call close() to flush pending bytes and close the underlying File.
 public struct BufWriter {
     file::File handle;
     u8 buf[4096];
@@ -103,6 +102,7 @@ public struct BufWriter {
     }
 };
 
+// Buffered reader with a 4 KiB internal buffer; call close() when finished.
 public struct BufReader {
     file::File handle;
     u8 buf[4096];

@@ -1,6 +1,5 @@
-// ============================================================================
-// transport.cpp - LSP Stream Transport implementation
-// ============================================================================
+// Content-Length framed JSON-RPC 2.0 stream transport.
+// Assumes raw binary streams with no \r\n translation (cli.cpp sets _O_BINARY on Windows).
 
 #include "lsp/transport.h"
 
@@ -39,7 +38,7 @@ std::optional<std::string> LspTransport::readMessage(std::string* error) {
     size_t contentLength = 0;
     bool hasContentLength = false;
 
-    // 1. Read headers until empty line (\r\n\r\n or \n\n)
+    // Parse ASCII headers until the blank terminator line (\r\n\r\n or \n\n).
     while (true) {
         std::string line;
         while (true) {
@@ -55,11 +54,10 @@ std::optional<std::string> LspTransport::readMessage(std::string* error) {
         }
 
         if (line.empty()) {
-            // End of headers
             break;
         }
 
-        // Parse header case-insensitively
+        // Only Content-Length is required; match header names case-insensitively and cap frame size.
         size_t colonPos = line.find(':');
         if (colonPos != std::string::npos) {
             std::string_view headerName = trimAsciiWs(std::string_view(line).substr(0, colonPos));
@@ -96,7 +94,7 @@ std::optional<std::string> LspTransport::readMessage(std::string* error) {
         return std::nullopt;
     }
 
-    // 2. Read exactly contentLength bytes
+    // Read the exact byte count declared by Content-Length; short reads indicate premature EOF.
     std::string payload;
     payload.resize(contentLength);
     if (contentLength > 0) {
@@ -111,6 +109,7 @@ std::optional<std::string> LspTransport::readMessage(std::string* error) {
     return payload;
 }
 
+// Serialize complete framed writes so concurrent sends never interleave bytes.
 bool LspTransport::sendMessage(const std::string& payload) {
     std::lock_guard<std::mutex> lock(writeMutex_);
     out_ << "Content-Length: " << payload.size() << "\r\n\r\n" << payload;

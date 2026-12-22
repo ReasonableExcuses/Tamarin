@@ -1,6 +1,4 @@
-// ============================================================================
-// target_triple.h - Target Architecture, OS, and LLVM Cross-Compilation Triple
-// ============================================================================
+// target_triple.h - Target architecture, OS, and LLVM triple metadata.
 #pragma once
 
 #include <string>
@@ -9,18 +7,21 @@
 
 namespace tamarin::target {
 
+/// Target CPU architecture family.
 enum class Arch {
     X86_64,
     AArch64,
     Unknown
 };
 
+/// Target platform vendor segment.
 enum class Vendor {
     PC,
     Apple,
     Unknown
 };
 
+/// Target operating system family.
 enum class OS {
     Windows,
     Linux,
@@ -28,6 +29,7 @@ enum class OS {
     Unknown
 };
 
+/// Target ABI/C-runtime environment segment.
 enum class Environment {
     MSVC,
     GNU,
@@ -35,6 +37,7 @@ enum class Environment {
     Unknown
 };
 
+/// Parsed target triple supplying LLVM data layout and OS-specific artifact conventions.
 class TargetTriple {
 public:
     TargetTriple() = default;
@@ -42,6 +45,7 @@ public:
     TargetTriple(Arch a, Vendor v, OS o, Environment e, std::string rawStr = "")
         : arch_(a), vendor_(v), os_(o), env_(e), rawString_(std::move(rawStr)) {}
 
+    /// Detect the triple corresponding to the compiler host platform.
     static TargetTriple getHost() {
 #if defined(_WIN32)
 #  if defined(_M_ARM64) || defined(__aarch64__)
@@ -66,8 +70,11 @@ public:
 #endif
     }
 
+    /// Alias for getHost().
     static TargetTriple host() { return getHost(); }
 
+    /// Parse a target triple string (or "host"/"native"). Unrecognized arch defaults
+    /// to host arch, and bare arch names inherit the host OS/vendor/environment.
     static TargetTriple parse(std::string_view input) {
         if (input.empty() || input == "host" || input == "native") {
             return getHost();
@@ -128,6 +135,7 @@ public:
     [[nodiscard]] bool isAArch64() const { return arch_ == Arch::AArch64; }
     [[nodiscard]] bool isX86_64() const { return arch_ == Arch::X86_64; }
 
+    /// Return the original triple string if supplied, else synthesize a canonical form.
     [[nodiscard]] std::string str() const {
         if (!rawString_.empty()) return rawString_;
         std::string res;
@@ -143,6 +151,7 @@ public:
         return res;
     }
 
+    /// Return the LLVM datalayout string matching this target's ABI.
     [[nodiscard]] std::string llvmDataLayout() const {
         if (isWindows()) {
             if (isAArch64()) {

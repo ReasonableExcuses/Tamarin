@@ -1,0 +1,6 @@
+[package]
+name = "tamarin_box2d"
+version = "1.0.0"
+edition = "2026"
+type = "bin"
+entry = "src/main.tmn"

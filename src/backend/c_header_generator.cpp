@@ -1,6 +1,4 @@
-// ============================================================================
-// c_header_generator.cpp - Generates C99 headers for exported Tamarin symbols
-// ============================================================================
+// c_header_generator.cpp - Generates C99 headers for exported Tamarin symbols.
 
 #include "tamarin/backend/c_header_generator.h"
 
@@ -61,6 +59,7 @@ bool isUnsupportedCABIType(const sema::Type* ty, std::string& outErr) {
     return false;
 }
 
+// Format C inside-out declarators for fixed arrays (T a[N]) and array pointers (T (*a)[N]).
 std::string formatCDeclarator(const sema::Type* ty, const std::string& name) {
     if (!ty) return "void* " + name;
     if (ty->isArray()) {
@@ -191,6 +190,7 @@ bool CHeaderGenerator::generateToFile(const ast::Program& prog, sema::TypeChecke
 
 bool CHeaderGenerator::generateDecls(const std::vector<const ast::Decl*>& decls, sema::TypeChecker& checker,
                                      const std::string& moduleName, std::ostream& os) {
+    // Sanitize module name into an uppercase C include guard ending in _H.
     std::string guardName = moduleName;
     if (guardName.ends_with(".h") || guardName.ends_with(".H")) {
         guardName = guardName.substr(0, guardName.size() - 2);
@@ -215,7 +215,7 @@ bool CHeaderGenerator::generateDecls(const std::vector<const ast::Decl*>& decls,
     os << "extern \"C\" {\n";
     os << "#endif\n\n";
 
-    // 0. Emit C-compatible (payloadless) enums
+    // Emit payloadless C-compatible enums; skip generics, duplicates, empty enums, and tagged unions.
     std::unordered_set<std::string> emittedEnums;
     bool hasEnums = false;
     for (const auto* decl : decls) {
@@ -248,7 +248,7 @@ bool CHeaderGenerator::generateDecls(const std::vector<const ast::Decl*>& decls,
         os << "} " << ed.name << ";\n\n";
     }
 
-    // 1. Collect and forward-declare all non-generic structs/classes
+    // Collect and forward-declare non-generic structs/classes so pointer cycles resolve in C.
     std::vector<const ast::StructDecl*> structDecls;
     std::unordered_map<std::string, size_t> structIndexMap;
     for (const auto* decl : decls) {
@@ -263,7 +263,7 @@ bool CHeaderGenerator::generateDecls(const std::vector<const ast::Decl*>& decls,
         os << "\n";
     }
 
-    // 2. Topologically sort structs by by-value field dependencies
+    // Topologically order structs by by-value field/array dependencies; visiting state breaks cycles.
     std::vector<size_t> sortedIndices;
     sortedIndices.reserve(structDecls.size());
     std::vector<int> visitState(structDecls.size(), 0); // 0 = unvisited, 1 = visiting, 2 = visited
@@ -308,7 +308,7 @@ bool CHeaderGenerator::generateDecls(const std::vector<const ast::Decl*>& decls,
         }
     }
 
-    // 3. Emit struct definitions in topological order
+    // Emit full struct definitions in topological order (empty structs get a dummy byte for C99).
     for (size_t idx : sortedIndices) {
         const auto& sd = *structDecls[idx];
         const sema::Type* recTy = checker.context().findRecord(sd.name);
@@ -350,12 +350,12 @@ bool CHeaderGenerator::generateDecls(const std::vector<const ast::Decl*>& decls,
         os << "} " << sd.name << ";\n\n";
     }
 
-    // 4. Emit @export and extern "C" functions only (not internal pub fn)
+    // Emit only non-generic @export and extern "C" functions; internal pub fn stays unexported.
     std::unordered_set<std::string> emittedFns;
     for (const auto* decl : decls) {
         if (!decl || decl->kind != ast::DeclKind::Function) continue;
         const auto& fn = static_cast<const ast::FunctionDecl&>(*decl);
-        if (!fn.typeParams.empty()) continue; // Skip templates
+        if (!fn.typeParams.empty()) continue;
 
         if (fn.isExported || (fn.isExtern && (fn.linkage == "C" || fn.linkage.empty()))) {
             if (emittedFns.count(fn.name)) continue;

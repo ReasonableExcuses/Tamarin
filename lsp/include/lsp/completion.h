@@ -1,6 +1,4 @@
-// ============================================================================
-// completion.h - Tamarin LSP Code Completion & Signature Help
-// ============================================================================
+// Context-aware code completion and signature help for tamarin-lsp.
 #pragma once
 
 #include "lsp/protocol.h"
@@ -13,13 +11,13 @@
 
 namespace tamarin::lsp {
 
-/// Compute code completion candidates at the given cursor position
+/// Returns completion candidates for `pos`, scoping strictly to member/namespace triggers when present.
 std::vector<CompletionItem> getCompletions(
     const VfsDocument& doc,
     const AnalysisResult& analysis,
     const Position& pos);
 
-/// Compute signature help tooltip and active parameter at the given cursor position
+/// Returns the enclosing call signature and clamped active parameter index at `pos`, if any.
 std::optional<SignatureHelp> getSignatureHelp(
     const VfsDocument& doc,
     const AnalysisResult& analysis,

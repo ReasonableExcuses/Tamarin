@@ -1,6 +1,4 @@
-// ============================================================================
-// version.h - Troop package manager version definitions
-// ============================================================================
+// version.h - Troop package manager version macros.
 #pragma once
 
 #define TROOP_VERSION_MAJOR 1

@@ -1,7 +1,7 @@
-// ============================================================================
-// std.collections.binary_heap - Binary Min-Heap & Max-Heap Priority Queues
-// ============================================================================
+// std.collections.binary_heap - Array-backed binary min-heap and max-heap (RAII).
 
+// Binary min-heap (RAII); push/pop O(log n), peek O(1).
+// peek/pop trap via -1 index when empty; prefer try_peek/try_pop for fallible reads.
 public struct BinaryHeap<T> {
     T buffer[];
     int length;
@@ -155,6 +155,7 @@ public struct BinaryHeap<T> {
     }
 };
 
+// Binary max-heap (RAII); push/pop O(log n), peek/pop trap via -1 index when empty.
 public struct MaxHeap<T> {
     T buffer[];
     int length;

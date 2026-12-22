@@ -1,6 +1,4 @@
-// ============================================================================
-// bounds_check_elimination.cpp - Implementation of Bounds-Check Elimination
-// ============================================================================
+// bounds_check_elimination.cpp - Redundant bounds-check elimination pass.
 #include "tamarin/ir/opt/bounds_check_elimination.h"
 
 #include <unordered_map>
@@ -33,6 +31,7 @@ bool BoundsCheckEliminationPass::runOnFunction(IRFunction& fn, const sema::TypeC
                 ValueId arrVal = inst.op2;
                 const sema::Type* arrTy = nullptr;
 
+                // Unwrap reference types so statically sized arrays retain their arraySize bound.
                 auto it = valueTypes.find(arrVal);
                 if (it != valueTypes.end()) {
                     arrTy = it->second;
@@ -41,8 +40,9 @@ bool BoundsCheckEliminationPass::runOnFunction(IRFunction& fn, const sema::TypeC
                     }
                 }
 
+                // Soundness: elide only when RangeAnalysis proves 0 <= idx < len(arr) on all paths
+                // reaching this block. Replaced with Nop for subsequent cleanup by ConstantPropDCEPass.
                 if (ra.isProvenWithinBounds(blk.get(), idxVal, arrVal, arrTy)) {
-                    // Turn redundant bounds check into Nop
                     inst.opcode = Opcode::Nop;
                     inst.op1 = InvalidValue;
                     inst.op2 = InvalidValue;

@@ -1,6 +1,4 @@
-// ============================================================================
-// protocol.h - LSP 3.17 Protocol types & JSON serialization
-// ============================================================================
+// LSP 3.17 protocol types and JSON-RPC 2.0 envelopes.
 #pragma once
 
 #include "lsp/json.h"
@@ -11,8 +9,9 @@
 
 namespace tamarin::lsp {
 
-// ── Basic Geometric & Textual Types ─────────────────────────────────────────
+// Basic geometric and textual types.
 
+/// Zero-based line and UTF-16 code unit column within a document.
 struct Position {
     int line = 0;      // 0-based
     int character = 0; // 0-based UTF-16 code unit offset
@@ -40,6 +39,7 @@ struct Position {
     }
 };
 
+/// Half-open `[start, end)` span; `contains` treats both endpoints as inclusive for cursor hit-testing.
 struct Range {
     Position start;
     Position end;
@@ -69,6 +69,7 @@ struct Range {
     }
 };
 
+/// Document URI paired with a source range.
 struct Location {
     std::string uri;
     Range range;
@@ -88,8 +89,9 @@ struct Location {
     }
 };
 
-// ── Diagnostics ─────────────────────────────────────────────────────────────
+// Diagnostics.
 
+/// LSP severity codes sent on `textDocument/publishDiagnostics`.
 enum class DiagnosticSeverity : int {
     Error = 1,
     Warning = 2,
@@ -115,7 +117,7 @@ struct Diagnostic {
     }
 };
 
-// ── Document Identifiers & Content Changes ──────────────────────────────────
+// Document identifiers and content changes.
 
 struct TextDocumentIdentifier {
     std::string uri;
@@ -153,6 +155,7 @@ struct TextDocumentItem {
     }
 };
 
+/// Full-document replacement when `range` is unset, or an incremental edit otherwise.
 struct TextDocumentContentChangeEvent {
     std::optional<Range> range;
     std::string text;
@@ -239,8 +242,9 @@ struct DocumentSymbolParams {
     }
 };
 
-// ── Navigation & Intelligence ───────────────────────────────────────────────
+// Navigation and language intelligence.
 
+/// Markdown hover tooltip and optional highlight range.
 struct Hover {
     std::string contents; // Markdown content
     std::optional<Range> range;
@@ -392,6 +396,7 @@ enum class SymbolKind : int {
     TypeParameter = 26
 };
 
+/// Hierarchical outline entry for editor breadcrumbs and symbol trees.
 struct DocumentSymbol {
     std::string name;
     std::string detail;
@@ -416,12 +421,13 @@ struct DocumentSymbol {
     }
 };
 
-// ── JSON-RPC 2.0 Request / Response / Notification ──────────────────────────
+// JSON-RPC 2.0 messages.
 
+/// Parsed JSON-RPC 2.0 request or notification (`hasId == false`).
 struct JsonRpcRequest {
     std::string jsonrpc = "2.0";
     bool hasId = false;
-    JsonValue id; // Int, String, or Null (when explicitly present)
+    JsonValue id; // Int, String, or Null when explicitly supplied.
     std::string method;
     JsonValue params;
 
@@ -456,6 +462,7 @@ struct JsonRpcRequest {
     }
 };
 
+/// Outbound JSON-RPC 2.0 response carrying either `result` or `error` (never both).
 struct JsonRpcResponse {
     std::string jsonrpc = "2.0";
     JsonValue id;
@@ -495,6 +502,7 @@ struct JsonRpcResponse {
     }
 };
 
+/// Outbound JSON-RPC 2.0 notification (no `id` field).
 struct JsonRpcNotification {
     std::string jsonrpc = "2.0";
     std::string method;
@@ -516,7 +524,7 @@ struct JsonRpcNotification {
     }
 };
 
-// Standard JSON-RPC Error Codes
+// Standard JSON-RPC 2.0 and LSP error codes.
 inline constexpr int kParseError = -32700;
 inline constexpr int kInvalidRequest = -32600;
 inline constexpr int kMethodNotFound = -32601;

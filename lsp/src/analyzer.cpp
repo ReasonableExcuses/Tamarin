@@ -1,6 +1,4 @@
-// ============================================================================
-// analyzer.cpp - Tamarin LSP Document Analyzer Implementation
-// ============================================================================
+// Document analyzer, multi-file import resolver, and diagnostic converter.
 
 #include "lsp/analyzer.h"
 #include "tamarin/lexer/lexer.h"
@@ -97,7 +95,7 @@ void collectTroopPathDeps(const std::filesystem::path& manifestPath,
     std::string line;
     std::string section;
     while (std::getline(in, line)) {
-        // Strip '#' comments outside quotes
+        // Strip '#' comments outside quotes before scanning TOML sections and `path = "..."` entries.
         bool inQuotes = false;
         char q = 0;
         for (size_t i = 0; i < line.size(); ++i) {
@@ -168,7 +166,7 @@ std::vector<std::string> discoverSearchRoots(const std::string& mainPath) {
         addUniqueRoot(roots, seen, std::filesystem::current_path(), true);
     }
 
-    // Walk up from document directory to discover nearest troop.toml and its dependencies
+    // Walk up from the document directory (bounded) to locate troop.toml and its path dependencies.
     if (!parentDir.empty()) {
         std::filesystem::path cur = std::filesystem::weakly_canonical(parentDir, ec);
         if (ec) cur = parentDir;
@@ -257,7 +255,7 @@ AnalysisResult DocumentAnalyzer::analyze(const VfsDocument& doc, const Vfs* vfs)
     std::string normTargetUri = normalizeUri(doc.uri());
     std::ostringstream errs;
 
-    // 1. Quick-parse the main document in isolation to discover imports
+    // Quick-parse in isolation to discover imports before populating the shared SourceManager.
     ast::Program quickProg;
     {
         SourceManager quickSm;
@@ -276,7 +274,7 @@ AnalysisResult DocumentAnalyzer::analyze(const VfsDocument& doc, const Vfs* vfs)
     auto targetTriple = target::TargetTriple::getHost();
 
     if (quickProg.imports.empty()) {
-        // Fast single-file path
+        // Single-file fast path avoids ModuleGraph and filesystem root discovery.
         auto fileId = sm.addSource(path, doc.text());
         lexer::Lexer lex(sm, fileId, diag);
         parser::Parser parser(lex, diag);
@@ -295,7 +293,7 @@ AnalysisResult DocumentAnalyzer::analyze(const VfsDocument& doc, const Vfs* vfs)
         }
         result.sema = sema;
     } else {
-        // Multi-file ModuleGraph-aware path with VFS overlay for unsaved buffers
+        // Multi-file path: resolve imports into ModuleGraph with VFS overlays taking precedence over disk.
         auto searchRoots = discoverSearchRoots(path);
         driver::ModuleGraph resolver(sm, diag, searchRoots);
         resolver.setTargetTriple(targetTriple);
@@ -332,6 +330,7 @@ AnalysisResult DocumentAnalyzer::analyze(const VfsDocument& doc, const Vfs* vfs)
             }
             visiting.insert(canonicalPath);
 
+            // Prefer open VFS overlays over disk so diagnostics reflect unsaved edits across imports.
             SourceFileId fid{};
             bool loadedFromVfs = false;
             if (vfs) {
@@ -410,7 +409,7 @@ AnalysisResult DocumentAnalyzer::analyze(const VfsDocument& doc, const Vfs* vfs)
             return mod;
         };
 
-        // Resolve direct imports of main document first (before adding main to sm so sm reallocation never invalidates main's SourceLocations)
+        // Resolve imports before adding main to SourceManager so buffer reallocation never invalidates main's locations.
         std::vector<driver::ModuleImport> mainImports;
         std::unordered_map<std::string, std::string> mainAliasToLogical;
         std::unordered_map<std::string, std::shared_ptr<driver::Module>> mainAliasToMod;
@@ -453,7 +452,7 @@ AnalysisResult DocumentAnalyzer::analyze(const VfsDocument& doc, const Vfs* vfs)
             mainAliasToMod[imp.alias] = targetMod;
         }
 
-        // Now add main document LAST into sm and lex/parse it into diag
+        // Add main last and replay buffered import errors against its FileId.
         auto mainFileId = sm.addSource(path, doc.text());
         for (const auto& bd : bufferedMainErrors) {
             SourceLocation loc{sm.getFile(mainFileId).filename, bd.line, bd.column, bd.offset};
@@ -500,7 +499,7 @@ AnalysisResult DocumentAnalyzer::analyze(const VfsDocument& doc, const Vfs* vfs)
 
     const auto& text = doc.text();
     for (const auto& d : diag.getDiagnostics()) {
-        // LSP-10: filter out diagnostics belonging to other files so offsets are never mis-mapped
+        // Drop diagnostics belonging to other files so their byte offsets are never applied to this buffer.
         if (d.location.isValid() && !isSameDocumentFile(d.location.filename, path, normTargetUri)) {
             continue;
         }
@@ -509,6 +508,7 @@ AnalysisResult DocumentAnalyzer::analyze(const VfsDocument& doc, const Vfs* vfs)
         lspDiag.message = d.message;
         lspDiag.source = "tamarin";
 
+        // LSP has no Note level; map compiler notes to Information.
         switch (d.severity) {
             case Severity::Error:
                 lspDiag.severity = DiagnosticSeverity::Error;
@@ -525,6 +525,7 @@ AnalysisResult DocumentAnalyzer::analyze(const VfsDocument& doc, const Vfs* vfs)
             Position startPos = doc.offsetToPosition(d.location.offset);
             size_t endOffset = d.location.offset;
 
+            // Widen point locations to cover the full identifier (or one non-newline char) for visible squiggles.
             if (endOffset < text.size()) {
                 if (std::isalnum(static_cast<unsigned char>(text[endOffset])) || text[endOffset] == '_') {
                     while (endOffset < text.size() &&
@@ -551,6 +552,8 @@ AnalysisResult DocumentAnalyzer::analyze(const VfsDocument& doc, const Vfs* vfs)
     return result;
 }
 
+// cache_ holds immutable shared_ptr<AnalysisResult> snapshots keyed by normalized URI under mutex_;
+// callers may continue reading a returned snapshot safely after the lock is released.
 void DocumentAnalyzer::updateCache(const std::string& uri, AnalysisResult result) {
     std::lock_guard<std::mutex> lock(mutex_);
     cache_[normalizeUri(uri)] = std::make_shared<AnalysisResult>(std::move(result));

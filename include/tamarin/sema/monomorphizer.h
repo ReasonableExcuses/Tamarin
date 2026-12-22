@@ -1,6 +1,4 @@
-// ============================================================================
-// monomorphizer.h - Zero-Cost Monomorphizer & AST Type Substitutor
-// ============================================================================
+// monomorphizer.h - Generic AST cloning, type substitution, and mangling.
 #pragma once
 
 #include "tamarin/ast/ast.h"
@@ -15,6 +13,7 @@ namespace tamarin::sema {
 /// Mapping from type parameter name (e.g. "T") to concrete AST TypeNode.
 using TypeSubstMap = std::unordered_map<std::string, const ast::TypeNode*>;
 
+/// Stateless helper that clones generic AST declarations with concrete type arguments.
 class Monomorphizer {
 public:
     Monomorphizer() = default;
@@ -54,7 +53,7 @@ public:
     /// Generate a mangled string from an AST TypeNode.
     static std::string mangleTypeNode(const ast::TypeNode* node);
 
-    /// Helper to convert a sema::Type back into an AST TypeNode for substitution mapping.
+    /// Convert a semantic Type back into a fresh AST TypeNode for substitution.
     static ast::TypePtr typeToASTTypeNode(const Type* type, SourceLocation loc);
 };
 

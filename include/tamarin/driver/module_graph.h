@@ -1,6 +1,4 @@
-// ============================================================================
-// module_graph.h - Static module loading, dependency graph, and cycle detection
-// ============================================================================
+// module_graph.h - Static module loading, dependency graph, and cycle detection.
 #pragma once
 
 #include "tamarin/ast/ast.h"
@@ -16,17 +14,20 @@
 
 namespace tamarin::driver {
 
+/// Canonical filesystem path paired with a module's dotted logical name.
 struct ModuleId {
     std::string canonicalPath;
     std::string logicalName;
 };
 
+/// Resolved import edge linking a module alias to its target module.
 struct ModuleImport {
     ModuleId target;
     std::string alias;
     SourceLocation location;
 };
 
+/// Parsed module unit together with its resolved outgoing imports and alias maps.
 struct Module {
     ModuleId id;
     SourceFileId fileId;
@@ -36,6 +37,7 @@ struct Module {
     std::unordered_map<std::string, const Module*> aliasToModule;
 };
 
+/// Loads modules transitively, rejects import cycles, and produces a topological order.
 class ModuleGraph {
 public:
     ModuleGraph(SourceManager& sm, DiagnosticEngine& diag, std::vector<std::string> searchRoots);
@@ -49,21 +51,23 @@ public:
         return topologicalOrder_;
     }
 
-    /// Get the entry module.
+    /// Root entry module loaded by buildGraph(), or nullptr before loading.
     [[nodiscard]] std::shared_ptr<Module> getEntryModule() const noexcept {
         return entryModule_;
     }
 
-    /// Find module by its canonical file path.
+    /// Look up a loaded module by canonical filesystem path (nullptr if absent).
     [[nodiscard]] std::shared_ptr<Module> findByCanonicalPath(const std::string& path) const;
 
-    /// Find module by its logical dotted name.
+    /// Look up a loaded module by dotted logical name ("main" maps to entry).
     [[nodiscard]] std::shared_ptr<Module> findByLogicalName(const std::string& name) const;
 
-    /// Resolve a dotted module path to a canonical filesystem path.
+    /// Resolve a dotted import path against searchRoots_ to a canonical file path.
     std::optional<std::string> resolveModulePath(const std::string& dottedName, SourceLocation loc);
 
+    /// Set the target triple applied when parsing imported modules for `@cfg`.
     void setTargetTriple(target::TargetTriple triple) { targetTriple_ = std::move(triple); }
+    /// Target triple currently applied during module parsing.
     const target::TargetTriple& getTargetTriple() const { return targetTriple_; }
 
 private:

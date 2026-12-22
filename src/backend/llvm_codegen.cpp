@@ -1,6 +1,4 @@
-// ============================================================================
-// llvm_codegen.cpp - Lowers Tamarin IR to LLVM IR and produces native executables
-// ============================================================================
+// llvm_codegen.cpp - Lowers Tamarin IR to LLVM IR and native artifacts.
 
 #include "tamarin/backend/llvm_codegen.h"
 #include "tamarin/config.h"
@@ -338,6 +336,14 @@ void LLVMCodeGen::emitHeader(std::ostream& os) {
     os << "target datalayout = \"" << targetTriple_.llvmDataLayout() << "\"\n";
     os << "target triple = \"" << targetTriple_.str() << "\"\n\n";
 
+    // Runtime struct layouts shared with the emitted helpers and C runtime:
+    // - region_chunk: { next, reserved, committed, used }; payload starts at byte 64.
+    // - dtor_record (40B): { next, obj, dtor_fn, count, stride }.
+    // - sidecar_chunk (24B header + inline dtor_records): { next, cap, used }.
+    // - region (120B): { first_chunk, cur_chunk, default_cap, stat_reserved, stat_committed,
+    //   stat_used, first_sidecar, cur_sidecar, dtor_head, stat_alloc_count, stat_chunk_count,
+    //   stat_commit_count, stat_dtor_count, stat_padding, stat_reserve_count }.
+    // - slab fields used inline: [0]=slots_base, [8]=gens_base, [16]=cap, [48]=stride, [56]=chunks.
     os << "%__tamarin_region_chunk = type { ptr, i64, i64, i64 }\n";
     os << "%__tamarin_dtor_record = type { ptr, ptr, ptr, i64, i64 }\n";
     os << "%__tamarin_sidecar_chunk = type { ptr, i64, i64 }\n";
@@ -649,7 +655,7 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "declare void @llvm.memcpy.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg)\n";
     os << "declare void @llvm.memmove.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg)\n\n";
 
-    // --- Tamarin Runtime Page Provider & Thread-Local Cache Declarations ---
+    // Runtime page provider and thread-local chunk/sidecar cache declarations.
     os << "declare ptr @__tamarin_runtime_page_reserve(i64)\n";
     os << "declare ptr @__tamarin_runtime_page_commit(ptr, i64, i64)\n";
     os << "declare i32 @__tamarin_runtime_page_decommit(ptr, i64, i64)\n";
@@ -676,6 +682,8 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "declare i64 @llvm.bswap.i64(i64)\n";
     os << "declare float @llvm.sqrt.f32(float)\n";
     os << "declare double @llvm.sqrt.f64(double)\n";
+    os << "declare float @llvm.fmuladd.f32(float, float, float)\n";
+    os << "declare double @llvm.fmuladd.f64(double, double, double)\n";
     if (getClangMajorVersion() >= 22) {
         os << "declare void @llvm.lifetime.start.p0(ptr nocapture)\n";
         os << "declare void @llvm.lifetime.end.p0(ptr nocapture)\n";
@@ -683,7 +691,7 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
         os << "declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture)\n";
         os << "declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture)\n";
     }
-    // Emit vector reduction intrinsic declarations only for vector types used in this module (BE-32)
+    // Emit vector reduction declarations only for vector types used in this module.
     {
         std::set<std::string> vecReduceDecls;
         for (const auto& fn : module_.functions) {
@@ -729,7 +737,7 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     }
     os << "\n";
 
-    // --- Tamarin Generational Slab Runtime API ---
+    // Generational slab runtime API.
     os << "declare void @__tamarin_slab_init(ptr, i64, i64, i64)\n";
     os << "declare i64 @__tamarin_slab_insert(ptr, ptr)\n";
     os << "declare ptr @__tamarin_slab_get(ptr, i64) nounwind\n";
@@ -742,7 +750,7 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "declare void @__tamarin_slab_destroy(ptr, ptr)\n";
     os << "declare void @__tamarin_slab_panic(i32, i32, i32) noreturn nounwind\n\n";
 
-    // --- Tamarin Structured Concurrency & Parallel Execution Runtime API ---
+    // Structured concurrency and parallel execution runtime API.
     os << "declare void @tamarin_parallel_for(i64, i64, i64, ptr, ptr)\n";
     os << "declare ptr @tamarin_task_scope_begin()\n";
     os << "declare void @tamarin_task_spawn(ptr, ptr, ptr)\n";
@@ -754,7 +762,8 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "declare i32 @tamarin_async_task_is_ready(ptr)\n";
     os << "declare void @tamarin_async_task_free(ptr)\n\n";
 
-    // Fast-path inlined slab get with slow-path fallback
+    // Inlined single-chunk slab lookup (handle: low 32b slot, high 32b gen; odd gen = active).
+    // Falls back to @__tamarin_slab_get when chunked (offset 56 != null) or out of inline cap.
     os << "define internal ptr @__tamarin_slab_get_fast(ptr %slab, i64 %handle) alwaysinline {\n";
     os << "entry:\n";
     os << "  %slot64 = and i64 %handle, 4294967295\n";
@@ -1228,7 +1237,7 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "  ret void\n";
     os << "}\n\n";
 
-    // Safe bounded view to null-terminated C string helper (STD-03: allow trailing NUL padding, reject embedded NULs)
+    // Convert bounded view to NUL-terminated C string; allow trailing NUL padding, reject embedded NULs.
     os << "define private ptr @__tamarin_view_to_cstr({ ptr, i64 } %view) {\n";
     os << "entry:\n";
     os << "  %p = extractvalue { ptr, i64 } %view, 0\n";
@@ -1674,7 +1683,7 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "  ret i32 -1\n";
     os << "}\n\n";
 
-    // --- Tamarin Target Page Provider Helpers ---
+    // Target page provider forwarding helpers.
     os << "define private ptr @__tamarin_page_reserve(i64 %size) {\n";
     os << "entry:\n";
     os << "  %res = call ptr @__tamarin_runtime_page_reserve(i64 %size)\n";
@@ -1699,7 +1708,7 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "  ret i32 %res\n";
     os << "}\n\n";
 
-    // --- Tamarin Region Allocator Runtime ---
+    // Region allocator runtime (lazy reserve/commit, LIFO dtor sidecar, optional stats).
     os << "define private i64 @__tamarin_align_up(i64 %val, i64 %align) alwaysinline nounwind {\n";
     os << "entry:\n";
     os << "  %bad_a = icmp ule i64 %align, 1\n";
@@ -2415,6 +2424,7 @@ static size_t allocaStorageBytes(const ir::Instruction& inst, const sema::Type* 
     return 0;
 }
 
+// LLVM 22+ dropped the i64 size parameter from llvm.lifetime.{start,end}.p0; keep it for clang <= 21.
 static void emitLifetimeCall(std::ostream& os, bool isStart, int clangMajor,
                              size_t bytes, const std::string& ptrExpr) {
     const char* fn = isStart ? "@llvm.lifetime.start.p0" : "@llvm.lifetime.end.p0";
@@ -2567,7 +2577,7 @@ void LLVMCodeGen::emitFunction(const ir::IRFunction& fn, std::ostream& os) {
         return;
     }
 
-    // Pre-pass: collect types and pointer values for all instructions (BE-10, BE-33, BE-34)
+    // Pre-pass: collect value types and pointer classifications across the function.
     for (size_t i = 0; i < fn.params.size(); ++i) {
         if (fn.params[i].type) {
             valueTypes_[fn.params[i].valueId] = fn.params[i].type;
@@ -2584,6 +2594,8 @@ void LLVMCodeGen::emitFunction(const ir::IRFunction& fn, std::ostream& os) {
         }
     }
 
+    // Conservatively mark functions where an exclusive &T parameter could alias or escape.
+    // Tainted by pointer returns, globals, calls, task spawns, ptr/int casts, and stores outside local allocas.
     bool hasAliasEscapeRisks = (fn.returnType && (fn.returnType->isReference() || fn.returnType->isPointer() || fn.returnType->isTask()));
     std::unordered_map<std::string, size_t> globalAligns;
     for (const auto& g : module_.globals) {
@@ -2650,7 +2662,7 @@ void LLVMCodeGen::emitFunction(const ir::IRFunction& fn, std::ostream& os) {
         }
     }
 
-    // Track 64B-aligned pointers and escape risks for BE-02 and P4 #2
+    // Track 64-byte aligned pointers and whether any exclusive &T parameter may escape.
     bool alignChanged = true;
     while (alignChanged) {
         alignChanged = false;
@@ -2695,7 +2707,7 @@ void LLVMCodeGen::emitFunction(const ir::IRFunction& fn, std::ostream& os) {
         }
     }
 
-    // P4 #1: Analyze entry-block allocas safe to skip zeroinitializer & single-block allocas for lifetime intrinsics
+    // Analyze entry-block allocas safe to skip zeroinit and single-block allocas eligible for lifetime intrinsics.
     struct AllocaInfo {
         size_t blockIdx = 0;
         size_t instIdx = 0;
@@ -2869,7 +2881,7 @@ void LLVMCodeGen::emitFunction(const ir::IRFunction& fn, std::ostream& os) {
                 os << "i1 zeroext %v" << pVal;
             } else if (pTy && (pTy->isReference() || pTy->isPointer() || pTy->isTask())) {
                 pushComma();
-                // BE-02: never emit nocapture without escape proof; emit noalias only on exclusive &T when safe
+                // Never emit nocapture without escape proof; restrict noalias to non-escaping &T.
                 bool canNoAlias = !isCABI && !fn.name.ends_with("_destructor") &&
                                   pTy->isRef() && !pTy->isConstRef &&
                                   fn.params[i].name != "this" && !hasAliasEscapeRisks;
@@ -2987,10 +2999,64 @@ void LLVMCodeGen::emitFunction(const ir::IRFunction& fn, std::ostream& os) {
     std::vector<EmittedBlock> emittedBlocks;
     emittedBlocks.reserve(fn.blocks.size());
 
-    std::ostringstream* prevEntryAllocas = nullptr;
-    (void)prevEntryAllocas;
-    // Note: store entryAllocaStream pointer via member? Better pass or hold temporary member: wait, single-threaded emitter!
-    // We'll emit cabi allocas directly if not inside a loop? Wait: we have member currentFn_; let's check if we have entryAllocaStream member. No need: post-process or track! Actually putting cabi temp allocas inline WITH lifetime.start/end is O(1) inside non-loop calls; wait in loops we WANT alloca hoisted to entry! Can we prefix `;;ALLOCA:` markers in blockBody and hoist them cleanly into entryAllocaStream when assembling? YES!! Zero extra header member needed, 6 lines of code, 100% loop-stack-safe!
+    // C ABI temp allocas emitted inside blocks use a `;ALLOCA:` prefix and are hoisted
+    // into entryAllocaStream during assembly to keep loop stack usage bounded.
+
+    // Contract single-use, same-block scalar fmul + fadd/fsub into IEEE-754 llvm.fmuladd
+    // (matching Clang's default -ffp-contract=on without enabling -ffast-math).
+    struct FmaPlan {
+        ir::ValueId a = ir::InvalidValue;
+        ir::ValueId b = ir::InvalidValue;
+        ir::ValueId c = ir::InvalidValue;
+        bool negA = false;
+        bool negC = false;
+    };
+    std::unordered_set<ir::ValueId> skipFMul;
+    std::unordered_map<ir::ValueId, FmaPlan> fmaPlans;
+    {
+        std::unordered_map<ir::ValueId, size_t> valUseCount;
+        auto bumpUse = [&](ir::ValueId v) {
+            if (v != ir::InvalidValue) ++valUseCount[v];
+        };
+        for (const auto& block : fn.blocks) {
+            for (const auto& inst : block->instructions) {
+                bumpUse(inst.op1);
+                bumpUse(inst.op2);
+                bumpUse(inst.op3);
+                for (auto arg : inst.callArgs) bumpUse(arg);
+            }
+        }
+        auto isScalarF32OrF64 = [](const sema::Type* t) -> bool {
+            return t && !t->isSIMDVector() &&
+                   (t->kind == sema::TypeKind::F32 || t->kind == sema::TypeKind::F64);
+        };
+        for (const auto& block : fn.blocks) {
+            std::unordered_map<ir::ValueId, const ir::Instruction*> blockFMuls;
+            for (const auto& inst : block->instructions) {
+                if (inst.opcode == ir::Opcode::FMul && inst.result != ir::InvalidValue &&
+                    isScalarF32OrF64(inst.type) && valUseCount[inst.result] == 1) {
+                    blockFMuls[inst.result] = &inst;
+                } else if ((inst.opcode == ir::Opcode::FAdd || inst.opcode == ir::Opcode::FSub) &&
+                           inst.result != ir::InvalidValue && isScalarF32OrF64(inst.type)) {
+                    auto it1 = blockFMuls.find(inst.op1);
+                    auto it2 = blockFMuls.find(inst.op2);
+                    if (it1 != blockFMuls.end() && it1->second->type &&
+                        it1->second->type->kind == inst.type->kind) {
+                        const auto* m = it1->second;
+                        fmaPlans[inst.result] = FmaPlan{m->op1, m->op2, inst.op2, false,
+                                                        inst.opcode == ir::Opcode::FSub};
+                        skipFMul.insert(m->result);
+                    } else if (it2 != blockFMuls.end() && it2->second->type &&
+                               it2->second->type->kind == inst.type->kind) {
+                        const auto* m = it2->second;
+                        fmaPlans[inst.result] = FmaPlan{m->op1, m->op2, inst.op1,
+                                                        inst.opcode == ir::Opcode::FSub, false};
+                        skipFMul.insert(m->result);
+                    }
+                }
+            }
+        }
+    }
 
     for (size_t bIdx = 0; bIdx < fn.blocks.size(); ++bIdx) {
         const auto& block = fn.blocks[bIdx];
@@ -2999,6 +3065,7 @@ void LLVMCodeGen::emitFunction(const ir::IRFunction& fn, std::ostream& os) {
         currentBlockEndLabel_ = block->label;
         std::ostringstream bodyStream;
 
+        // Emit lifetime.end before terminators in reverse start order; lifetime.start only for single-block allocas.
         std::vector<std::pair<ir::ValueId, size_t>> blockLifetimes;
         for (const auto& inst : block->instructions) {
             if (inst.opcode == ir::Opcode::Phi) {
@@ -3021,9 +3088,36 @@ void LLVMCodeGen::emitFunction(const ir::IRFunction& fn, std::ostream& os) {
                 emitLifetimeCall(bodyStream, true, clangMaj, bytes, "%v" + std::to_string(inst.result));
                 blockLifetimes.emplace_back(inst.result, bytes);
             }
+            if (inst.result != ir::InvalidValue && skipFMul.count(inst.result)) {
+                continue;
+            }
+            auto emitInstOrFma = [&](std::ostream& out) {
+                if (auto fmaIt = fmaPlans.find(inst.result); fmaIt != fmaPlans.end()) {
+                    const FmaPlan& p = fmaIt->second;
+                    std::string tyStr = llvmType(inst.type);
+                    std::string intr = (inst.type->kind == sema::TypeKind::F64)
+                        ? "@llvm.fmuladd.f64" : "@llvm.fmuladd.f32";
+                    std::string aStr = formatOperand(p.a, inst.type);
+                    std::string bStr = formatOperand(p.b, inst.type);
+                    std::string cStr = formatOperand(p.c, inst.type);
+                    if (p.negA) {
+                        out << "  %fmaneg_a_" << inst.result << " = fneg " << tyStr << " " << aStr << "\n";
+                        aStr = "%fmaneg_a_" + std::to_string(inst.result);
+                    }
+                    if (p.negC) {
+                        out << "  %fmaneg_c_" << inst.result << " = fneg " << tyStr << " " << cStr << "\n";
+                        cStr = "%fmaneg_c_" + std::to_string(inst.result);
+                    }
+                    out << "  %v" << inst.result << " = call " << (fastMath_ ? "fast " : "")
+                        << tyStr << " " << intr << "(" << tyStr << " " << aStr << ", "
+                        << tyStr << " " << bStr << ", " << tyStr << " " << cStr << ")\n";
+                    return;
+                }
+                emitInstruction(inst, out);
+            };
             if (debugInfo_ && debugCurrentSPId_ >= 0 && inst.line > 0) {
                 std::ostringstream instStream;
-                emitInstruction(inst, instStream);
+                emitInstOrFma(instStream);
                 auto locKey = std::make_tuple(inst.line, inst.column, debugCurrentSPId_);
                 auto locIt = debugLocCache_.find(locKey);
                 int32_t locId = 0;
@@ -3044,6 +3138,7 @@ void LLVMCodeGen::emitFunction(const ir::IRFunction& fn, std::ostream& os) {
                     std::string lineStr = (nl == std::string::npos)
                         ? instText.substr(sp)
                         : instText.substr(sp, nl - sp);
+                    // LLVM rejects/avoids !dbg on phi nodes, hoisted allocas, and lines already annotated.
                     bool canAttach = lineStr.starts_with("  ") &&
                                      lineStr.find(" = alloca ") == std::string::npos &&
                                      lineStr.find(" = phi ") == std::string::npos &&
@@ -3057,7 +3152,7 @@ void LLVMCodeGen::emitFunction(const ir::IRFunction& fn, std::ostream& os) {
                     sp = nl + 1;
                 }
             } else {
-                emitInstruction(inst, bodyStream);
+                emitInstOrFma(bodyStream);
             }
         }
 
@@ -3455,7 +3550,7 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
             }
 
             if (dstArrayTy && valTy && valTy->isArray() && isPointerValue_.count(inst.op2)) {
-                // Fixed-array assignment from another array buffer (BE-11)
+                // Fixed-array assignment from another array buffer.
                 size_t dstBytes = dstArrayTy->size();
                 size_t copyBytes = std::min(dstBytes, valTy->size());
                 if (copyBytes > 0) {
@@ -3465,7 +3560,7 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
                 break;
             }
             if (dstArrayTy && valTy && valTy->isArrayView()) {
-                // Fixed-array assignment from bounded slice/view with length verification (BE-11)
+                // Fixed-array assignment from bounded slice/view with runtime length check.
                 uint32_t chkId = boundsCheckId_++;
                 int64_t expectedLen = dstArrayTy->arraySize >= 0 ? dstArrayTy->arraySize : 0;
                 size_t copyBytes = dstArrayTy->size();
@@ -3487,7 +3582,7 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
             }
 
             std::string tyStr = "i32";
-            // BE-11 / BE-33: NEVER coerce loaded Array values to ptr; DO treat Task as ptr
+            // Keep loaded fixed-size arrays typed as aggregates; treat Task handles as ptr.
             bool isValPtr = isPointerValue_.count(inst.op2) ||
                             (valTy && (valTy->isReference() || valTy->isPointer() || valTy->isTask()));
             if (isValPtr) {
@@ -4063,6 +4158,7 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
             std::string idxTyStr = idxTy ? llvmType(idxTy) : "i32";
             std::string idxStr = formatOperand(inst.op1, idxTy);
 
+            // Unsigned uge rejects negative signed indices in one compare; !prof !1 marks the trap cold.
             os << "  ; Array bounds validation\n";
             if (arrTy && arrTy->isArrayView()) {
                 os << "  %chk_len64_" << chkId << " = extractvalue { ptr, i64 } %v" << inst.op2 << ", 1\n";
@@ -4305,7 +4401,7 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
 
         case ir::Opcode::CallVirtual: {
             uint32_t cvId = inst.result != ir::InvalidValue ? inst.result : boundsCheckId_++;
-            // BE-16: do NOT mark the object's _vptr field load as !invariant.load (constructor/destructor mutate it); only vtable slot load is immutable
+            // Constructors and destructors mutate _vptr, so only the vtable slot load is invariant.
             os << "  %vptr_" << cvId << " = load ptr, ptr %v" << inst.op1 << ", align 8\n";
             os << "  %slot_ptr_" << cvId << " = getelementptr inbounds ptr, ptr %vptr_" << cvId << ", i32 " << inst.intImm << "\n";
             os << "  %fn_ptr_" << cvId << " = load ptr, ptr %slot_ptr_" << cvId << ", align 8, !invariant.load !0\n";
@@ -4335,6 +4431,7 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
             break;
         }
 
+        // @layout(scan) SoA lowering: store structs as a tuple of contiguous per-field arrays { [N x F0], ... }.
         case ir::Opcode::SoAArrayAlloc: {
             auto elemTy = inst.type && inst.type->elementType ? inst.type->elementType : nullptr;
             size_t totalBytes = allocaStorageBytes(inst, elemTy);
@@ -4649,7 +4746,7 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
             bool srcOffUns = emitToI64("src_off_m", inst.callArgs[3]);
             bool cntUns = emitToI64("cnt64_m", inst.callArgs[4]);
 
-            // Overflow-safe unsigned range checks (BE-13): check negative if signed, mul overflow, off <= len, cnt <= len - off
+            // Overflow-safe bounds checks: reject negative signed indices, mul overflow, and out-of-range spans.
             std::string badExpr = "false";
             auto appendBad = [&](const std::string& cond) {
                 std::string next = "%" + std::string(pfx) + "_acc_" + std::to_string(memOpId_++);
@@ -5075,6 +5172,7 @@ bool LLVMCodeGen::emitLLVMIR(std::ostream& os) {
         debugMetadataNodes_.push_back("!" + std::to_string(debugSubTypeId_) + " = !DISubroutineType(types: !0)");
         debugMetadataNodes_.push_back("!" + std::to_string(divVerId) + " = !{i32 2, !\"Debug Info Version\", i32 3}");
         std::string flagsList = "!" + std::to_string(divVerId);
+        // Windows emits CodeView; Unix targets emit DWARF v4.
         if (targetTriple_.isWindows()) {
             int32_t cvId = nextDebugMetaId_++;
             debugMetadataNodes_.push_back("!" + std::to_string(cvId) + " = !{i32 2, !\"CodeView\", i32 1}");
@@ -5102,6 +5200,7 @@ bool LLVMCodeGen::emitLLVMIR(std::ostream& os) {
         emitFunction(*fn, os);
     }
     os << "!0 = !{}\n";
+    // Branch weights (trap=1, ok=1048576) keep bounds/div failure blocks off the hot fallthrough path.
     os << "!1 = !{!\"branch_weights\", i32 1, i32 1048576}\n";
     for (const auto& [key, metaId] : loopMetadataMap_) {
         os << "!" << metaId << " = distinct !{!" << metaId;
@@ -5194,7 +5293,7 @@ static bool isSafeArchString(const std::string& s) {
 }
 
 static std::string resolveArchFlag(const std::string& targetCPU, const target::TargetTriple& triple) {
-    // BE-31: AArch64 LLVM/clang expects -mcpu=, whereas x86_64 expects -march=
+    // AArch64 clang expects -mcpu=, whereas x86_64 expects -march=.
     const std::string prefix = triple.isAArch64() ? "-mcpu=" : "-march=";
     if (!targetCPU.empty() && isSafeArchString(targetCPU)) {
         return prefix + targetCPU;
@@ -5217,6 +5316,7 @@ std::vector<std::string> LLVMCodeGen::buildBaseClangArgs(int optLevel) const {
     args.push_back("-O" + std::to_string(optLevel));
     if (debugInfo_) {
         args.push_back("-g");
+        // Request CodeView on Windows; Unix targets use clang's default DWARF format.
         if (targetTriple_.isWindows()) {
             args.push_back("-gcodeview");
         }
@@ -5224,6 +5324,7 @@ std::vector<std::string> LLVMCodeGen::buildBaseClangArgs(int optLevel) const {
     std::string archFlag = resolveArchFlag(targetCPU_, targetTriple_);
     if (!archFlag.empty()) args.push_back(archFlag);
     if (optLevel >= 2) {
+        // Drop errno/FP-trap assumptions so clang can lower/vectorize sqrt and libm calls cleanly.
         args.push_back("-fno-math-errno");
         args.push_back("-fno-trapping-math");
     }
@@ -5234,6 +5335,7 @@ std::vector<std::string> LLVMCodeGen::buildBaseClangArgs(int optLevel) const {
         args.push_back("-mllvm"); args.push_back("-vectorize-loops=true");
     }
     if (fastMath_) {
+        // Opt-in only (via setFastMath or TAMARIN_FAST_MATH); permits non-IEEE reassociation.
         args.push_back("-ffast-math");
     }
     args.push_back("--target=" + targetTriple_.str());
@@ -5295,6 +5397,7 @@ size_t alignUpVal(size_t val, size_t align) {
 void collectCLeafFields(const sema::Type* ty, size_t baseOffset, std::vector<CLeafField>& out) {
     if (!ty) return;
     if (ty->isRecord() || ty->isStruct()) {
+        // Fall back to natural C alignment layout if sema left field offsets zeroed.
         bool allZeroOffsets = true;
         for (size_t i = 1; i < ty->structFields.size(); ++i) {
             if (ty->structFields[i].offset != 0) {
@@ -5388,6 +5491,11 @@ bool LLVMCodeGen::isCABIFunction(const ir::IRFunction& fn) const {
     return fn.linkage == "C" || fn.isExported || (fn.isExtern && fn.linkage.empty());
 }
 
+// Target C ABI classification for `extern "C"` / `@export` parameters and returns:
+// - bool -> ZeroExtBool (i1 zeroext); payloadless enum -> CoerceSingle (i32).
+// - AArch64 (AAPCS64): HFA (<=4 floats/doubles) coerced directly; <=8B i64, <=16B [2 x i64], >16B IndirectPtr/SRet.
+// - Win64: 1/2/4/8B structs -> CoerceSingle (i8/i16/i32/i64); all other sizes -> IndirectPtr/SRet.
+// - SysV AMD64: <=8B -> CoerceSingle, 9-16B -> CoercePair (per-eightbyte class), >16B -> byval IndirectPtr / SRet.
 LLVMCodeGen::CABIArgSpec LLVMCodeGen::classifyCABIParam(const sema::Type* ty) const {
     CABIArgSpec spec;
     if (!ty || ty->isReference() || ty->isPointer() || ty->isTask()) {

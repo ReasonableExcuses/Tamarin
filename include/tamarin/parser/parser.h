@@ -1,6 +1,4 @@
-// ============================================================================
-// parser.h - Tamarin recursive descent parser
-// ============================================================================
+// parser.h - Tamarin recursive-descent parser.
 #pragma once
 
 #include "tamarin/ast/ast.h"
@@ -14,6 +12,7 @@
 
 namespace tamarin::parser {
 
+/// Heterogeneous hash enabling zero-allocation std::string_view lookups in type tables.
 struct TransparentStringHash {
     using is_transparent = void;
     size_t operator()(std::string_view sv) const noexcept {
@@ -21,6 +20,7 @@ struct TransparentStringHash {
     }
 };
 
+/// Loop optimization hints from `@unroll`/`@vectorize` (0 = unset, -1 = disabled).
 struct LoopAttributes {
     int unrollCount = 0;
     int vectorizeWidth = 0;
@@ -31,21 +31,25 @@ struct LoopAttributes {
     LoopAttributes(int unroll) : unrollCount(unroll) {}
 };
 
+/// Recursive-descent parser transforming a token stream into a Tamarin AST.
 class Parser {
 public:
     using LoopAttributes = tamarin::parser::LoopAttributes;
     Parser(lexer::Lexer& lex, DiagnosticEngine& diag);
 
-    /// Parse a complete translation unit.
+    /// Parse a complete translation unit, dropping declarations excluded by `@cfg`.
     [[nodiscard]] ast::Program parseProgram();
 
+    /// Register a predeclared type name so cast and declaration lookahead recognize it.
     void addKnownType(const std::string& name) { knownTypes_.insert(name); }
 
+    /// Set the target triple used to evaluate `@cfg` predicates during parsing.
     void setTargetTriple(target::TargetTriple triple) { targetTriple_ = std::move(triple); }
+    /// Target triple currently used for `@cfg` evaluation.
     const target::TargetTriple& getTargetTriple() const { return targetTriple_; }
 
 private:
-    // ── Token access ──────────────────────────────────────────────────
+    // Token access
     const lexer::Token& peek();
     lexer::Token advance();
     bool check(lexer::TokenKind kind);
@@ -57,7 +61,7 @@ private:
     bool expectClosingAngle(const std::string& msg);
     [[noreturn]] void error(const std::string& msg);
 
-    // ── Declarations ──────────────────────────────────────────────────
+    // Declarations
     ast::ImportDecl parseImport();
     ast::DeclPtr parseTopDecl(bool defaultExtern = false, const std::string& defaultLinkage = "",
                               std::shared_ptr<ast::CfgExpr> initialCfg = nullptr);
@@ -77,7 +81,7 @@ private:
                                    bool isAsync = false);
     ast::ParamDecl parseParam();
 
-    // ── Types ─────────────────────────────────────────────────────────
+    // Types
     ast::TypePtr parseType();
     bool isTypeName();
     bool isTypeNameKind(lexer::TokenKind k) const;
@@ -85,7 +89,7 @@ private:
     bool isCastAhead();
     void skipBalancedBraces();
 
-    // ── Statements ────────────────────────────────────────────────────
+    // Statements
     ast::StmtPtr parseStmt();
     std::unique_ptr<ast::BlockStmt> parseBlock();
 
@@ -109,7 +113,7 @@ private:
     ast::StmtPtr parseMatchStmt();
     ast::StmtPtr parseSelectStmt();
 
-    // ── Expressions (precedence climbing) ─────────────────────────────
+    // Expressions (precedence climbing)
     ast::ExprPtr parseExpr();
     ast::ExprPtr parseAssignment();
     ast::ExprPtr parseConditional();
@@ -133,11 +137,11 @@ private:
     ast::MatchCase parseMatchCase();
     ast::ExprPtr parseBracedInitializer(ast::TypePtr explicitType = nullptr);
 
-    // ── Conditional Compilation ────────────────────────────────────────
+    // Conditional compilation
     std::shared_ptr<ast::CfgExpr> parseCfgExpr();
     std::shared_ptr<ast::CfgExpr> parseCfgItem(int depth = 0);
 
-    // ── State ─────────────────────────────────────────────────────────
+    // State
     lexer::Lexer& lex_;
     DiagnosticEngine& diag_;
     lexer::Token current_;
@@ -150,6 +154,7 @@ private:
     int exprDepth_ = 0;
     int stmtDepth_ = 0;
     int typeDepth_ = 0;
+    // Enclosing ternary true-branch depth, used to disambiguate `?` try vs ternary.
     int ternaryThenDepth_ = 0;
     static constexpr int MAX_EXPR_DEPTH = 256;
     static constexpr int MAX_STMT_DEPTH = 256;

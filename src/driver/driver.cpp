@@ -1,6 +1,4 @@
-// ============================================================================
-// driver.cpp - Compiler orchestration pipeline implementation
-// ============================================================================
+// driver.cpp - Compiler orchestration pipeline implementation.
 
 #include "tamarin/driver/driver.h"
 #include "tamarin/driver/module_graph.h"
@@ -73,6 +71,7 @@ static std::filesystem::path resolveOutputPath(const std::filesystem::path& inpu
     return std::filesystem::path(inputPath.string() + outExt);
 }
 
+// Search root precedence: entry file dir, -I dirs, TAMARIN_PATH, then canonical stdlib dirs.
 static std::vector<std::string> gatherSearchRoots(const DriverOptions& options) {
     std::vector<std::string> searchRoots;
     std::filesystem::path inputPath(options.inputFile);
@@ -227,7 +226,7 @@ int Driver::build() {
     auto moduleName = inputPath.stem().string();
     auto irModule = irBuilder.buildProgram(graph.getTopologicalOrder(), moduleName);
 
-    // 4. TIR Optimization Pipeline
+    // TIR optimization
     if (options_.optLevel > 0) {
         auto tirPM = ir::opt::PassManager::createDefaultPipeline(options_.optLevel);
         tirPM.run(*irModule, &sema.checker().context());
@@ -264,7 +263,7 @@ int Driver::build() {
         std::cout << "TAMARIN: Successfully generated C header " << outHeader << "\n";
     }
 
-    // 5. LLVM CodeGen
+    // LLVM IR emission and verification
     irModule->sourceFile = inputPath.string();
     backend::LLVMCodeGen codegen(*irModule, diag_, options_.clangPath);
     codegen.setTargetTriple(triple);
@@ -285,7 +284,8 @@ int Driver::build() {
     codegen.setLinkDirectories(options_.linkDirs);
     codegen.setLinkerFlags(options_.linkerFlags);
 
-    // Use unique temp directory paths so source dirs stay clean and parallel builds do not race
+    // Isolate intermediates in OS temp dir with pid+counter names so parallel
+    // builds do not collide; TempFileGuard removes them on any exit path.
     static std::atomic<uint64_t> tempCounter{0};
     auto uniqueId = std::to_string(tempCounter.fetch_add(1, std::memory_order_relaxed));
 #ifdef _WIN32
@@ -331,7 +331,7 @@ int Driver::build() {
 
     std::filesystem::path finalLLPath = llPath;
 
-    // 6. Optimization pipeline
+    // LLVM optimization
     if (options_.optLevel > 0 || options_.emitOptimizedLLVM) {
         int effOpt = options_.optLevel > 0 ? options_.optLevel : 2;
         optLLPath = tempBaseDir / (tempPrefix + "_opt.ll");
@@ -366,7 +366,7 @@ int Driver::build() {
         }
     }
 
-    // 7. Output emission based on OutputKind
+    // Output artifact emission
     int exitCode = 0;
     if (options_.outputKind == DriverOptions::OutputKind::Obj) {
         auto outExt = triple.objectExtension();

@@ -1,6 +1,4 @@
-// ============================================================================
-// std.collections.bit_set - Dense Growable 64-bit Word BitSet for TAMARIN
-// ============================================================================
+// std.collections.bit_set - Dense growable 64-bit word bitset (RAII).
 
 static int bitset_popcount64(u64 x) {
     u64 v = x;
@@ -23,6 +21,8 @@ static int bitset_ctz64(u64 x) {
     return n;
 }
 
+// Growable u64 word array; negative bit indices are ignored/false.
+// first_set() returns -1 if empty; count() uses SWAR popcount in O(words).
 public struct BitSet {
     u64 words[];
     int numWords;

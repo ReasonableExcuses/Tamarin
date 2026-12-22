@@ -1,6 +1,4 @@
-// ============================================================================
-// server.cpp - Tamarin LSP Server implementation
-// ============================================================================
+// JSON-RPC 2.0 session loop, lifecycle state machine, and LSP handler dispatch.
 
 #include "lsp/server.h"
 #include "lsp/navigation.h"
@@ -27,7 +25,7 @@ int LspServer::run() {
 }
 
 std::optional<JsonRpcResponse> LspServer::processSingleJson(const JsonValue& msg) {
-    // Preserve valid scalar id for -32600 Invalid Request if present
+    // Preserve any valid scalar id so -32600 responses correlate with the failing request.
     JsonValue preservedId;
     if (msg.isObject()) {
         if (const auto* pid = msg.get("id")) {
@@ -59,6 +57,7 @@ bool LspServer::processMessage(std::string_view payload) {
         return sendResponse(resp);
     }
 
+    // JSON-RPC batch arrays execute sequentially and reply only if at least one item has an id.
     if (jsonOpt->isArray()) {
         const auto& batch = jsonOpt->asArray();
         if (batch.empty()) {
@@ -85,6 +84,8 @@ bool LspServer::processMessage(std::string_view payload) {
     return true;
 }
 
+// Lifecycle gate: only `initialize` is accepted while Uninitialized (-32002 otherwise),
+// all requests are rejected while ShuttingDown (-32600), and duplicate `initialize` fails.
 std::optional<JsonRpcResponse> LspServer::handleRequest(const JsonRpcRequest& req) {
     if (state_ == ServerState::Uninitialized) {
         if (req.method == "initialize") {
@@ -125,6 +126,8 @@ std::optional<JsonRpcResponse> LspServer::handleRequest(const JsonRpcRequest& re
     return JsonRpcResponse::makeError(req.id, kMethodNotFound, "Method '" + req.method + "' not found");
 }
 
+// Always honor `exit`; drop other notifications outside Initialized.
+// Unknown notifications (including `$/cancelRequest`) are ignored since requests run synchronously.
 void LspServer::handleNotification(const JsonRpcRequest& notif) {
     if (notif.method == "exit") {
         handleExit(notif);
@@ -150,7 +153,7 @@ void LspServer::handleNotification(const JsonRpcRequest& notif) {
     }
 }
 
-// ── Specific Handlers ───────────────────────────────────────────────────────
+// Request and notification handlers.
 
 JsonRpcResponse LspServer::handleInitialize(const JsonRpcRequest& req) {
     state_ = ServerState::Initialized;
@@ -198,6 +201,7 @@ void LspServer::handleInitialized(const JsonRpcRequest& /*notif*/) {
     // Client acknowledged server capabilities
 }
 
+// LSP exit status: 0 only if `shutdown` ran first, 1 on premature exit.
 void LspServer::handleExit(const JsonRpcRequest& /*notif*/) {
     if (state_ == ServerState::ShuttingDown) {
         exitCode_ = 0;
@@ -231,7 +235,7 @@ void LspServer::handleDidClose(const JsonRpcRequest& notif) {
 }
 
 void LspServer::handleDidSave(const JsonRpcRequest& /*notif*/) {
-    // Optional save handler
+    // Diagnostics are recomputed on didOpen/didChange; nothing extra is needed on save.
 }
 
 std::shared_ptr<AnalysisResult> LspServer::getOrAnalyze(const VfsDocument& doc) {

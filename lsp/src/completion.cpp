@@ -1,6 +1,4 @@
-// ============================================================================
-// completion.cpp - Tamarin LSP Code Completion & Signature Help
-// ============================================================================
+// Context-aware code completion and signature help.
 
 #include "lsp/completion.h"
 #include "lsp/navigation.h"
@@ -17,7 +15,7 @@ static bool isIdentChar(char c) {
     return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
 }
 
-// ── Code Completion ─────────────────────────────────────────────────────────
+// Code completion.
 
 std::vector<CompletionItem> getCompletions(
     const VfsDocument& doc,
@@ -40,7 +38,7 @@ std::vector<CompletionItem> getCompletions(
     auto tokens = tokenizeSource(text);
     ScopeContext scope = collectScopeAtOffset(tokens, text, analysis.program, offset);
 
-    // 1. Check for `::` scope completion or `.` / `->` chained member access
+    // Scan backward past any partial identifier and horizontal spaces to detect ::, ., or -> triggers.
     size_t scan = offset;
     while (scan > 0 && isIdentChar(text[scan - 1])) {
         --scan;
@@ -49,7 +47,7 @@ std::vector<CompletionItem> getCompletions(
         --scan;
     }
 
-    // 1a. Scope resolution `qualifier::`
+    // Scope completion (`qualifier::`): return immediately when enum/module/struct items match.
     if (scan >= 2 && text[scan - 1] == ':' && text[scan - 2] == ':') {
         size_t qualEnd = scan - 2;
         while (qualEnd > 0 && (text[qualEnd - 1] == ' ' || text[qualEnd - 1] == '\t')) {
@@ -144,7 +142,7 @@ std::vector<CompletionItem> getCompletions(
         }
     }
 
-    // 1b. Chained member access `expr.` or `expr->`
+    // Member completion (`expr.` / `expr->`): return only resolved receiver members, never keywords.
     bool isMemberTrigger = false;
     size_t memberOpOffset = 0;
     if (scan >= 1 && text[scan - 1] == '.') {
@@ -184,8 +182,8 @@ std::vector<CompletionItem> getCompletions(
         }
     }
 
-    // 2. Scope-aware Local & Global Identifier Completion
-    // a) Visible locals (innermost-to-outermost)
+    // Unqualified completion: add locals before outer scopes so `seen` keeps the innermost binding.
+    // Visible locals (innermost first).
     for (auto it = scope.locals.rbegin(); it != scope.locals.rend(); ++it) {
         CompletionItem ci;
         ci.label = it->name;
@@ -194,7 +192,7 @@ std::vector<CompletionItem> getCompletions(
         addItem(std::move(ci));
     }
 
-    // b) Parameters of enclosing function or method ONLY (never leak from unrelated functions)
+    // Parameters of the enclosing callable only (do not leak sibling function parameters).
     const std::vector<ast::ParamDecl>* params = nullptr;
     std::string ownerFnName;
     if (scope.enclosingMethod) {
@@ -215,7 +213,7 @@ std::vector<CompletionItem> getCompletions(
         }
     }
 
-    // c) Enclosing struct fields & methods when inside a struct method
+    // Enclosing struct fields and methods.
     if (scope.enclosingStruct) {
         for (const auto& f : scope.enclosingStruct->fields) {
             CompletionItem ci;
@@ -233,7 +231,7 @@ std::vector<CompletionItem> getCompletions(
         }
     }
 
-    // d) Import aliases
+    // Import aliases.
     for (const auto& imp : analysis.program.imports) {
         if (!imp.alias.empty()) {
             CompletionItem ci;
@@ -244,7 +242,7 @@ std::vector<CompletionItem> getCompletions(
         }
     }
 
-    // e) Top-level declarations
+    // Top-level declarations.
     for (const auto& decl : analysis.program.decls) {
         if (!decl) continue;
 
@@ -301,7 +299,7 @@ std::vector<CompletionItem> getCompletions(
         }
     }
 
-    // f) Built-in Types (synced with Tamarin Lexer & TypeChecker)
+    // Built-in types (kept in sync with the lexer and type checker).
     static const char* const kBuiltinTypes[] = {
         "void", "bool", "char", "byte", "short", "int", "long",
         "float", "double", "size_t", "ptrdiff_t",
@@ -318,7 +316,7 @@ std::vector<CompletionItem> getCompletions(
         addItem(std::move(ci));
     }
 
-    // g) Language Keywords (synced with Tamarin Lexer)
+    // Language keywords (kept in sync with the lexer).
     static const char* const kKeywords[] = {
         "const", "static", "extern",
         "if", "else", "while", "for", "do", "switch", "case", "default",
@@ -340,7 +338,7 @@ std::vector<CompletionItem> getCompletions(
     return items;
 }
 
-// ── Signature Help ──────────────────────────────────────────────────────────
+// Signature help.
 
 std::optional<SignatureHelp> getSignatureHelp(
     const VfsDocument& doc,
@@ -352,7 +350,7 @@ std::optional<SignatureHelp> getSignatureHelp(
     if (offset > text.size()) offset = text.size();
     if (offset == 0) return std::nullopt;
 
-    // Forward state-machine scan to track parens while ignoring strings, chars, and comments
+    // Scan forward from offset 0 so parens and commas inside strings, chars, or comments are ignored.
     struct ParenFrame {
         size_t offset = 0;
         int commaCount = 0;

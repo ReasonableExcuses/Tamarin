@@ -1,6 +1,4 @@
-// ============================================================================
-// main.cpp - Troop Package Manager Executable Entry Point
-// ============================================================================
+// main.cpp - Troop executable entry point.
 #include "troop/cli.h"
 
 int main(int argc, char* argv[]) {

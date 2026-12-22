@@ -1,6 +1,4 @@
-// ============================================================================
-// alias_analysis.cpp - Implementation of Memory Disjointness Analysis
-// ============================================================================
+// alias_analysis.cpp - Memory disjointness and provenance analysis.
 #include "tamarin/ir/opt/alias_analysis.h"
 
 namespace tamarin::ir::opt {
@@ -10,7 +8,8 @@ bool AliasAnalysis::runOnFunction(IRFunction& fn, const sema::TypeContext* /*typ
     noaliasValues_.clear();
     noaliasParams_.clear();
 
-    // 1. Analyze function parameters
+    // Mutable ref parameters are treated as exclusive (noalias) under Tamarin's memory model;
+    // const ref parameters remain Unknown because callers may pass aliased storage.
     for (const auto& param : fn.params) {
         if (!param.type) continue;
         if (param.type->isRef() && !param.type->isConstRef) {
@@ -23,7 +22,8 @@ bool AliasAnalysis::runOnFunction(IRFunction& fn, const sema::TypeContext* /*typ
         }
     }
 
-    // 2. Scan instructions for allocations and pointer derivations
+    // Track fresh allocation roots and propagate provenance through direct pointer derivations.
+    // Loads, phis, and call results are left Unknown (conservative may-alias).
     for (const auto& blk : fn.blocks) {
         for (const auto& inst : blk->instructions) {
             if (inst.result == InvalidValue) continue;
@@ -83,6 +83,8 @@ bool AliasAnalysis::runOnFunction(IRFunction& fn, const sema::TypeContext* /*typ
     return false; // Analysis pass only; does not modify IR structure
 }
 
+// Returns true only when both pointers trace to known, disjoint storage roots;
+// identical values or Unknown provenance conservatively may-alias.
 bool AliasAnalysis::areDisjoint(ValueId ptrA, ValueId ptrB) const {
     if (ptrA == ptrB) return false;
 

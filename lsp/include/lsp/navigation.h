@@ -1,6 +1,4 @@
-// ============================================================================
-// navigation.h - Tamarin LSP Hover, Go-To-Definition, References & Symbols
-// ============================================================================
+// Hover, go-to-definition, references, and document outline helpers for tamarin-lsp.
 #pragma once
 
 #include "lsp/protocol.h"
@@ -15,18 +13,21 @@
 
 namespace tamarin::lsp {
 
+/// Lightweight token slice indexing byte ranges into the source buffer.
 struct SourceToken {
     tamarin::lexer::TokenKind kind = tamarin::lexer::TokenKind::Eof;
     uint32_t offset = 0;
     uint32_t length = 0;
 };
 
+/// Returns the source slice referenced by `tok`, clamped to `text.size()`.
 inline std::string_view tokenText(const std::string& text, const SourceToken& tok) {
     if (tok.offset >= text.size()) return {};
     size_t len = std::min<size_t>(tok.length, text.size() - tok.offset);
     return std::string_view(text).substr(tok.offset, len);
 }
 
+/// Local or parameter binding visible within `[scopeStart, scopeEnd)`.
 struct LexicalBinding {
     std::string name;
     const ast::TypeNode* type = nullptr;
@@ -37,6 +38,7 @@ struct LexicalBinding {
     size_t scopeEnd = 0;
 };
 
+/// Enclosing declarations and visible lexical bindings resolved at a cursor offset.
 struct ScopeContext {
     const ast::FunctionDecl* enclosingFn = nullptr;
     const ast::StructDecl* enclosingStruct = nullptr;
@@ -47,68 +49,68 @@ struct ScopeContext {
     std::vector<LexicalBinding> locals;
 };
 
-/// Tokenize source text using the Tamarin lexer (comments skipped, strings preserved as StringLiteral)
+/// Tokenizes `text` with the Tamarin lexer (comments omitted, literals preserved).
 std::vector<SourceToken> tokenizeSource(const std::string& text);
 
-/// Locate the identifier token offset of a declaration/member/parameter name
+/// Finds the identifier byte offset for `name` within a declaration header, skipping type tokens.
 size_t findDeclNameOffset(const std::vector<SourceToken>& tokens,
                           const std::string& text,
                           size_t declLocOffset,
                           const std::string& name,
                           bool isCallable);
 
-/// Compute [start, end) byte span of a declaration or block
+/// Computes the `[start, end)` byte span of a declaration from its header through its closing brace or `;`.
 std::pair<size_t, size_t> findDeclByteSpan(const std::vector<SourceToken>& tokens,
                                            size_t declLocOffset,
                                            size_t bodyLocOffset,
                                            bool hasBody);
 
-/// Resolve enclosing declaration and all visible lexical bindings at `cursorOffset`
+/// Resolves the enclosing function/struct/impl and lexical bindings visible at `cursorOffset`.
 ScopeContext collectScopeAtOffset(const std::vector<SourceToken>& tokens,
                                   const std::string& text,
                                   const ast::Program& program,
                                   size_t cursorOffset);
 
-/// Strip module mangled prefix (e.g. `helper_`) from AST declaration names mutated by Sema
+/// Strips Sema's mangled `<module>_` prefix from imported AST declaration names.
 std::string unmangleModuleSymbolName(const driver::Module& mod, const std::string& name);
 
-/// Resolve a StructDecl by name across the current program and imported modules
+/// Resolves a struct declaration (optionally `alias::Type`) across the active file and imports.
 const ast::StructDecl* findStructDecl(const AnalysisResult& analysis,
                                       const std::string& name,
                                       std::string* outModuleUri = nullptr);
 
-/// Resolve an EnumDecl by name across the current program and imported modules
+/// Resolves an enum declaration across the active file and imports.
 const ast::EnumDecl* findEnumDecl(const AnalysisResult& analysis,
                                   const std::string& name,
                                   std::string* outModuleUri = nullptr);
 
-/// Resolve the StructDecl name for a TypeNode (unwrapping references/pointers/handles)
+/// Returns the base type name after stripping reference and `Handle<...>` wrappers.
 std::string unwrapTypeName(const ast::TypeNode* type);
 
-/// Resolve chained receiver expression (e.g. `this.pos.`, `a.b[0].`, `func().`) before `dotOffset`
-/// Returns the resolved StructDecl* if found.
+/// Walks a chained receiver expression (e.g. `this.pos.`, `a.b[0].`, `f().`) backward from `dotTokenIdx`
+/// and returns its resolved struct declaration, or nullptr if unknown.
 const ast::StructDecl* resolveChainedReceiverStruct(const std::vector<SourceToken>& tokens,
                                                     const std::string& text,
                                                     const AnalysisResult& analysis,
                                                     const ScopeContext& scope,
                                                     size_t dotTokenIdx);
 
-/// Extract the identifier under the cursor at `pos` and compute its token Range
+/// Extracts the identifier spanning `pos` and optionally writes its UTF-16 `Range` to `outRange`.
 std::string getIdentifierAtPosition(const VfsDocument& doc, const Position& pos, Range* outRange = nullptr);
 
-/// Format an AST TypeNode into a human-readable Tamarin type signature
+/// Formats an AST `TypeNode` into Tamarin surface syntax.
 std::string formatType(const ast::TypeNode* type);
 
-/// Generate hover markdown tooltip for the symbol at `pos`
+/// Produces markdown hover information for the symbol at `pos`.
 std::optional<Hover> getHover(const VfsDocument& doc, const AnalysisResult& analysis, const Position& pos);
 
-/// Resolve go-to-definition target location for the symbol at `pos`
+/// Resolves the declaration `Location` for the symbol at `pos` across the active file and imports.
 std::optional<Location> getDefinition(const VfsDocument& doc, const AnalysisResult& analysis, const Position& pos);
 
-/// Find all references to the symbol at `pos` across the document
+/// Finds scope-aware references to the symbol at `pos` within `doc`, ignoring comments and strings.
 std::vector<Location> getReferences(const VfsDocument& doc, const AnalysisResult& analysis, const Position& pos);
 
-/// Generate hierarchical document symbols (outline) for editor breadcrumbs
+/// Builds the hierarchical outline symbol tree for `doc`.
 std::vector<DocumentSymbol> getDocumentSymbols(const VfsDocument& doc, const AnalysisResult& analysis);
 
 } // namespace tamarin::lsp

@@ -1,6 +1,5 @@
-// ============================================================================
-// std.sync - Hardware Atomics, Spinlocks, and Concurrency Primitives for TAMARIN
-// ============================================================================
+// std.sync - Atomics, TTAS spinlock, and bounded lock-free MPMC channel.
+// All __builtin_atomic_* ops lower to strongly ordered hardware atomics (seq_cst).
 
 public struct Atomic<T> {
 public:
@@ -97,9 +96,8 @@ public int next_pow2(int n) {
     return v + 1;
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// Dmitry Vyukov Lock-Free Bounded MPMC (Multi-Producer Multi-Consumer) Channel
-// ────────────────────────────────────────────────────────────────────────────
+// Dmitry Vyukov bounded lock-free MPMC ring buffer with per-slot sequence numbers.
+// Capacity rounds up to a power of two in [2, 2^30]; RAII ~Channel() frees buffers.
 public struct Channel<T> {
 public:
     T buffer[];
@@ -222,6 +220,7 @@ public:
         return false;
     }
 
+    // Spins until an item is dequeued; if closed and empty, returns buffer[0] as a dummy sentinel.
     T recv() {
         while (true) {
             long pos = __builtin_atomic_load<long>(this.dequeue_pos);
@@ -255,6 +254,7 @@ public:
         return (eq - dq) >= (long)this.capacity;
     }
 
+    // Approximate snapshot of queued items (enqueue_pos - dequeue_pos may race under contention).
     int len() {
         long eq = __builtin_atomic_load<long>(this.enqueue_pos);
         long dq = __builtin_atomic_load<long>(this.dequeue_pos);

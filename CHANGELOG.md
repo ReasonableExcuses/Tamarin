@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Box2D-lite rigid-body physics benchmark (`benchmarks/projects/tamarin_box2d/`)**: Zero-`unsafe` port of MIT `erincatto/box2d-lite` (OBB SAT, Sutherland-Hodgman edge clipping, warm-started Sequential Impulse solver with Coulomb friction & Baumgarte bias) compared strictly apples-to-apples against unmodified upstream `erincatto/box2d-lite`, tuned Clang C++20, and tuned safe Rust (896 bodies × 180 steps, exact `403,648` contact parity): **130.51 ms** (1T) vs `346.16 ms` upstream / `130.34 ms` C++20 / `130.57 ms` Rust; **22.06 ms** (parallel) vs `22.32 ms` C++20 / `26.63 ms` Rust; **74.5 KB** binary; **1,453 ms** build.
+- **Compiler regression test (`CodeGen.StructRefFromArrayIndexAndPointerDerefExecution`)**: Verifies in-place mutation through `T& r = arr[i];` and `T& r = *ptr;`.
+
+### Improved
+- **IEEE-754 FMA contraction (`src/backend/llvm_codegen.cpp`)**: Fuses single-use same-block scalar `FMul` + `FAdd`/`FSub` into `@llvm.fmuladd.f32`/`@llvm.fmuladd.f64`, matching Clang's default `-ffp-contract=on` without enabling `-ffast-math` or relaxing IEEE-754 semantics.
+- **ThreadPool wake-up latency & contention (`src/runtime/concurrency.cpp`)**: Added a deadlock-free 3-state atomic completion latch (`completionState`), atomic `pendingCount_` empty-queue guard (eliminating `queueMutex_` hammering during spin), and bounded adaptive `cpuRelax()` spinning in worker loops.
+
+### Fixed
+- **Struct reference binding segfault (`src/ir/ir_builder.cpp`)**: `T& r = arr[i];`, `T& r = tup.0;`, and `T& r = *ptr;` previously copied the aggregate value via `lowerExpr()` instead of computing the element address via `getStructPointer()`.
+
 ---
 
 ## [1.0.0] - 2026-12-22

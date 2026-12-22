@@ -1,6 +1,4 @@
-// ============================================================================
-// std.json - High-Performance Zero-Allocation Streaming JSON for TAMARIN
-// ============================================================================
+// std.json - Flat tape-based RFC 8259 JSON parser and DOM query API.
 
 import std.string as str;
 
@@ -12,9 +10,7 @@ public int JSON_STRING = 4;
 public int JSON_ARRAY  = 5;
 public int JSON_OBJECT = 6;
 
-// ----------------------------------------------------------------------------
-// Non-Owning Zero-Copy String View
-// ----------------------------------------------------------------------------
+// Non-owning zero-copy slice view into a JSON source buffer.
 
 public struct JsonStringView {
     const char buffer[];
@@ -31,9 +27,8 @@ public struct JsonStringView {
     }
 };
 
-// ----------------------------------------------------------------------------
-// Flat AST Node Representation (Contiguous Tape)
-// ----------------------------------------------------------------------------
+// Flat tape AST node linked via first_child/next_sibling indices (-1 sentinel).
+// str_decoded/key_decoded selects decoded_buf (escaped strings) vs borrowed source.
 
 public struct JsonNode {
     int type;        // JSON_*
@@ -52,9 +47,9 @@ public struct JsonNode {
     int child_count; // Number of children (for Array and Object)
 };
 
-// ----------------------------------------------------------------------------
-// JSON Document DOM Parser & Query Engine
-// ----------------------------------------------------------------------------
+// Owns the node tape and decoded_buf (RAII); borrows `source` for unescaped strings,
+// so the input slice passed to parse() must outlive this document and any str_view().
+// Nesting depth is capped at 256.
 
 public struct JsonDocument {
     const char source[];
@@ -617,7 +612,7 @@ public struct JsonDocument {
         return objId;
     }
 
-    // ── DOM Query Methods ──────────────────────────────────────────────────
+    // DOM query methods (array_get and find_field scan linearly in O(n), returning -1 if missing).
 
     int root() const {
         return this.root_node;
@@ -692,6 +687,7 @@ public struct JsonDocument {
         return this.nodes[nid].str_len;
     }
 
+    // Returns a borrowed slice into source or decoded_buf; invalidated by re-parse or release().
     const char[] str_view(int nid) const {
         if (nid < 0 || nid >= this.node_count) { return ""; }
         int s = this.nodes[nid].str_start;
@@ -777,6 +773,7 @@ public struct JsonDocument {
         return -1;
     }
 
+    // Object field getters return 0 / 0.0 / false if key is missing.
     int get_int(int objId, const char key[]) {
         int fid = this.find_field(objId, key);
         if (fid >= 0) { return this.as_int(fid); }

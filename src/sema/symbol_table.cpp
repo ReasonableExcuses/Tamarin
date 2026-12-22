@@ -1,6 +1,4 @@
-// ============================================================================
-// symbol_table.cpp - Scoped symbol table implementation
-// ============================================================================
+// symbol_table.cpp - Scoped symbol table implementation.
 
 #include "tamarin/sema/symbol_table.h"
 

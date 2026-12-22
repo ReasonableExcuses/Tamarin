@@ -1,6 +1,4 @@
-// ============================================================================
-// tamarin_emitter.h - Code generator that emits idiomatic Tamarin source code
-// ============================================================================
+// tamarin_emitter.h - Tamarin FFI source code emitter.
 
 #pragma once
 
@@ -13,6 +11,7 @@
 
 namespace tamarin::bindgen {
 
+/// Code generation settings for prefix stripping, imports, and symbol filtering.
 struct EmitterOptions {
     std::string moduleName;
     std::string stripPrefix;
@@ -24,10 +23,12 @@ struct EmitterOptions {
     std::unordered_map<std::string, std::string> importedTypeQualifiers; // typeName -> alias
 };
 
+/// Emits Tamarin FFI declarations from a parsed `CHeaderModel`.
 class TamarinEmitter {
 public:
     explicit TamarinEmitter(EmitterOptions options = {});
 
+    /// Writes generated constants, enums, `@c_layout` structs, and `extern "C"` blocks to `out`.
     void emit(const CHeaderModel& model, std::ostream& out) const;
 
 private:

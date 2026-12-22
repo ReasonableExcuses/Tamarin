@@ -1,6 +1,4 @@
-// ============================================================================
-// vfs.cpp - Tamarin LSP In-Memory Virtual File System (VFS) Implementation
-// ============================================================================
+// In-memory Virtual File System (VFS) and UTF-16 position mapping.
 
 #include "lsp/vfs.h"
 
@@ -61,7 +59,7 @@ static std::string percentEncodePath(std::string_view path, bool isWindowsDriveP
 }
 
 std::string normalizeUri(const std::string& uri) {
-    // Parse URI structure BEFORE percent-decoding so %2F, %23 (#), %3F (?) are preserved structurally
+    // Parse scheme/query/fragment before percent-decoding so %2F, %23, and %3F are not treated as delimiters.
     std::string_view sv(uri);
     size_t schemeEnd = sv.find(':');
     if (schemeEnd == std::string_view::npos) {
@@ -169,9 +167,7 @@ std::string pathToUri(const std::string& path) {
     return "file:///" + percentEncodePath(p, false);
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// VfsDocument Implementation
-// ────────────────────────────────────────────────────────────────────────────
+// VfsDocument.
 
 VfsDocument::VfsDocument(std::string uri, std::string languageId, int version, std::string text)
     : uri_(std::move(uri)),
@@ -229,7 +225,7 @@ static size_t utf8CharLen(std::string_view text, size_t offset, size_t limit, ui
             return 4;
         }
     }
-    // Malformed or truncated UTF-8 byte: treat as single replacement codepoint U+FFFD
+    // Malformed, overlong, surrogate, or truncated sequence: consume one byte as U+FFFD.
     outCodepoint = 0xFFFD;
     return 1;
 }
@@ -251,7 +247,7 @@ bool VfsDocument::applyChange(int newVersion, const TextDocumentContentChangeEve
     size_t insertedLen = change.text.size();
     ptrdiff_t delta = static_cast<ptrdiff_t>(insertedLen) - static_cast<ptrdiff_t>(removedLen);
 
-    // Incrementally patch lineOffsets_ instead of O(N) full rescan
+    // Patch lineOffsets_ in place: drop erased newlines, shift trailing offsets by delta, insert new ones.
     auto eraseBeginIt = std::upper_bound(lineOffsets_.begin(), lineOffsets_.end(), startOffset);
     auto eraseEndIt = std::upper_bound(lineOffsets_.begin(), lineOffsets_.end(), endOffset);
     size_t eraseBeginIdx = static_cast<size_t>(std::distance(lineOffsets_.begin(), eraseBeginIt));
@@ -288,7 +284,7 @@ size_t VfsDocument::positionToOffset(const Position& pos) const {
     size_t lineStart = lineOffsets_[lineIdx];
     size_t lineEnd = (lineIdx + 1 < lineOffsets_.size()) ? lineOffsets_[lineIdx + 1] : text_.size();
 
-    // Strip trailing \r\n or \n for line end character clamping
+    // Exclude trailing \r\n or \n so characters past line end clamp before the newline.
     if (lineEnd > lineStart && text_[lineEnd - 1] == '\n') {
         lineEnd--;
         if (lineEnd > lineStart && text_[lineEnd - 1] == '\r') {
@@ -302,6 +298,7 @@ size_t VfsDocument::positionToOffset(const Position& pos) const {
     uint32_t utf16Units = 0;
     uint32_t targetUtf16 = static_cast<uint32_t>(pos.character);
 
+    // LSP columns count UTF-16 code units: codepoints above U+FFFF occupy a surrogate pair (2 units).
     while (currOffset < lineEnd && utf16Units < targetUtf16) {
         uint32_t codepoint = 0;
         size_t charLen = utf8CharLen(text_, currOffset, lineEnd, codepoint);
@@ -339,7 +336,7 @@ Position VfsDocument::offsetToPosition(size_t byteOffset) const {
     while (currOffset < clampedTarget) {
         uint32_t codepoint = 0;
         size_t charLen = utf8CharLen(text_, currOffset, lineEnd, codepoint);
-        // Stop before a character if byteOffset points into the middle of it
+        // Stop before a character when byteOffset falls mid-sequence.
         if (currOffset + charLen > clampedTarget) {
             break;
         }
@@ -363,9 +360,7 @@ Range VfsDocument::byteSpanToRange(size_t startByte, size_t endByte) const {
     return Range{offsetToPosition(startByte), offsetToPosition(endByte)};
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// Vfs Implementation
-// ────────────────────────────────────────────────────────────────────────────
+// Vfs (open editor overlays; callers check Vfs before falling back to disk).
 
 void Vfs::openDocument(const TextDocumentItem& item) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -428,6 +423,7 @@ std::optional<VfsDocument> Vfs::getDocument(const std::string& uri) const {
     if (it != docs_.end()) {
         return it->second;
     }
+    // Fall back to canonical path matching so symlink, relative, or case variants hit the open overlay.
     std::string canonQuery = canonicalNormalizedFileUri(norm);
     if (!canonQuery.empty()) {
         for (const auto& [k, doc] : docs_) {

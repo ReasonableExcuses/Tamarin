@@ -277,6 +277,19 @@ Evaluated on `benchmarks/projects/tamarin_qoi/` (spec-compliant QOI lossless ima
 
 *Result:* **Fastest decode** (**+5.5%** vs Rust, **+24.6%** vs C++20), **+7.4% faster encode** than Rust (within **1.3%** of C++20), **3.24× smaller binary** than Rust (**3.00× smaller** than C++20), and **0 `unsafe` blocks**.
 
+### Flagship Physics Engine Rewrite (`tamarin_box2d`)
+
+Evaluated on `benchmarks/projects/tamarin_box2d/` (faithful zero-`unsafe` MIT **Box2D-lite** port: OBB SAT, Sutherland-Hodgman edge clipping, warm-started Sequential Impulse solver; 16 × 10-row pyramids = 896 rigid bodies × 180 steps, exact `403,648` contact parity, Windows AMD64, 5 runs after warmup, no `--fast-math`):
+
+| Implementation | Binary Size | Compile Time | Single-Threaded | Parallel (16 islands) | SLOC | `unsafe` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Tamarin (`-O3 --target-cpu native`)** | **74.5 KB** | **1,453 ms** | **130.51 ms** | **22.06 ms** | 668 | **0 (safe)** |
+| **Clang C++20 (`-O3 -march=native`)** | 195.5 KB | 2,486 ms | **130.34 ms** | 22.32 ms | 362 | manual |
+| **Safe Rust (`-C opt-level=3 -C target-cpu=native`)** | 213.5 KB | 1,545 ms | 130.57 ms | 26.63 ms | 382 | 0 |
+| **Upstream `erincatto/box2d-lite` (unmodified)** | 196.0 KB | 3,464 ms | 346.16 ms | — *(1T only)* | — | manual |
+
+*Result:* **2.65× faster** (1T) / **15.69× faster** (parallel) than unmodified upstream Box2D-lite; tied with tuned C++20 (1T) and **1.2% faster** parallel; **1.21× faster** parallel than tuned safe Rust; **2.62×–2.87× smaller binary**; **fastest compile**; **0 `unsafe` blocks**.
+
 ---
 
 ## Comprehensive Test Verification Scorecard
@@ -285,7 +298,7 @@ The Tamarin test suite validates syntax, type soundness, lifetime verification, 
 
 | Test Suite | Scope & Category | Tests | Status |
 | :--- | :--- | :--- | :--- |
-| **`tamarin_tests`** | Unit Tests: Lexer, Parser, Sema (incl. `switch`), IR, BCE, Codegen, Modules, Stdlib (`path`/`time`/`env`/`fs`/`process`/`fmt`/`net`/`bufio`/`collections`: `Vec`/`HashMap`/`HashSet`/`Deque`/`BinaryHeap`/`BitSet`/`BTreeMap`), Troop, `@cfg`, LSP, Fmt, MemorySafety, ConcurrencySoundness, IRLLVMSoundness, CompilerPerformance | **696 / 696** | **100% PASS** |
+| **`tamarin_tests`** | Unit Tests: Lexer, Parser, Sema (incl. `switch`), IR, BCE, Codegen, Modules, Stdlib (`path`/`time`/`env`/`fs`/`process`/`fmt`/`net`/`bufio`/`collections`: `Vec`/`HashMap`/`HashSet`/`Deque`/`BinaryHeap`/`BitSet`/`BTreeMap`), Troop, `@cfg`, LSP, Fmt, MemorySafety, ConcurrencySoundness, IRLLVMSoundness, CompilerPerformance | **700 / 700** | **100% PASS** |
 | **`test_rust_soundness.ps1`** | Rust-Level Memory Soundness: Borrowing, Mutation Aliasing, Dangling Ref Rejection | **16 / 16** | **100% PASS** |
 | **`test_rust_dark_corners.ps1`** | Adversarial Borrowing: Circular References, Conditional Escaping, Field Splitting | **14 / 14** | **100% PASS** |
 | **`test_boss_corners.ps1`** | Stress Gauntlet: Pointer Provenance, Lifetime Extension, Dynamic Scopes | **6 / 6** | **100% PASS** |
@@ -299,7 +312,7 @@ The Tamarin test suite validates syntax, type soundness, lifetime verification, 
 | **`tamarin-lsp`** | LSP 3.17 Protocol & Lifecycle: Diagnostics, Hover, Definition, References, Completion | **44 / 44** | **100% PASS** |
 | **`Graphics & Native Ecosystem`** | Raylib 5.5 2D/3D, SDL3 Platform & Multi-Backend `SDL_GPU` Pipeline E2E | **6 / 6** | **100% PASS** |
 | **`Compat & ABI Freeze`** | Version Sync Check, `@c_layout`/`@export` + Header Freeze, Core `1.x` Language Freeze, `tamarin fmt` CLI | **4 / 4** | **100% PASS** |
-| **Total Verified** | **Exhaustive Multi-Platform Verification Score (`python tests/run_all.py`)** | **968 / 968** | **100% PASS** |
+| **Total Verified** | **Exhaustive Multi-Platform Verification Score (`python tests/run_all.py`)** | **972 / 972** | **100% PASS** |
 
 ---
 

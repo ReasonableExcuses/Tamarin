@@ -1,6 +1,4 @@
-// ============================================================================
-// ir_builder.cpp - AST to Tamarin IR lowering implementation
-// ============================================================================
+// ir_builder.cpp - AST to Tamarin IR lowering implementation.
 
 #include "tamarin/ir/ir_builder.h"
 #include "tamarin/driver/module_graph.h"
@@ -12,6 +10,8 @@ namespace tamarin::ir {
 
 using namespace ast;
 
+// Saves and clears all per-function lowering state while synthesizing outlined bodies
+// (async workers, parallel-for workers, enum destructors, lambdas, and thunks).
 struct IRBuilder::OutlinedFunctionScope {
     IRBuilder& b;
     IRFunction* prevFunction = nullptr;
@@ -368,6 +368,8 @@ void IRBuilder::pushScope() {
     cleanupScopes_.emplace_back();
 }
 
+// Unwinds defer and RAII entries in LIFO order down to targetScopeDepth (0 on return).
+// Entries with a runtime dropFlag emit a conditional drop and clear the flag to avoid double-free.
 void IRBuilder::emitCleanupsUpTo(size_t targetScopeDepth) {
     if (!currentBlock_ || isCurrentBlockTerminated()) return;
     for (size_t i = cleanupScopes_.size(); i > targetScopeDepth; --i) {
@@ -614,7 +616,7 @@ ValueId IRBuilder::emitCastIfNeeded(ValueId val, const sema::Type* fromTy, const
     return castInst.result;
 }
 
-// ── Module Building ─────────────────────────────────────────────────────────
+// Module building.
 
 bool IRBuilder::evalFloatConstExpr(const Expr& expr, double& outVal) const {
     switch (expr.kind) {
@@ -812,11 +814,10 @@ std::unique_ptr<IRModule> IRBuilder::buildModule(Program& prog, const std::strin
     emittedEnumDestructors_.clear();
     createdThunks_.clear();
 
-    // 0. Collect module globals
+    // Collect globals and types before lowering bodies so forward references resolve cleanly.
     globals_.clear();
     collectModuleGlobals(prog, *mod);
 
-    // 1. Collect all record types and enum types
     for (auto& decl : prog.decls) {
         if (decl->kind == DeclKind::Struct) {
             auto& sd = static_cast<StructDecl&>(*decl);
@@ -829,7 +830,7 @@ std::unique_ptr<IRModule> IRBuilder::buildModule(Program& prog, const std::strin
     }
     mod->enumTypes = checker_.context().getEnumTypes();
 
-    // 2. Lower methods, constructors, and destructors
+    // Lower record constructors, destructors, and methods before free functions.
     for (auto& decl : prog.decls) {
         if (decl->kind == DeclKind::Struct) {
             auto& sd = static_cast<StructDecl&>(*decl);
@@ -849,7 +850,7 @@ std::unique_ptr<IRModule> IRBuilder::buildModule(Program& prog, const std::strin
         }
     }
 
-    // 3. Lower free functions
+    // Lower free functions.
     for (auto& decl : prog.decls) {
         if (decl->kind == DeclKind::Function) {
             auto& fn = static_cast<FunctionDecl&>(*decl);
@@ -858,7 +859,7 @@ std::unique_ptr<IRModule> IRBuilder::buildModule(Program& prog, const std::strin
         }
     }
 
-    // 4. Synthesize enum destructors for enums with non-trivial payloads
+    // Synthesize destructors for enums with non-trivial payloads.
     for (const auto* eTy : mod->enumTypes) {
         if (eTy && eTy->hasNonTrivialDestructor()) {
             lowerEnumDestructor(eTy);
@@ -879,7 +880,8 @@ std::unique_ptr<IRModule> IRBuilder::buildProgram(
     emittedEnumDestructors_.clear();
     createdThunks_.clear();
 
-    // 0. Collect module globals across all modules
+    // Multi-module ordering: gather globals and types across all modules first so cross-module
+    // references resolve while switching module scope per AST.
     globals_.clear();
     for (const auto& m : modules) {
         if (!m || !m->ast) continue;
@@ -887,11 +889,10 @@ std::unique_ptr<IRModule> IRBuilder::buildProgram(
         collectModuleGlobals(*m->ast, *mod);
     }
 
-    // 1. Collect all record types and enum types across all modules
     mod->recordTypes = checker_.context().getRecordTypes();
     mod->enumTypes = checker_.context().getEnumTypes();
 
-    // 2. Lower methods, constructors, and destructors across all modules
+    // Lower record special members and methods (deduplicated across modules via loweredStructs).
     std::unordered_set<std::string> loweredStructs;
     for (const auto& m : modules) {
         if (!m || !m->ast) continue;
@@ -917,7 +918,7 @@ std::unique_ptr<IRModule> IRBuilder::buildProgram(
         }
     }
 
-    // 3. Lower free functions across all modules
+    // Lower free functions across all modules.
     for (const auto& m : modules) {
         if (!m || !m->ast) continue;
         checker_.setCurrentModuleScope(checker_.getModuleScope(m->id.logicalName));
@@ -930,7 +931,7 @@ std::unique_ptr<IRModule> IRBuilder::buildProgram(
         }
     }
 
-    // 4. Synthesize enum destructors for enums with non-trivial payloads
+    // Synthesize destructors for enums with non-trivial payloads.
     for (const auto* eTy : mod->enumTypes) {
         if (eTy && eTy->hasNonTrivialDestructor()) {
             lowerEnumDestructor(eTy);
@@ -941,7 +942,7 @@ std::unique_ptr<IRModule> IRBuilder::buildProgram(
     return mod;
 }
 
-// ── OOP Lowering: Methods, Constructors, Destructors ────────────────────────
+// OOP lowering: methods, constructors, and destructors.
 
 void IRBuilder::lowerMethod(StructDecl& sd, MethodDecl& m) {
     if (!m.body) return; // Pure virtual or declaration only
@@ -980,6 +981,8 @@ void IRBuilder::lowerMethod(StructDecl& sd, MethodDecl& m) {
         workerFn->params.push_back(IRParam{"__ctx", ctxPtrTy, ctxVal});
         workerFn->params.push_back(IRParam{"__result", resPtrTy, resVal});
 
+        // Async lowering splits the method into a worker(__ctx, __result) and a dispatcher
+        // that packs this+args into __ctx and returns AsyncTaskCreate.
         {
             OutlinedFunctionScope workerScope(*this);
             currentFunction_ = workerFn;
@@ -1275,7 +1278,7 @@ bool IRBuilder::needsDefaultConstruction(const sema::Type* type) const {
 void IRBuilder::constructDefaultObject(ValueId objPtr, const sema::Type* type) {
     if (!type || !currentBlock_ || isCurrentBlockTerminated()) return;
     if (type->isRecord()) {
-        // If the record has a user-defined default constructor, call it!
+        // If the record has a user-defined default constructor, call it.
         bool calledUserCtor = false;
         for (const auto& c : type->constructors) {
             if (c.paramTypes.empty()) {
@@ -1293,12 +1296,10 @@ void IRBuilder::constructDefaultObject(ValueId objPtr, const sema::Type* type) {
             }
         }
         if (!calledUserCtor) {
-            // Implicit aggregate default construction:
-            // 1. Base class
+            // Implicit aggregate construction order: base class, _vptr, then member subobjects.
             if (type->baseClass && needsDefaultConstruction(type->baseClass)) {
                 constructDefaultObject(objPtr, type->baseClass);
             }
-            // 2. Initialize _vptr if polymorphic
             if (type->isPolymorphic) {
                 Instruction gv;
                 gv.opcode = Opcode::GetVTablePtr;
@@ -1322,7 +1323,7 @@ void IRBuilder::constructDefaultObject(ValueId objPtr, const sema::Type* type) {
                 st.op2    = gv.result;
                 emit(st);
             }
-            // 3. Member subobjects in declaration order
+            // Member subobjects in declaration order.
             size_t baseFieldCount = type->baseClass ? type->baseClass->structFields.size() : 0;
             for (size_t i = baseFieldCount; i < type->structFields.size(); ++i) {
                 const auto& f = type->structFields[i];
@@ -1458,7 +1459,7 @@ void IRBuilder::lowerConstructor(StructDecl& sd, ConstructorDecl& c, size_t ctor
         setBinding(p.name, std::move(b));
     }
 
-    // 1. If base class has a 0-parameter constructor, call it; otherwise perform implicit base construction
+    // Construction order: base class (0-arg ctor or implicit), _vptr, member subobjects, then body.
     if (recTy && recTy->baseClass) {
         bool calledBaseCtor = false;
         for (const auto& bc : recTy->baseClass->constructors) {
@@ -1480,7 +1481,7 @@ void IRBuilder::lowerConstructor(StructDecl& sd, ConstructorDecl& c, size_t ctor
         }
     }
 
-    // 2. If polymorphic, initialize _vptr to this class's vtable
+    // Initialize _vptr to this class's vtable if polymorphic.
     if (recTy && recTy->isPolymorphic) {
         Instruction gv;
         gv.opcode = Opcode::GetVTablePtr;
@@ -1505,7 +1506,7 @@ void IRBuilder::lowerConstructor(StructDecl& sd, ConstructorDecl& c, size_t ctor
         emit(st);
     }
 
-    // 3. Construct non-trivial member subobjects in declaration order
+    // Construct non-trivial member subobjects in declaration order.
     if (recTy) {
         size_t baseFieldCount = recTy->baseClass ? recTy->baseClass->structFields.size() : 0;
         for (size_t i = baseFieldCount; i < recTy->structFields.size(); ++i) {
@@ -1527,7 +1528,7 @@ void IRBuilder::lowerConstructor(StructDecl& sd, ConstructorDecl& c, size_t ctor
         }
     }
 
-    // 4. Lower user constructor body
+    // Lower user constructor body.
     if (c.body) {
         lowerBlock(*c.body);
     }
@@ -1585,12 +1586,11 @@ void IRBuilder::lowerDestructor(StructDecl& sd, DestructorDecl* d) {
 
     currentThisValue_ = thisParamVal;
 
-    // 1. Lower user destructor body, if present
+    // Reverse destruction order: user body, non-trivial members (reverse declaration), then base.
     if (d && d->body) {
         lowerBlock(*d->body);
     }
 
-    // 2. Destroy resource-owning members in reverse declaration order
     if (recTy) {
         size_t baseFieldCount = recTy->baseClass ? recTy->baseClass->structFields.size() : 0;
         for (size_t i = recTy->structFields.size(); i > baseFieldCount; --i) {
@@ -1612,7 +1612,7 @@ void IRBuilder::lowerDestructor(StructDecl& sd, DestructorDecl* d) {
         }
     }
 
-    // 3. If base class has a non-trivial destructor, call it!
+    // Call base destructor last if non-trivial.
     if (recTy && recTy->baseClass && recTy->baseClass->hasNonTrivialDestructor()) {
         ensureDestructor(recTy->baseClass);
         Instruction callBase;
@@ -1685,7 +1685,8 @@ void IRBuilder::lowerEnumDestructor(const sema::Type* eTy) {
 
     currentThisValue_ = thisParamVal;
 
-    // Read tag
+    // Enum layout: leading discriminant tag (TagGet) followed by variant payloads starting at
+    // aligned byte offset 0 (passed via VariantPayloadPtr.intImm2).
     Instruction tagInst;
     tagInst.opcode = Opcode::TagGet;
     tagInst.result = nextValueId();
@@ -1854,7 +1855,7 @@ void IRBuilder::markVariableReassigned(const std::string& name, ValueId ptr, con
     }
 }
 
-// ── Function Lowering ───────────────────────────────────────────────────────
+// Function lowering.
 
 void IRBuilder::lowerFunction(FunctionDecl& fn) {
     auto retTy = checker_.resolveType(*fn.returnType);
@@ -1923,6 +1924,7 @@ void IRBuilder::lowerFunction(FunctionDecl& fn) {
         workerFn->params.push_back(IRParam{"__ctx", ctxPtrTy, ctxVal});
         workerFn->params.push_back(IRParam{"__result", resPtrTy, resVal});
 
+        // Async lowering splits fn into a worker(__ctx, __result) and a dispatcher returning Task<T>.
         {
             OutlinedFunctionScope workerScope(*this);
             currentFunction_ = workerFn;
@@ -2163,7 +2165,7 @@ void IRBuilder::lowerFunction(FunctionDecl& fn) {
     currentFunction_ = nullptr;
 }
 
-// ── Statement Lowering ──────────────────────────────────────────────────────
+// Statement lowering.
 
 void IRBuilder::lowerStmt(Stmt& stmt) {
     if (!currentBlock_ || isCurrentBlockTerminated()) {
@@ -2208,6 +2210,7 @@ void IRBuilder::lowerStmt(Stmt& stmt) {
         case StmtKind::Break: {
             if (!loopStack_.empty() && currentBlock_ && !isCurrentBlockTerminated()) {
                 loopStack_.back().hasBreak = true;
+                // Unwind scopes opened inside the innermost loop/switch before jumping out.
                 emitCleanupsUpTo(loopStack_.back().scopeDepth);
                 Instruction jmp;
                 jmp.opcode = Opcode::Jump;
@@ -2219,6 +2222,7 @@ void IRBuilder::lowerStmt(Stmt& stmt) {
         }
         case StmtKind::Continue: {
             for (auto it = loopStack_.rbegin(); it != loopStack_.rend(); ++it) {
+                // Skip enclosing switches so continue targets the nearest loop and unwinds to its depth.
                 if (!it->isSwitch && currentBlock_ && !isCurrentBlockTerminated()) {
                     emitCleanupsUpTo(it->scopeDepth);
                     Instruction jmp;
@@ -2233,6 +2237,7 @@ void IRBuilder::lowerStmt(Stmt& stmt) {
         }
         case StmtKind::Defer: {
             auto& df = static_cast<DeferStmt&>(stmt);
+            // Registered in the current cleanup scope so emitCleanupsUpTo runs it LIFO on any exit.
             if (df.body && !cleanupScopes_.empty()) {
                 CleanupItem item;
                 item.kind = CleanupKind::Defer;
@@ -2279,14 +2284,13 @@ void IRBuilder::lowerBlock(BlockStmt& block) {
 void IRBuilder::lowerRegion(RegionStmt& stmt) {
     pushScope();
 
-    // 1. Allocate region control block on stack
+    // Allocate the region control block on the stack and initialize it with constant capacity.
     Instruction allocaInst;
     allocaInst.opcode = Opcode::Alloca;
     allocaInst.result = nextValueId();
     allocaInst.strImm = "__tamarin_region";
     emit(allocaInst);
 
-    // 2. Evaluate capacity (default 65536)
     int64_t capacity = 65536;
     if (stmt.capacityExpr) {
         auto eval = checker_.evalIntConstExpr(*stmt.capacityExpr);
@@ -2295,23 +2299,21 @@ void IRBuilder::lowerRegion(RegionStmt& stmt) {
         }
     }
 
-    // 3. Emit RegionInit
     Instruction initInst;
     initInst.opcode = Opcode::RegionInit;
     initInst.op1    = allocaInst.result;
     initInst.intImm = capacity;
     emit(initInst);
 
-    // 4. Register cleanup item
+    // Register RegionDestroy on the region scope so return/break/continue/fallthrough all reclaim it.
     cleanupScopes_.back().push_back(CleanupItem{
         .kind = CleanupKind::RegionDestroy,
         .ptr  = allocaInst.result
     });
 
-    // 5. Track active region slot
+    // activeRegionSlots_ directs inner allocations to this region for the duration of the body.
     activeRegionSlots_.push_back(allocaInst.result);
 
-    // 6. Lower body statements
     if (stmt.body) {
         for (auto& s : stmt.body->stmts) {
             if (!currentBlock_ || isCurrentBlockTerminated()) break;
@@ -2319,10 +2321,7 @@ void IRBuilder::lowerRegion(RegionStmt& stmt) {
         }
     }
 
-    // 7. Pop active region slot
     activeRegionSlots_.pop_back();
-
-    // 8. Pop scope (this automatically emits RegionDestroy via emitCleanupsUpTo)
     popScope();
 }
 
@@ -2904,6 +2903,7 @@ void IRBuilder::lowerSwitchStmt(SwitchStmt& stmt) {
     auto condTy = checker_.getExprType(stmt.condition.get());
     ValueId condVal = lowerExpr(*stmt.condition);
 
+    // Lower unique integer-constant cases as Opcode::Switch; otherwise emit an equality-branch chain.
     auto mergeBlock = currentFunction_->createBlock(nextLabel("switch_end"));
     bool canSwitch = condTy && condTy->isInteger();
     std::unordered_set<int64_t> seenKeys;
@@ -3006,6 +3006,7 @@ void IRBuilder::lowerSwitchStmt(SwitchStmt& stmt) {
         loopStack_.pop_back();
     }
 
+    // Drop mergeBlock when no default, fallthrough, or break can reach it.
     if (!anyFallsThrough) {
         auto it = std::find_if(currentFunction_->blocks.begin(), currentFunction_->blocks.end(),
                                [&](const std::unique_ptr<BasicBlock>& b) { return b.get() == mergeBlock; });
@@ -3552,10 +3553,10 @@ void IRBuilder::lowerVarDecl(VarDeclStmt& decl) {
         if (size < 0) size = 0;
         varTy = checker_.context().getArray(elemTy, size);
 
-        // Structure-of-Arrays (SoA) for @layout(scan) structs
+        // @layout(scan) structs use SoA storage: one contiguous column array per field.
         if (elemTy && elemTy->isRecord() && elemTy->layoutDirective == 2 /* Scan / SoA */) {
             if (!activeRegionSlots_.empty()) {
-                // Region-backed SoA arrays are rejected in semantic analysis (v0.5.1 Option B).
+                // Region-backed SoA arrays are rejected in semantic analysis.
                 return;
             }
             Instruction arrAlloc;
@@ -4007,9 +4008,14 @@ void IRBuilder::lowerVarDecl(VarDeclStmt& decl) {
                 refVal = lowerExpr(*decl.initializer);
                 refVal = emitCastIfNeeded(refVal, initTy, varTy);
             } else {
+                // Lvalue initializers must bind the target address rather than a by-value copy.
                 if (decl.initializer->kind == ExprKind::Identifier ||
                     decl.initializer->kind == ExprKind::Field ||
-                    decl.initializer->kind == ExprKind::This) {
+                    decl.initializer->kind == ExprKind::Index ||
+                    decl.initializer->kind == ExprKind::TupleIndex ||
+                    decl.initializer->kind == ExprKind::This ||
+                    (decl.initializer->kind == ExprKind::Unary &&
+                     static_cast<const UnaryExpr&>(*decl.initializer).op == UnaryOp::Deref)) {
                     refVal = getStructPointer(*decl.initializer);
                 } else {
                     refVal = lowerExpr(*decl.initializer);
@@ -4529,7 +4535,7 @@ void IRBuilder::lowerIf(IfStmt& stmt) {
         bool elseTerminated = isCurrentBlockTerminated() || currentBlock_ == nullptr;
         auto elseEndBlock = currentBlock_;
 
-        // If BOTH branches terminate, do NOT create an unnecessary merge block!
+        // Skip creating a merge block when both branches terminate.
         if (thenTerminated && elseTerminated) {
             currentBlock_ = nullptr;
             return;
@@ -4979,7 +4985,7 @@ void IRBuilder::lowerParallelFor(ParallelForStmt& stmt) {
 
     auto i64Ty = checker_.context().getI64();
 
-    // 1. Identify induction variable and loop start
+    // Identify induction variable and loop start.
     std::string indVarName = "i";
     const sema::Type* indVarType = checker_.context().getI32();
     ValueId startVal = emitIntConstant(0, i64Ty);
@@ -5294,7 +5300,7 @@ void IRBuilder::lowerParallelFor(ParallelForStmt& stmt) {
         grainVal = emitCastIfNeeded(grainVal, checker_.getExprType(stmt.grainSize.get()), i64Ty);
     }
 
-    // 2. Collect referenced outer identifiers
+    // Collect outer identifiers referenced by the loop body and reductions.
     std::unordered_set<std::string> refIds;
     if (stmt.body) {
         collectReferencedIdentifiers(*stmt.body, refIds);
@@ -5317,7 +5323,7 @@ void IRBuilder::lowerParallelFor(ParallelForStmt& stmt) {
         }
     }
 
-    // 3. Allocate context array in parent function (plus start/step slots if normalized)
+    // Pack outer variable pointers (plus start/step slots when normalized) into ctx for the worker.
     const size_t extraCtxSlots = useDirectCanonical ? 0 : 2;
     const size_t totalCtxSlots = capturedNames.size() + extraCtxSlots;
     ValueId ctxVal = InvalidValue;
@@ -5355,7 +5361,7 @@ void IRBuilder::lowerParallelFor(ParallelForStmt& stmt) {
         }
     }
 
-    // 4. Create and lower worker function inside isolated OutlinedFunctionScope
+    // Lower the outlined chunk worker inside OutlinedFunctionScope to isolate parent state.
     std::string workerName = nextLabel("__tamarin_pfor_worker");
     auto workerFn = currentModule_->createFunction(workerName, checker_.context().getVoid());
     ValueId pStart = nextValueId();
@@ -6042,7 +6048,7 @@ void IRBuilder::lowerSelect(SelectStmt& stmt) {
     setInsertBlock(endBlock);
 }
 
-// ── Expression Lowering ─────────────────────────────────────────────────────
+// Expression lowering.
 
 ValueId IRBuilder::lowerBinaryOpNode(BinaryExpr& bin, ValueId lhs, ValueId rhs) {
     auto lhsTy = checker_.getExprType(bin.lhs.get());
@@ -6549,6 +6555,7 @@ std::optional<std::pair<ValueId, const sema::Type*>> IRBuilder::tryEmitSoAFieldP
         emit(chk);
     }
 
+    // Index directly into field column intImm at element idxVal (no AoS struct stride).
     Instruction soaGfp;
     soaGfp.opcode = Opcode::SoAGetFieldPtr;
     soaGfp.result = nextValueId();
@@ -9437,6 +9444,7 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
             return lowerLambda(static_cast<LambdaExpr&>(expr));
         }
         case ExprKind::Sizeof: {
+            // sizeof is already folded during semantic analysis.
             auto& se = static_cast<SizeofExpr&>(expr);
             return emitIntConstant(static_cast<int64_t>(se.evaluatedSize), checker_.context().getU64());
         }
@@ -10133,6 +10141,8 @@ ValueId IRBuilder::lowerLambda(ast::LambdaExpr& expr) {
     std::vector<const sema::Type*> envElemTypes;
     size_t thisFieldIdx = localCapCount;
 
+    // Pack captured variable addresses (and implicit `this`) into a stack tuple passed as __env,
+    // then bind it to FunctionPtr.op1 when returning the closure value.
     if (hasCaptures) {
         if (caps) {
             for (const auto& cap : *caps) {

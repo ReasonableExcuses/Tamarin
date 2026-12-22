@@ -1,6 +1,4 @@
-// ============================================================================
-// sema.cpp - Semantic analyzer implementation
-// ============================================================================
+// sema.cpp - Multi-module semantic analysis driver.
 
 #include "tamarin/sema/sema.h"
 #include <iostream>
@@ -168,7 +166,7 @@ bool Sema::analyzeModules(const std::vector<std::shared_ptr<driver::Module>>& mo
 
     auto entryMod = modules.back();
 
-    // 1. Setup ModuleScopes
+    // Initialize ModuleScope records with mangled prefixes for non-main modules.
     for (const auto& mod : modules) {
         auto scope = std::make_unique<ModuleScope>();
         scope->logicalName = mod->id.logicalName;
@@ -184,7 +182,7 @@ bool Sema::analyzeModules(const std::vector<std::shared_ptr<driver::Module>>& mo
         moduleScopes_[mod->id.logicalName] = std::move(scope);
     }
 
-    // 2. Link aliases between ModuleScopes
+    // Wire imported module aliases to their resolved target ModuleScopes.
     for (const auto& mod : modules) {
         auto* modScope = moduleScopes_[mod->id.logicalName].get();
         for (const auto& [alias, targetLogical] : mod->aliasToLogicalName) {
@@ -202,6 +200,16 @@ bool Sema::analyzeModules(const std::vector<std::shared_ptr<driver::Module>>& mo
     std::vector<std::string> recordAndEnumOrder;
     std::unordered_set<const Decl*> skippedDecls;
 
+    // Multi-pass ordering across modules:
+    //   Pass 1   : register traits and forward-declare types so cross-module references resolve.
+    //   Pass 1.5 : attach trait impl methods/defaults using canonical mangled target names.
+    //   Pass 1.8 : pre-evaluate scalar consts so struct/global fixed-array sizes can reference them.
+    //   Pass 2   : link base classes and reject inheritance cycles before layout.
+    //   Pass 3   : topo-sort by-value record/enum deps, reject cycles, and finalize layouts.
+    //   Pass 4   : register function signatures, consts, and globals with final types.
+    //   Pass 5   : type-check global initializers and function/method bodies per module.
+    //   Pass 6   : validate entry point (`main`) in the root module.
+    //
     // Pass 1: Register traits & forward-declare all struct/class/interface/enum types across modules
     for (const auto& mod : modules) {
         if (!mod || !mod->ast) continue;
@@ -854,7 +862,7 @@ bool Sema::analyzeModules(const std::vector<std::shared_ptr<driver::Module>>& mo
         checker_.flushMonomorphizedDecls(*entryMod->ast);
     }
 
-    // 7. Check global constant/variable initializers & function bodies for each module
+    // Pass 5: Check global constant/variable initializers and function bodies per module.
     for (const auto& mod : modules) {
         if (!mod || !mod->ast) continue;
         auto* modScope = moduleScopes_[mod->id.logicalName].get();
@@ -887,7 +895,7 @@ bool Sema::analyzeModules(const std::vector<std::shared_ptr<driver::Module>>& mo
         checker_.flushMonomorphizedDecls(*entryMod->ast);
     }
 
-    // 8. Validate main in the entry module
+    // Pass 6: Validate `main` in the entry module.
     validateMain(*entryMod->ast);
 
     return !diag_.hasErrors();
@@ -994,7 +1002,7 @@ void Sema::checkFunctionBodies(ast::Program& prog) {
         }
     }
 
-    // 2. Struct and Class member methods, constructors, and destructors
+    // Record constructors, destructors, and member methods.
     for (size_t sIdx = 0; sIdx < prog.decls.size(); ++sIdx) {
         auto& decl = prog.decls[sIdx];
         if (decl->kind == DeclKind::Struct) {

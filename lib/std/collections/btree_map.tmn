@@ -1,8 +1,5 @@
-// ============================================================================
-// std.collections.btree_map - Cache-Friendly Columnar B-Tree Map for TAMARIN
-// ============================================================================
-// B = 8 (MAX_KEYS = 15, MAX_CHILDREN = 16 per node).
-// All node storage lives in flat contiguous arrays (zero raw pointers, RAII).
+// std.collections.btree_map - Order-8 columnar flat-array B-tree map (RAII).
+// B = 8 (15 keys, 16 child indices per node), zero raw pointers; keys ordered via `<`.
 
 public struct BTreeMap<K, V> {
     K keys[];
@@ -377,7 +374,7 @@ public struct BTreeMap<K, V> {
         return found;
     }
 
-    // Iterative sorted in-order dump into outKeys (returns number written).
+    // Iterative in-order dump into outKeys using a fixed 64-frame stack; returns count written.
     int keys_sorted(K outKeys[]) const {
         if (this.length <= 0 || this.root < 0) {
             return 0;

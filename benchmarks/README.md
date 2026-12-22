@@ -148,6 +148,25 @@ python benchmarks\projects\tamarin_qoi\benchmark.py
 
 ---
 
+## Flagship Physics Engine Rewrite: `tamarin_box2d` (`benchmarks/projects/tamarin_box2d/`)
+
+Faithful zero-`unsafe` MIT **Box2D-lite** port (OBB SAT + Sutherland-Hodgman edge clipping + warm-started Sequential Impulse solver with Coulomb friction & Baumgarte bias), **16 × 10-row pyramids = 896 rigid bodies × 180 steps** (`403,648` contacts, exact parity, Windows AMD64, 5 runs after warmup, no `--fast-math`):
+
+| Implementation | Binary Size | Compile Time | Single-Threaded | Parallel (16 islands) | SLOC | `unsafe` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Tamarin (`-O3 --target-cpu native`)** | **74.5 KB** | **1,453 ms** | **130.51 ms** (130.26–141.55) | **22.06 ms** (21.30–23.70) | 668 | **0 (safe)** |
+| **Clang C++20 (`-O3 -march=native`)** | 195.5 KB | 2,486 ms | **130.34 ms** (124.49–135.37) | 22.32 ms (22.16–22.72) | 362 | manual |
+| **Safe Rust (`-C opt-level=3 -C target-cpu=native`)** | 213.5 KB | 1,545 ms | 130.57 ms (125.43–152.10) | 26.63 ms (25.78–28.50) | 382 | 0 |
+| **Upstream `erincatto/box2d-lite` (unmodified)** | 196.0 KB | 3,464 ms | 346.16 ms (335.60–371.13) | — *(1T only)* | — | manual |
+
+*Result:* **2.65× faster** (1T) / **15.69× faster** (PAR) than unmodified upstream Box2D-lite; tied with tuned C++20 (1T) and **1.2% faster** parallel; **1.21× faster** parallel than tuned safe Rust; **2.62×–2.87× smaller binary**; **fastest compile**; **0 `unsafe` blocks**.
+
+```powershell
+python benchmarks\projects\tamarin_box2d\benchmark.py
+```
+
+---
+
 ## Running the Benchmarks
 
 ```powershell

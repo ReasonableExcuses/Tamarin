@@ -1,6 +1,4 @@
-// ============================================================================
-// types.cpp - TypeContext implementation
-// ============================================================================
+// types.cpp - TypeContext interning, record/enum layout, and type property queries.
 
 #include "tamarin/sema/types.h"
 #include <unordered_map>
@@ -257,6 +255,9 @@ const Type* TypeContext::getSlab(const Type* elem, int64_t capacity) {
 
 
 
+// Compute natural AoS field offsets and alignment; polymorphic records reserve
+// an 8-byte _vptr slot at offset 0. @layout(scan) SoA lowering happens later,
+// while sema enforces restrictions on taking element addresses and region storage.
 static void computeRecordLayout(Type* t) {
     size_t currentOffset = 0;
     size_t maxAlign = 1;
@@ -372,6 +373,8 @@ std::vector<const Type*> TypeContext::getStructTypes() const {
     return getRecordTypes();
 }
 
+// Assign sequential variant tags and pack each variant payload with natural
+// alignment; record the maximum payload size/alignment for tagged-union sizing.
 static void computeEnumLayout(Type* ty, std::vector<EnumVariantType> variants) {
     size_t maxPayload = 0;
     size_t maxAlign = 1;
@@ -505,6 +508,8 @@ const Type* TypeContext::getCommonArithmeticType(const Type* lhs, const Type* rh
     return lhs->size() >= rhs->size() ? lhs : rhs;
 }
 
+// Iterative 3-color DFS (Gray = active path, Black = verified trivial) so
+// self-referential types terminate; cycles fail conservatively as non-trivial.
 bool Type::hasNonTrivialDestructor() const noexcept {
     if (isReference()) return false;
     if (isSlab()) return true;
@@ -652,6 +657,8 @@ bool Type::hasNonTrivialDestructor() const noexcept {
     }
 }
 
+// Iterative 3-color DFS over owned children (skipping _vptr); cycles fail
+// conservatively as potentially containing borrows.
 bool Type::canContainBorrow() const noexcept {
     if (isReference() || isArrayView() || isFunction()) return true;
     if (!isRecord() && !isArray() && !isEnum() && !isTuple()) return false;

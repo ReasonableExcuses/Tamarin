@@ -1,6 +1,5 @@
-// ============================================================================
-// std.net - Cross-Platform TCP/UDP Sockets for TAMARIN (Winsock2 / POSIX)
-// ============================================================================
+// std.net - Cross-platform TCP/UDP sockets (Winsock2 / POSIX).
+// Hosts are capped at 255 bytes; socket constructors return -1L on error.
 
 extern "C" {
     int tamarin_net_init();
@@ -20,6 +19,7 @@ extern "C" {
     void tamarin_net_close(long sock);
 }
 
+// Initializes Winsock on Windows (no-op on POSIX); also called lazily by bind/connect/listen.
 public int init() {
     return tamarin_net_init();
 }

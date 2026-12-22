@@ -1,6 +1,4 @@
-// ============================================================================
-// package_manager.cpp - Package Manager Operations Implementation
-// ============================================================================
+// package_manager.cpp - Troop scaffolding, build, test, and manifest operations.
 #include "troop/package_manager.h"
 #include "troop/version.h"
 #include "tamarin/target/target_triple.h"
@@ -56,6 +54,7 @@ static std::filesystem::path getSelfExeDir() {
     return std::filesystem::current_path();
 }
 
+// Search order: TAMARIN_STDLIB_DIR, exe-relative lib/, ancestor lib/ dirs, then source tree.
 static std::optional<std::filesystem::path> findBundledSdkLibDir(const std::filesystem::path& targetDir,
                                                                  const std::string& sdkName) {
     std::error_code ec;
@@ -160,6 +159,8 @@ std::optional<std::filesystem::path> PackageManager::findManifest(const std::fil
     return std::nullopt;
 }
 
+// Scaffolds raylib-game / sdl3-app against a bundled SDK path dep when available,
+// falling back to a local native/ folder with Windows lib-dirs and placeholder README.
 static void applyTemplate(Manifest& m, const std::string& templateName, const std::filesystem::path& targetDir, const std::string& name) {
     std::error_code ec;
     if (templateName == "raylib-game" || templateName == "raylib") {
@@ -379,6 +380,7 @@ bool PackageManager::initPackage(const std::filesystem::path& targetDir, bool is
     return true;
 }
 
+// Without --locked, lockfile drift is ignored and troop.lock is rewritten after a green build.
 static bool verifyLockfileConsistency(const std::filesystem::path& rootDir,
                                       const ResolutionResult& res,
                                       bool strictLocked,
@@ -426,6 +428,8 @@ static bool verifyLockfileConsistency(const std::filesystem::path& rootDir,
     return true;
 }
 
+// Collects native lib-dirs and links in leaves-first dependency order before the root package,
+// resolving relative lib-dirs against each owning package's directory.
 static void gatherLibDirsAndLinks(const Manifest& manifest,
                                   const ResolutionResult& res,
                                   const tamarin::target::TargetTriple& triple,
@@ -493,6 +497,7 @@ static void gatherLibDirsAndLinks(const Manifest& manifest,
     }
 }
 
+// Copies top-level *.dll files from resolved libDirs alongside the built executable.
 static void deployWindowsDlls(const std::vector<std::string>& libDirs,
                               const std::filesystem::path& rootDir,
                               const std::filesystem::path& destDir) {
@@ -511,6 +516,8 @@ static void deployWindowsDlls(const std::vector<std::string>& libDirs,
     }
 }
 
+// Build pipeline: resolve DAG -> verify troop.lock (--locked) -> invoke tamarin with
+// deduplicated -I/-L/-l flags -> copy Windows DLLs -> persist troop.lock on success.
 int PackageManager::buildPackage(const std::filesystem::path& manifestPath,
                                  bool isRelease,
                                  const std::string& targetTriple,
@@ -617,7 +624,7 @@ int PackageManager::buildPackage(const std::filesystem::path& manifestPath,
             deployWindowsDlls(allLibDirs, rootDir, outBinary.parent_path());
         }
 
-        // Persist troop.lock only after a valid build (unless --locked)
+        // Persist troop.lock only after a successful build (unless --locked).
         if (!locked) {
             auto lockPath = rootDir / "troop.lock";
             std::string lockErr;
@@ -719,7 +726,7 @@ int PackageManager::testPackage(const std::filesystem::path& manifestPath, bool 
         return 1;
     }
 
-    // Discover test executables recursively (*_test.tmn / test_*.tmn), passing tests/ as -I for helper modules
+    // Recursively collect test_*.{tmn,tam} / *_test.{tmn,tam}; fall back to files defining main(.
     std::vector<std::filesystem::path> testFiles;
     std::vector<std::filesystem::path> fallbackMainFiles;
     for (const auto& entry : std::filesystem::recursive_directory_iterator(testsDir, ec)) {
@@ -789,6 +796,7 @@ int PackageManager::testPackage(const std::filesystem::path& manifestPath, bool 
     int passed = 0;
     int failed = 0;
 
+    // Flatten relative test paths into bin/tests/ so nested tests cannot collide on filename.
     for (const auto& testFile : testFiles) {
         auto relTest = std::filesystem::relative(testFile, testsDir, ec);
         std::string testDisplayName = (!ec && !relTest.empty()) ? relTest.generic_string() : testFile.stem().string();
@@ -954,6 +962,7 @@ static void printTreeRecursive(const std::string& pkgName,
     if (it == packages.end()) return;
 
     const auto& dep = it->second;
+    // Collapse repeated diamond dependencies with "(*)" after their first expansion.
     bool alreadyExpanded = (globallyExpanded.count(pkgName) > 0);
     std::cout << prefix << (isLast ? "\\-- " : "|-- ")
               << dep.name << " v" << dep.version.toString();

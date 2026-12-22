@@ -1,6 +1,4 @@
-// ============================================================================
-// ast_printer.cpp - Debug printer for the Tamarin AST
-// ============================================================================
+// ast_printer.cpp - Debug printer for the Tamarin AST.
 
 #include "tamarin/ast/ast_printer.h"
 #include <iostream>

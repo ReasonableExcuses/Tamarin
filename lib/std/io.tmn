@@ -1,6 +1,4 @@
-// ============================================================================
-// std.io - Standard I/O, Console, and File Operations for TAMARIN
-// ============================================================================
+// std.io - Console I/O and builtin file helpers.
 
 public void print(const char msg[]) {
     __builtin_print(msg);
@@ -79,6 +77,7 @@ public void println_hex(u64 val) {
     __builtin_println();
 }
 
+// Prints val with `decimals` fractional digits (clamped to [0, 12]).
 public void print_f64(double val, int decimals) {
     if (val != val) {
         __builtin_print("NaN");
@@ -113,6 +112,7 @@ public void println_f64(double val, int decimals) {
     __builtin_println();
 }
 
+// Prints bytes from buf up to the first NUL byte (or end of slice).
 public void print_cstr(const char buf[]) {
     int n = (int)len(buf);
     int i = 0;

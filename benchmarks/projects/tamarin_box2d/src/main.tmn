@@ -1,0 +1,771 @@
+// tamarin_box2d: Box2D-lite rigid-body 2D physics (OBB SAT, Sutherland-Hodgman
+// edge clipping, warm-started Sequential Impulse solver with Coulomb friction).
+import std.io as io;
+import std.env as env;
+import std.time as tm;
+import std.math as math;
+
+const int NUM_ISLANDS = 16;
+const int PYRAMID_ROWS = 10;
+const int MAX_BODIES = 56;       // 1 static ground + 55 dynamic boxes
+const int MAX_ARBITERS = 512;
+const int HASH_SIZE = 1024;
+const int HASH_MASK = 1023;
+const int SOLVER_ITERS = 10;
+const int NUM_STEPS = 180;
+
+const float DT = 0.016666667f;
+const float INV_DT = 60.0f;
+const float GRAVITY_Y = -10.0f;
+const float ALLOWED_PEN = 0.01f;
+const float BIAS_FACTOR = 0.2f;
+const float REL_TOL = 0.95f;
+const float ABS_TOL = 0.01f;
+
+struct Vec2 {
+    float x;
+    float y;
+};
+
+struct Contact {
+    float px;
+    float py;
+    float nx;
+    float ny;
+    float r1x;
+    float r1y;
+    float r2x;
+    float r2y;
+    float sep;
+    float pn;
+    float pt;
+    float massNormal;
+    float massTangent;
+    float bias;
+    int featureKey;
+};
+
+struct ClipVertex {
+    float vx;
+    float vy;
+    int edge1;
+    int edge2;
+};
+
+struct Arbiter {
+    int b1;
+    int b2;
+    int key;
+    int numContacts;
+    float friction;
+    Contact c0;
+    Contact c1;
+};
+
+struct Body {
+    float px;
+    float py;
+    float rot;
+    float vx;
+    float vy;
+    float omega;
+    float fx;
+    float fy;
+    float torque;
+    float wx;
+    float wy;
+    float friction;
+    float mass;
+    float invMass;
+    float inertia;
+    float invI;
+};
+
+@inline
+static float absf(float x) {
+    if (x < 0.0f) { return -x; }
+    return x;
+}
+
+@inline
+static float minf(float a, float b) {
+    if (a < b) { return a; }
+    return b;
+}
+
+@inline
+static float maxf(float a, float b) {
+    if (a > b) { return a; }
+    return b;
+}
+
+@inline
+static float clampf(float a, float lo, float hi) {
+    return maxf(lo, minf(a, hi));
+}
+
+@inline
+static float dot2(float ax, float ay, float bx, float by) {
+    return ax * bx + ay * by;
+}
+
+@inline
+static float cross_vv(float ax, float ay, float bx, float by) {
+    return ax * by - ay * bx;
+}
+
+@inline
+static float signf(float x) {
+    if (x < 0.0f) { return -1.0f; }
+    return 1.0f;
+}
+
+@inline
+static int pack_edges(int in1, int out1, int in2, int out2) {
+    return (in1 & 255) | ((out1 & 255) << 8) | ((in2 & 255) << 16) | ((out2 & 255) << 24);
+}
+
+@inline
+static int flip_edges(int key) {
+    int in1 = key & 255;
+    int out1 = (key >> 8) & 255;
+    int in2 = (key >> 16) & 255;
+    int out2 = (key >> 24) & 255;
+    return pack_edges(in2, out2, in1, out1);
+}
+
+static int clip_segment_to_line(
+    ClipVertex vOut[],
+    ClipVertex vIn[],
+    float nx, float ny,
+    float offset,
+    int clipEdge
+) {
+    int numOut = 0;
+    float d0 = nx * vIn[0].vx + ny * vIn[0].vy - offset;
+    float d1 = nx * vIn[1].vx + ny * vIn[1].vy - offset;
+
+    if (d0 <= 0.0f) {
+        vOut[numOut] = vIn[0];
+        numOut = numOut + 1;
+    }
+    if (d1 <= 0.0f) {
+        vOut[numOut] = vIn[1];
+        numOut = numOut + 1;
+    }
+
+    if (d0 * d1 < 0.0f && numOut < 2) {
+        float interp = d0 / (d0 - d1);
+        ClipVertex cv;
+        cv.vx = vIn[0].vx + interp * (vIn[1].vx - vIn[0].vx);
+        cv.vy = vIn[0].vy + interp * (vIn[1].vy - vIn[0].vy);
+        if (d0 > 0.0f) {
+            cv.edge1 = clipEdge;
+            cv.edge2 = vIn[0].edge2;
+        } else {
+            cv.edge1 = vIn[1].edge1;
+            cv.edge2 = clipEdge;
+        }
+        vOut[numOut] = cv;
+        numOut = numOut + 1;
+    }
+    return numOut;
+}
+
+static void compute_incident_edge(
+    ClipVertex c[],
+    float hx, float hy,
+    float px, float py,
+    float r11, float r12, float r21, float r22,
+    float nx, float ny
+) {
+    // Transform normal into body-local frame (R^T * n) and pick incident face.
+    float lnx = -(r11 * nx + r21 * ny);
+    float lny = -(r12 * nx + r22 * ny);
+    float anx = absf(lnx);
+    float any = absf(lny);
+
+    ClipVertex c0;
+    ClipVertex c1;
+
+    if (anx > any) {
+        if (signf(lnx) > 0.0f) {
+            c0.vx = hx; c0.vy = -hy; c0.edge1 = 0; c0.edge2 = 3;
+            c1.vx = hx; c1.vy =  hy; c1.edge1 = 3; c1.edge2 = 2;
+        } else {
+            c0.vx = -hx; c0.vy =  hy; c0.edge1 = 2; c0.edge2 = 1;
+            c1.vx = -hx; c1.vy = -hy; c1.edge1 = 1; c1.edge2 = 0;
+        }
+    } else {
+        if (signf(lny) > 0.0f) {
+            c0.vx =  hx; c0.vy = hy; c0.edge1 = 3; c0.edge2 = 2;
+            c1.vx = -hx; c1.vy = hy; c1.edge1 = 2; c1.edge2 = 1;
+        } else {
+            c0.vx = -hx; c0.vy = -hy; c0.edge1 = 1; c0.edge2 = 0;
+            c1.vx =  hx; c1.vy = -hy; c1.edge1 = 0; c1.edge2 = 3;
+        }
+    }
+
+    float wx0 = px + r11 * c0.vx + r12 * c0.vy;
+    float wy0 = py + r21 * c0.vx + r22 * c0.vy;
+    float wx1 = px + r11 * c1.vx + r12 * c1.vy;
+    float wy1 = py + r21 * c1.vx + r22 * c1.vy;
+
+    c0.vx = wx0; c0.vy = wy0;
+    c1.vx = wx1; c1.vy = wy1;
+    c[0] = c0;
+    c[1] = c1;
+}
+
+static int collide_boxes(
+    const Body& bA,
+    const Body& bB,
+    float cA, float sA,
+    float cB, float sB,
+    float mu,
+    int b1Idx,
+    int b2Idx,
+    int key,
+    Arbiter& outArb
+) {
+    float hAx = 0.5f * bA.wx;
+    float hAy = 0.5f * bA.wy;
+    float hBx = 0.5f * bB.wx;
+    float hBy = 0.5f * bB.wy;
+
+    // Rotation matrices R = [[c, -s], [s, c]] and relative offsets in each frame.
+    float a11 = cA; float a12 = -sA; float a21 = sA; float a22 = cA;
+    float b11 = cB; float b12 = -sB; float b21 = sB; float b22 = cB;
+
+    float dpx = bB.px - bA.px;
+    float dpy = bB.py - bA.py;
+
+    // Relative position in A and B frames (R^T * dp).
+    float dAx = a11 * dpx + a21 * dpy;
+    float dAy = a12 * dpx + a22 * dpy;
+    float dBx = b11 * dpx + b21 * dpy;
+    float dBy = b12 * dpx + b22 * dpy;
+
+    // Relative orientation C = R_A^T * R_B.
+    float c11 = a11 * b11 + a21 * b21;
+    float c12 = a11 * b12 + a21 * b22;
+    float c21 = a12 * b11 + a22 * b21;
+    float c22 = a12 * b12 + a22 * b22;
+
+    float ac11 = absf(c11); float ac12 = absf(c12);
+    float ac21 = absf(c21); float ac22 = absf(c22);
+
+    float fAx = absf(dAx) - hAx - (ac11 * hBx + ac12 * hBy);
+    float fAy = absf(dAy) - hAy - (ac21 * hBx + ac22 * hBy);
+    if (fAx > 0.0f || fAy > 0.0f) { return 0; }
+
+    float fBx = absf(dBx) - hBx - (ac11 * hAx + ac21 * hAy);
+    float fBy = absf(dBy) - hBy - (ac12 * hAx + ac22 * hAy);
+    if (fBx > 0.0f || fBy > 0.0f) { return 0; }
+
+    // Pick least-penetrating axis (0=A_X, 1=A_Y, 2=B_X, 3=B_Y) with hysteresis.
+    int axis = 0;
+    float separation = fAx;
+    float nx = (dAx > 0.0f) ? a11 : -a11;
+    float ny = (dAx > 0.0f) ? a21 : -a21;
+
+    if (fAy > REL_TOL * separation + ABS_TOL * hAy) {
+        axis = 1;
+        separation = fAy;
+        nx = (dAy > 0.0f) ? a12 : -a12;
+        ny = (dAy > 0.0f) ? a22 : -a22;
+    }
+    if (fBx > REL_TOL * separation + ABS_TOL * hBx) {
+        axis = 2;
+        separation = fBx;
+        nx = (dBx > 0.0f) ? b11 : -b11;
+        ny = (dBx > 0.0f) ? b21 : -b21;
+    }
+    if (fBy > REL_TOL * separation + ABS_TOL * hBy) {
+        axis = 3;
+        separation = fBy;
+        nx = (dBy > 0.0f) ? b12 : -b12;
+        ny = (dBy > 0.0f) ? b22 : -b22;
+    }
+
+    float fnx = 0.0f; float fny = 0.0f;
+    float snx = 0.0f; float sny = 0.0f;
+    float front = 0.0f;
+    float negSide = 0.0f;
+    float posSide = 0.0f;
+    int negEdge = 0;
+    int posEdge = 0;
+    bool flip = false;
+    ClipVertex incident[2];
+
+    if (axis == 0) {
+        fnx = nx; fny = ny;
+        front = dot2(bA.px, bA.py, fnx, fny) + hAx;
+        snx = a12; sny = a22;
+        float side = dot2(bA.px, bA.py, snx, sny);
+        negSide = -side + hAy;
+        posSide =  side + hAy;
+        negEdge = 3; posEdge = 1;
+        compute_incident_edge(incident, hBx, hBy, bB.px, bB.py, b11, b12, b21, b22, fnx, fny);
+    } else if (axis == 1) {
+        fnx = nx; fny = ny;
+        front = dot2(bA.px, bA.py, fnx, fny) + hAy;
+        snx = a11; sny = a21;
+        float side = dot2(bA.px, bA.py, snx, sny);
+        negSide = -side + hAx;
+        posSide =  side + hAx;
+        negEdge = 2; posEdge = 4;
+        compute_incident_edge(incident, hBx, hBy, bB.px, bB.py, b11, b12, b21, b22, fnx, fny);
+    } else if (axis == 2) {
+        flip = true;
+        fnx = -nx; fny = -ny;
+        front = dot2(bB.px, bB.py, fnx, fny) + hBx;
+        snx = b12; sny = b22;
+        float side = dot2(bB.px, bB.py, snx, sny);
+        negSide = -side + hBy;
+        posSide =  side + hBy;
+        negEdge = 3; posEdge = 1;
+        compute_incident_edge(incident, hAx, hAy, bA.px, bA.py, a11, a12, a21, a22, fnx, fny);
+    } else {
+        flip = true;
+        fnx = -nx; fny = -ny;
+        front = dot2(bB.px, bB.py, fnx, fny) + hBy;
+        snx = b11; sny = b21;
+        float side = dot2(bB.px, bB.py, snx, sny);
+        negSide = -side + hBx;
+        posSide =  side + hBx;
+        negEdge = 2; posEdge = 4;
+        compute_incident_edge(incident, hAx, hAy, bA.px, bA.py, a11, a12, a21, a22, fnx, fny);
+    }
+
+    ClipVertex clip1[2];
+    int np = clip_segment_to_line(clip1, incident, -snx, -sny, negSide, negEdge);
+    if (np < 2) { return 0; }
+
+    ClipVertex clip2[2];
+    np = clip_segment_to_line(clip2, clip1, snx, sny, posSide, posEdge);
+    if (np < 2) { return 0; }
+
+    int numContacts = 0;
+    outArb.b1 = b1Idx;
+    outArb.b2 = b2Idx;
+    outArb.key = key;
+    outArb.friction = mu;
+
+    for (int i = 0; i < 2; ++i) {
+        float sep = dot2(fnx, fny, clip2[i].vx, clip2[i].vy) - front;
+        if (sep <= 0.0f) {
+            Contact c;
+            c.sep = sep;
+            c.nx = nx;
+            c.ny = ny;
+            c.px = clip2[i].vx - sep * fnx;
+            c.py = clip2[i].vy - sep * fny;
+            c.r1x = 0.0f; c.r1y = 0.0f;
+            c.r2x = 0.0f; c.r2y = 0.0f;
+            c.pn = 0.0f; c.pt = 0.0f;
+            c.massNormal = 0.0f; c.massTangent = 0.0f; c.bias = 0.0f;
+            int fk = pack_edges(clip2[i].edge1, clip2[i].edge2, 0, 0);
+            if (flip) {
+                fk = flip_edges(fk);
+            }
+            c.featureKey = fk;
+            if (numContacts == 0) {
+                outArb.c0 = c;
+            } else {
+                outArb.c1 = c;
+            }
+            numContacts = numContacts + 1;
+        }
+    }
+    outArb.numContacts = numContacts;
+    return numContacts;
+}
+
+@inline
+static int hash_pair(int key) {
+    u32 h = (u32)key * 2654435761u32;
+    return (int)((h ^ (h >> 16u32)) & (u32)HASH_MASK);
+}
+
+static void init_island(Body bodies[], int baseOff) {
+    Body g;
+    g.px = 0.0f; g.py = -10.0f; g.rot = 0.0f;
+    g.vx = 0.0f; g.vy = 0.0f; g.omega = 0.0f;
+    g.fx = 0.0f; g.fy = 0.0f; g.torque = 0.0f;
+    g.wx = 100.0f; g.wy = 20.0f;
+    g.friction = 0.2f;
+    g.mass = 0.0f; g.invMass = 0.0f;
+    g.inertia = 0.0f; g.invI = 0.0f;
+    __builtin_set_unchecked<Body>(bodies, baseOff, g);
+
+    // 10-row pyramid (55 dynamic boxes).
+    int idx = 1;
+    float x0 = -5.0f;
+    float y0 = 0.75f;
+    for (int i = 0; i < PYRAMID_ROWS; ++i) {
+        float y = y0;
+        float x = x0;
+        for (int j = i; j < PYRAMID_ROWS; ++j) {
+            Body b;
+            b.px = x; b.py = y; b.rot = 0.0f;
+            b.vx = 0.0f; b.vy = 0.0f; b.omega = 0.0f;
+            b.fx = 0.0f; b.fy = 0.0f; b.torque = 0.0f;
+            b.wx = 1.0f; b.wy = 1.0f;
+            b.friction = 0.2f;
+            b.mass = 1.0f; b.invMass = 1.0f;
+            float iner = (1.0f * (1.0f + 1.0f)) / 12.0f;
+            b.inertia = iner; b.invI = 1.0f / iner;
+            __builtin_set_unchecked<Body>(bodies, baseOff + idx, b);
+            idx = idx + 1;
+            y = y + 0.0f;
+            x = x + 1.125f;
+        }
+        x0 = x0 + 0.5625f;
+        y0 = y0 + 2.0f;
+    }
+}
+
+@inline
+static void warm_start_contact(Contact& c, const Arbiter& prev) {
+    if (prev.numContacts >= 1 && prev.c0.featureKey == c.featureKey) {
+        c.pn = prev.c0.pn;
+        c.pt = prev.c0.pt;
+    } else if (prev.numContacts >= 2 && prev.c1.featureKey == c.featureKey) {
+        c.pn = prev.c1.pn;
+        c.pt = prev.c1.pt;
+    }
+}
+
+@inline
+static void pre_step_contact(Contact& c, Body& b1, Body& b2, float invDt) {
+    float r1x = c.px - b1.px;
+    float r1y = c.py - b1.py;
+    float r2x = c.px - b2.px;
+    float r2y = c.py - b2.py;
+    c.r1x = r1x; c.r1y = r1y;
+    c.r2x = r2x; c.r2y = r2y;
+
+    float rn1 = dot2(r1x, r1y, c.nx, c.ny);
+    float rn2 = dot2(r2x, r2y, c.nx, c.ny);
+    float kNormal = b1.invMass + b2.invMass;
+    kNormal = kNormal + b1.invI * (dot2(r1x, r1y, r1x, r1y) - rn1 * rn1);
+    kNormal = kNormal + b2.invI * (dot2(r2x, r2y, r2x, r2y) - rn2 * rn2);
+    c.massNormal = 1.0f / kNormal;
+
+    // Tangent t = cross(normal, 1) = (ny, -nx).
+    float tx = c.ny;
+    float ty = -c.nx;
+    float rt1 = dot2(r1x, r1y, tx, ty);
+    float rt2 = dot2(r2x, r2y, tx, ty);
+    float kTangent = b1.invMass + b2.invMass;
+    kTangent = kTangent + b1.invI * (dot2(r1x, r1y, r1x, r1y) - rt1 * rt1);
+    kTangent = kTangent + b2.invI * (dot2(r2x, r2y, r2x, r2y) - rt2 * rt2);
+    c.massTangent = 1.0f / kTangent;
+
+    c.bias = -BIAS_FACTOR * invDt * minf(0.0f, c.sep + ALLOWED_PEN);
+
+    float Px = c.pn * c.nx + c.pt * tx;
+    float Py = c.pn * c.ny + c.pt * ty;
+
+    b1.vx = b1.vx - b1.invMass * Px;
+    b1.vy = b1.vy - b1.invMass * Py;
+    b1.omega = b1.omega - b1.invI * cross_vv(r1x, r1y, Px, Py);
+
+    b2.vx = b2.vx + b2.invMass * Px;
+    b2.vy = b2.vy + b2.invMass * Py;
+    b2.omega = b2.omega + b2.invI * cross_vv(r2x, r2y, Px, Py);
+}
+
+@inline
+static void solve_contact(Contact& c, Body& b1, Body& b2, float friction) {
+    float r1x = c.r1x; float r1y = c.r1y;
+    float r2x = c.r2x; float r2y = c.r2y;
+
+    // Relative contact velocity: dv = v2 + omega2 x r2 - v1 - omega1 x r1.
+    float dvx = b2.vx - b2.omega * r2y - b1.vx + b1.omega * r1y;
+    float dvy = b2.vy + b2.omega * r2x - b1.vy - b1.omega * r1x;
+
+    float vn = dot2(dvx, dvy, c.nx, c.ny);
+    float dPn = c.massNormal * (-vn + c.bias);
+
+    float pn0 = c.pn;
+    c.pn = maxf(pn0 + dPn, 0.0f);
+    dPn = c.pn - pn0;
+
+    float Pnx = dPn * c.nx;
+    float Pny = dPn * c.ny;
+
+    b1.vx = b1.vx - b1.invMass * Pnx;
+    b1.vy = b1.vy - b1.invMass * Pny;
+    b1.omega = b1.omega - b1.invI * cross_vv(r1x, r1y, Pnx, Pny);
+
+    b2.vx = b2.vx + b2.invMass * Pnx;
+    b2.vy = b2.vy + b2.invMass * Pny;
+    b2.omega = b2.omega + b2.invI * cross_vv(r2x, r2y, Pnx, Pny);
+
+    dvx = b2.vx - b2.omega * r2y - b1.vx + b1.omega * r1y;
+    dvy = b2.vy + b2.omega * r2x - b1.vy - b1.omega * r1x;
+
+    float tx = c.ny;
+    float ty = -c.nx;
+    float vt = dot2(dvx, dvy, tx, ty);
+    float dPt = c.massTangent * (-vt);
+
+    float maxPt = friction * c.pn;
+    float oldPt = c.pt;
+    c.pt = clampf(oldPt + dPt, -maxPt, maxPt);
+    dPt = c.pt - oldPt;
+
+    float Ptx = dPt * tx;
+    float Pty = dPt * ty;
+
+    b1.vx = b1.vx - b1.invMass * Ptx;
+    b1.vy = b1.vy - b1.invMass * Pty;
+    b1.omega = b1.omega - b1.invI * cross_vv(r1x, r1y, Ptx, Pty);
+
+    b2.vx = b2.vx + b2.invMass * Ptx;
+    b2.vy = b2.vy + b2.invMass * Pty;
+    b2.omega = b2.omega + b2.invI * cross_vv(r2x, r2y, Ptx, Pty);
+}
+
+static Arbiter make_empty_arbiter() {
+    Contact z;
+    z.px = 0.0f; z.py = 0.0f; z.nx = 0.0f; z.ny = 0.0f;
+    z.r1x = 0.0f; z.r1y = 0.0f; z.r2x = 0.0f; z.r2y = 0.0f;
+    z.sep = 0.0f; z.pn = 0.0f; z.pt = 0.0f;
+    z.massNormal = 0.0f; z.massTangent = 0.0f; z.bias = 0.0f;
+    z.featureKey = 0;
+    Arbiter a;
+    a.b1 = 0; a.b2 = 0; a.key = 0; a.numContacts = 0; a.friction = 0.0f;
+    a.c0 = z; a.c1 = z;
+    return a;
+}
+
+static long step_island(
+    int isl,
+    Body allBodies[],
+    Arbiter prevArbs[],
+    int prevHash[],
+    Arbiter curArbs[],
+    int curHash[],
+    int prevCount[]
+) {
+    int bBase = isl * MAX_BODIES;
+    int aBase = isl * MAX_ARBITERS;
+    int hBase = isl * HASH_SIZE;
+
+    // Clear current frame arbiter hash table.
+    for (int i = 0; i < HASH_SIZE; ++i) {
+        __builtin_set_unchecked<int>(curHash, hBase + i, -1);
+    }
+
+    // Precompute body rotations once per step.
+    float cosR[56];
+    float sinR[56];
+    for (int i = 0; i < MAX_BODIES; ++i) {
+        Body b = __builtin_get_unchecked<Body>(allBodies, bBase + i);
+        cosR[i] = (float)math::cos((double)b.rot);
+        sinR[i] = (float)math::sin((double)b.rot);
+    }
+
+    // Broadphase, narrowphase OBB SAT clipping, and warm-start arbiter lookup.
+    int curCount = 0;
+    long contactSum = 0L;
+    for (int i = 0; i < MAX_BODIES; ++i) {
+        Body bi = __builtin_get_unchecked<Body>(allBodies, bBase + i);
+        float cA = cosR[i];
+        float sA = sinR[i];
+        for (int j = i + 1; j < MAX_BODIES; ++j) {
+            Body bj = __builtin_get_unchecked<Body>(allBodies, bBase + j);
+            if (bi.invMass == 0.0f && bj.invMass == 0.0f) { continue; }
+            // Bounding-radius broadphase reject using diagonal half-extents.
+            float radA = 0.72f * maxf(bi.wx, bi.wy);
+            float radB = 0.72f * maxf(bj.wx, bj.wy);
+            float minDist = radA + radB;
+            if (absf(bj.px - bi.px) > minDist || absf(bj.py - bi.py) > minDist) { continue; }
+
+            if (curCount >= MAX_ARBITERS) { continue; }
+            int key = (i << 16) | j;
+            float mu = (float)math::sqrt((double)(bi.friction * bj.friction));
+            Arbiter arb = make_empty_arbiter();
+            int nc = collide_boxes(bi, bj, cA, sA, cosR[j], sinR[j], mu, i, j, key, arb);
+            if (nc > 0) {
+                // Match feature key against previous frame arbiter for warm starting.
+                int slot = hash_pair(key);
+                int prevIdx = -1;
+                for (int probe = 0; probe < 16; ++probe) {
+                    int entry = __builtin_get_unchecked<int>(prevHash, hBase + ((slot + probe) & HASH_MASK));
+                    if (entry < 0) { break; }
+                    Arbiter pa = __builtin_get_unchecked<Arbiter>(prevArbs, aBase + entry);
+                    if (pa.key == key) {
+                        prevIdx = entry;
+                        break;
+                    }
+                }
+                if (prevIdx >= 0) {
+                    Arbiter pa = __builtin_get_unchecked<Arbiter>(prevArbs, aBase + prevIdx);
+                    warm_start_contact(arb.c0, pa);
+                    if (arb.numContacts >= 2) {
+                        warm_start_contact(arb.c1, pa);
+                    }
+                }
+                for (int probe = 0; probe < 32; ++probe) {
+                for (int probe = 0; probe < 32; ++probe) {
+                    int hs = hBase + ((slot + probe) & HASH_MASK);
+                    if (__builtin_get_unchecked<int>(curHash, hs) < 0) {
+                        __builtin_set_unchecked<int>(curHash, hs, curCount);
+                        break;
+                    }
+                }
+                __builtin_set_unchecked<Arbiter>(curArbs, aBase + curCount, arb);
+                curCount = curCount + 1;
+                contactSum = contactSum + (long)nc;
+            }
+        }
+    }
+
+    // Integrate forces.
+    for (int i = 0; i < MAX_BODIES; ++i) {
+        Body b = __builtin_get_unchecked<Body>(allBodies, bBase + i);
+        if (b.invMass > 0.0f) {
+            b.vx = b.vx + DT * (b.fx * b.invMass);
+            b.vy = b.vy + DT * (GRAVITY_Y + b.fy * b.invMass);
+            b.omega = b.omega + DT * (b.torque * b.invI);
+            __builtin_set_unchecked<Body>(allBodies, bBase + i, b);
+        }
+    }
+
+    // Pre-step arbiters: effective masses, Baumgarte bias, and warm-start impulses.
+    for (int k = 0; k < curCount; ++k) {
+        Arbiter& arb = curArbs[aBase + k];
+        Body& b1 = allBodies[bBase + arb.b1];
+        Body& b2 = allBodies[bBase + arb.b2];
+        pre_step_contact(arb.c0, b1, b2, INV_DT);
+        if (arb.numContacts >= 2) {
+            pre_step_contact(arb.c1, b1, b2, INV_DT);
+        }
+    }
+
+    // Sequential Impulse velocity solver.
+    for (int it = 0; it < SOLVER_ITERS; ++it) {
+        for (int k = 0; k < curCount; ++k) {
+            Arbiter& arb = curArbs[aBase + k];
+            Body& b1 = allBodies[bBase + arb.b1];
+            Body& b2 = allBodies[bBase + arb.b2];
+            solve_contact(arb.c0, b1, b2, arb.friction);
+            if (arb.numContacts >= 2) {
+                solve_contact(arb.c1, b1, b2, arb.friction);
+            }
+        }
+    }
+
+    // Integrate velocities and clear accumulated forces.
+    for (int i = 0; i < MAX_BODIES; ++i) {
+        Body b = __builtin_get_unchecked<Body>(allBodies, bBase + i);
+        if (b.invMass > 0.0f) {
+            b.px = b.px + DT * b.vx;
+            b.py = b.py + DT * b.vy;
+            b.rot = b.rot + DT * b.omega;
+            b.fx = 0.0f; b.fy = 0.0f; b.torque = 0.0f;
+            __builtin_set_unchecked<Body>(allBodies, bBase + i, b);
+        }
+    }
+
+    // Carry current arbiters and hash table forward for next step's warm start.
+    for (int i = 0; i < HASH_SIZE; ++i) {
+        __builtin_set_unchecked<int>(prevHash, hBase + i, __builtin_get_unchecked<int>(curHash, hBase + i));
+    }
+    for (int k = 0; k < curCount; ++k) {
+        __builtin_set_unchecked<Arbiter>(prevArbs, aBase + k, __builtin_get_unchecked<Arbiter>(curArbs, aBase + k));
+    }
+    __builtin_set_unchecked<int>(prevCount, isl, curCount);
+    return contactSum;
+}
+
+int main() {
+    bool useParallel = false;
+    if (env::argc() >= 2) {
+        u8 argBuf[64];
+        int alen = env::arg(1, argBuf);
+        if (alen == 10 && argBuf[0] == 45u8 && argBuf[1] == 45u8 && argBuf[2] == 112u8) { // "--parallel" prefix
+            useParallel = true;
+        }
+    }
+
+    Body allBodies[] = __builtin_alloc<Body>(NUM_ISLANDS * MAX_BODIES);
+    Arbiter prevArbs[] = __builtin_alloc<Arbiter>(NUM_ISLANDS * MAX_ARBITERS);
+    Arbiter curArbs[] = __builtin_alloc<Arbiter>(NUM_ISLANDS * MAX_ARBITERS);
+    int prevHash[] = __builtin_alloc<int>(NUM_ISLANDS * HASH_SIZE);
+    int curHash[] = __builtin_alloc<int>(NUM_ISLANDS * HASH_SIZE);
+    int prevCount[] = __builtin_alloc<int>(NUM_ISLANDS);
+    long islContacts[] = __builtin_alloc<long>(NUM_ISLANDS);
+
+    for (int isl = 0; isl < NUM_ISLANDS; ++isl) {
+        init_island(allBodies, isl * MAX_BODIES);
+        __builtin_set_unchecked<int>(prevCount, isl, 0);
+        __builtin_set_unchecked<long>(islContacts, isl, 0L);
+        int hBase = isl * HASH_SIZE;
+        for (int i = 0; i < HASH_SIZE; ++i) {
+            __builtin_set_unchecked<int>(prevHash, hBase + i, -1);
+            __builtin_set_unchecked<int>(curHash, hBase + i, -1);
+        }
+    }
+
+    long t0 = tm::now_ns();
+    if (useParallel) {
+        for (int s = 0; s < NUM_STEPS; ++s) {
+            parallel for (int isl = 0; isl < NUM_ISLANDS; ++isl) {
+                long nc = step_island(isl, allBodies, prevArbs, prevHash, curArbs, curHash, prevCount);
+                islContacts[isl] = islContacts[isl] + nc;
+            }
+        }
+    } else {
+        for (int s = 0; s < NUM_STEPS; ++s) {
+            for (int isl = 0; isl < NUM_ISLANDS; ++isl) {
+                long nc = step_island(isl, allBodies, prevArbs, prevHash, curArbs, curHash, prevCount);
+                __builtin_set_unchecked<long>(islContacts, isl, __builtin_get_unchecked<long>(islContacts, isl) + nc);
+            }
+        }
+    }
+    long t1 = tm::now_ns();
+    double elapsedMs = (double)(t1 - t0) / 1000000.0;
+
+    long totalContacts = 0L;
+    double sumX = 0.0;
+    double sumY = 0.0;
+    double sumRot = 0.0;
+    for (int isl = 0; isl < NUM_ISLANDS; ++isl) {
+        totalContacts = totalContacts + __builtin_get_unchecked<long>(islContacts, isl);
+        int bBase = isl * MAX_BODIES;
+        for (int i = 0; i < MAX_BODIES; ++i) {
+            Body b = __builtin_get_unchecked<Body>(allBodies, bBase + i);
+            sumX = sumX + (double)b.px;
+            sumY = sumY + (double)b.py;
+            sumRot = sumRot + (double)b.rot;
+        }
+    }
+
+    if (useParallel) {
+        io::print("mode=parallel ");
+    } else {
+        io::print("mode=single ");
+    }
+    io::print("bodies="); io::printInt(NUM_ISLANDS * MAX_BODIES);
+    io::print(" steps="); io::printInt(NUM_STEPS);
+    io::print(" contacts="); io::print_i64(totalContacts);
+    io::print(" sum_x="); io::print_f64(sumX, 3);
+    io::print(" sum_y="); io::print_f64(sumY, 3);
+    io::print(" sum_rot="); io::print_f64(sumRot, 3);
+    io::print(" ms="); io::print_f64(elapsedMs, 2);
+    io::printNewline();
+
+    __builtin_free(allBodies);
+    __builtin_free(prevArbs);
+    __builtin_free(curArbs);
+    __builtin_free(prevHash);
+    __builtin_free(curHash);
+    __builtin_free(prevCount);
+    __builtin_free(islContacts);
+    return 0;
+}

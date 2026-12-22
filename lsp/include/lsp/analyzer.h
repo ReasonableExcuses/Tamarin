@@ -1,6 +1,4 @@
-// ============================================================================
-// analyzer.h - Tamarin LSP Document Analyzer & Diagnostic Engine
-// ============================================================================
+// Document analysis and diagnostic conversion coordinator for tamarin-lsp.
 #pragma once
 
 #include "lsp/protocol.h"
@@ -18,7 +16,7 @@
 
 namespace tamarin::lsp {
 
-/// Result of parsing and analyzing an in-memory document.
+/// Parsed AST, semantic state, imported modules, and diagnostics for one document version.
 struct AnalysisResult {
     int documentVersion = 0;
     ast::Program program;
@@ -28,27 +26,25 @@ struct AnalysisResult {
     std::vector<Diagnostic> diagnostics;
 };
 
-/// High-level analysis coordinator that runs Lexer -> Parser -> Sema
-/// and converts compiler diagnostics to LSP squiggles.
+/// Runs Lexer -> Parser -> Sema and caches versioned results for LSP queries.
 class DocumentAnalyzer {
 public:
     DocumentAnalyzer() = default;
 
-    /// Parse and type-check a document snapshot (with optional VFS overlay for multi-file imports),
-    /// returning extracted diagnostics for the target document.
+    /// Parses and type-checks `doc`, preferring open buffers from `vfs` over disk for imports.
     AnalysisResult analyze(const VfsDocument& doc, const Vfs* vfs = nullptr);
 
-    /// Store the latest analysis result in the cache.
+    /// Inserts or replaces the cached snapshot for `uri` (normalized).
     void updateCache(const std::string& uri, AnalysisResult result);
 
-    /// Query cached analysis result for hover/definition/references.
-    /// If expectedVersion >= 0, returns nullptr if cached version does not match.
+    /// Returns an immutable snapshot for `uri`, or nullptr if missing or version mismatches
+    /// when `expectedVersion >= 0`.
     std::shared_ptr<AnalysisResult> getCached(const std::string& uri, int expectedVersion = -1) const;
 
-    /// Evict cached analysis result on document close.
+    /// Removes the cached snapshot for `uri`, typically on `didClose`.
     void evictCache(const std::string& uri);
 
-    /// Clear all cached results.
+    /// Removes all cached analysis snapshots.
     void clear();
 
 private:

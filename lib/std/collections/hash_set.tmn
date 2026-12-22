@@ -1,11 +1,6 @@
-// ============================================================================
-// std.collections.hash_set - Swiss Table Flat Hash Set for TAMARIN
-// ============================================================================
-
-// Control byte invariants (u8):
-//   EMPTY   = 128 (0x80)
-//   DELETED = 254 (0xFE)
-//   FULL    = 0..127 (7-bit hash fingerprint hTag)
+// std.collections.hash_set - Swiss Table flat hash set (RAII).
+// Control tags: EMPTY = 128 (0x80), DELETED = 254 (0xFE), FULL = 0..127 (7-bit hTag);
+// 16-byte mirrored tail enables wrap-free 16-slot group probing.
 
 public struct HashSet<T> {
     char ctrl[];
@@ -188,6 +183,7 @@ public struct HashSet<T> {
         if (this.find_index(key, h) >= 0) {
             return false;
         }
+        // Rehash in-place to clear tombstones when live count <= 43.75%; otherwise double.
         if (this.growth_left <= 0) {
             if (this.count <= (this.capacity / 16) * 7 || this.capacity >= 1073741824) {
                 this.rehash(this.capacity);

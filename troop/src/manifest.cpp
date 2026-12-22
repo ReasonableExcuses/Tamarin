@@ -1,6 +1,4 @@
-// ============================================================================
-// manifest.cpp - troop.toml Manifest Parser & Serializer Implementation
-// ============================================================================
+// manifest.cpp - troop.toml TOML subset parser and serializer.
 #include "troop/manifest.h"
 
 #include <algorithm>
@@ -56,6 +54,8 @@ static std::string escapeTomlString(std::string_view s) {
     return out;
 }
 
+// Literal '...' strings disable escaping; basic "..." strings decode common escapes
+// (\n, \t, \r, \b, \f, \\, \") without \uXXXX or triple-quoted multi-line support.
 static std::string stripQuotes(std::string_view s) {
     s = trim(s);
     if (s.size() >= 2 && s.front() == '\'' && s.back() == '\'') {
@@ -298,6 +298,9 @@ static void updateDelimiterDepth(std::string_view sv, int& bracketDepth, int& br
     }
 }
 
+// Minimal TOML subset: supports flat [section] headers ([[section]] treated identically),
+// inline tables without nested tables, and multi-line arrays/tables matched by bracket/brace
+// depth outside quotes. Dotted keys and literal triple-quoted strings are not supported.
 std::optional<Manifest> Manifest::parseString(std::string_view content, const std::filesystem::path& manifestPath, std::string& errorMsg) {
     Manifest m;
     m.manifestPath = manifestPath;
@@ -664,6 +667,7 @@ std::filesystem::path Manifest::getEntryPointPath() const {
     if (!package.entryPoint.empty()) {
         return root / package.entryPoint;
     }
+    // Prefer .tmn over legacy .tam when [package].entry is omitted.
     if (package.kind == "lib") {
         std::error_code ec;
         if (std::filesystem::exists(root / "src" / "lib.tmn", ec)) return root / "src" / "lib.tmn";

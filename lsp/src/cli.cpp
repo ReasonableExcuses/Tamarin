@@ -1,6 +1,4 @@
-// ============================================================================
-// cli.cpp - CLI implementation for tamarin-lsp Language Server
-// ============================================================================
+// CLI flag handling and stdio setup for tamarin-lsp.
 
 #include "lsp/cli.h"
 #include "lsp/server.h"
@@ -42,12 +40,12 @@ int cliMain(int argc, char* argv[]) {
     }
 
 #ifdef _WIN32
-    // Ensure stdio is in binary mode to prevent \r\n translation from corrupting Content-Length framing
+    // Disable \r\n text translation so byte counts match Content-Length headers.
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
 
-    // Fast I/O synchronization
+    // Untie cin and detach from C stdio since transport reads/writes raw byte frames.
     std::cin.tie(nullptr);
     std::ios_base::sync_with_stdio(false);
 

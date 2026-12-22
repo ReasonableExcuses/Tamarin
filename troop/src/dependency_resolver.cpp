@@ -1,6 +1,4 @@
-// ============================================================================
-// dependency_resolver.cpp - Dependency Resolution & DAG Ordering
-// ============================================================================
+// dependency_resolver.cpp - Dependency graph resolution and topological ordering.
 #include "troop/dependency_resolver.h"
 #include "tamarin/target/process_util.h"
 
@@ -10,6 +8,7 @@
 
 namespace troop {
 
+// FNV-1a hash of (url, tag, branch) with 0xFF separators to prevent boundary collisions.
 static std::string hashGitSpec(const std::string& url, const std::string& tag, const std::string& branch) {
     uint64_t hash = 14695981039346656037ULL;
     const uint64_t prime = 1099511628211ULL;
@@ -89,7 +88,7 @@ ResolutionResult DependencyResolver::resolve(const Manifest& rootManifest, bool 
     }
     result.includePaths.push_back(rootDir);
 
-    // Build the lockfile
+    // Populate lockfile in post-order (leaves first), followed by the root package.
     result.lockfile.version = 1;
     for (const auto& dep : result.buildOrder) {
         LockedPackage lp;
@@ -134,7 +133,7 @@ bool DependencyResolver::resolveRecursive(const Manifest& current,
     }
 
     for (const auto& [depName, spec] : depsToResolve) {
-        // Cycle check
+        // activeChain holds the current DFS stack, so a hit indicates a dependency cycle.
         auto itChain = std::find(activeChain.begin(), activeChain.end(), depName);
         if (itChain != activeChain.end()) {
             std::ostringstream ss;
@@ -148,7 +147,8 @@ bool DependencyResolver::resolveRecursive(const Manifest& current,
         }
 
         if (visited.count(depName)) {
-            // Already visited and resolved: verify version compatibility AND source identity
+            // Single-version resolution: first-visited node must satisfy every diamond edge's
+            // version constraint and source identity (no backtracking or multi-version graphs).
             const auto& existing = result.packages[depName];
             if (!spec.versionReq.matches(existing.version)) {
                 result.error = "version mismatch for dependency '" + depName + "': requires " +
@@ -217,12 +217,14 @@ bool DependencyResolver::resolveRecursive(const Manifest& current,
 
             result.packages[depName] = resolved;
 
+            // Transitive dependencies never pull in their own [dev-dependencies].
             activeChain.push_back(depName);
             if (!resolveRecursive(*childManifest, childDir, cacheRootDir, false, activeChain, visited, result)) {
                 return false;
             }
             activeChain.pop_back();
 
+            // Post-order push yields leaves-first topological buildOrder.
             visited.insert(depName);
             result.buildOrder.push_back(resolved);
 
@@ -241,6 +243,7 @@ bool DependencyResolver::resolveRecursive(const Manifest& current,
             std::filesystem::path checkoutDir = cacheRootDir / ".troop" / "git" / cacheKey;
             std::filesystem::path childManifestPath = checkoutDir / "troop.toml";
 
+            // Cache shallow clones under <root>/.troop/git/<name>-<hash> keyed by url/tag/branch.
             if (!std::filesystem::exists(childManifestPath, ec)) {
                 std::filesystem::create_directories(checkoutDir.parent_path(), ec);
                 std::filesystem::remove_all(checkoutDir, ec);
@@ -308,6 +311,7 @@ bool DependencyResolver::resolveRecursive(const Manifest& current,
             }
             activeChain.pop_back();
 
+            // Post-order push yields leaves-first topological buildOrder.
             visited.insert(depName);
             result.buildOrder.push_back(resolved);
 
@@ -316,7 +320,7 @@ bool DependencyResolver::resolveRecursive(const Manifest& current,
             }
             result.includePaths.push_back(resolved.rootDir);
         } else {
-            // Registry dependencies are not backed by a configured remote registry yet; fail explicitly
+            // No remote registry backend is configured yet; require explicit path or git sources.
             result.error = "registry dependency '" + depName + "' (" + spec.versionReq.toString() +
                            ") cannot be resolved: no package registry is configured; use a { path = \"...\" } or { git = \"...\" } dependency";
             return false;

@@ -1,6 +1,4 @@
-// ============================================================================
-// range_analysis.h - Symbolic Range & Loop Induction Variable Analysis
-// ============================================================================
+// range_analysis.h - Symbolic range and loop induction variable analysis.
 #pragma once
 
 #include "tamarin/ir/ir.h"
@@ -17,6 +15,7 @@
 
 namespace tamarin::ir::opt {
 
+/// Closed signed int64 interval; hasLower/hasUpper = false denotes -inf/+inf.
 struct Interval {
     int64_t min = INT64_MIN;
     int64_t max = INT64_MAX;
@@ -80,14 +79,14 @@ struct LocationPath {
     }
 };
 
-/// Symbolic loop induction variable descriptor
+/// Canonical step-+1 loop induction variable used to bound array accesses in loopBlocks.
 struct LoopInductionVar {
-    ValueId allocaVar = InvalidValue;   // The alloca pointer holding the induction variable
-    int64_t initVal = 0;               // Initial value (typically 0)
-    int64_t step = 1;                  // Step increment (typically 1)
-    ValueId boundVal = InvalidValue;   // The upper bound value (e.g. from GetLen)
-    int64_t constBound = -1;           // Constant upper bound if known, else -1
-    ValueId boundedArray = InvalidValue; // Array from which bound was derived, if any
+    ValueId allocaVar = InvalidValue;    // Non-escaping integer alloca holding the induction variable
+    int64_t initVal = 0;                 // Constant entry value agreed across all non-backedge predecessors
+    int64_t step = 1;                    // Increment per iteration (currently always 1)
+    ValueId boundVal = InvalidValue;     // Upper-bound SSA value (e.g. from GetLen)
+    int64_t constBound = -1;             // Exclusive constant upper bound if known, else -1
+    ValueId boundedArray = InvalidValue; // Array whose GetLen forms the exclusive bound, if invariant
     std::string condBlock;
     std::string bodyBlock;
     std::string incBlock;
@@ -95,14 +94,17 @@ struct LoopInductionVar {
     std::unordered_set<std::string> loopBlocks;
 };
 
+/// Intra-procedural interval, location-path, and canonical induction-variable analysis.
 class RangeAnalysis {
 public:
+    /// Computes constants, storage paths, canonical loops, and block-scoped value intervals for fn.
     void analyze(IRFunction& fn);
 
+    /// Returns the inferred interval for val (unwrapping widening casts), or unbounded if unknown.
     [[nodiscard]] Interval getInterval(ValueId val) const;
     [[nodiscard]] bool hasInterval(ValueId val) const;
 
-    /// Checks whether an index value is provably within [0, len(arr) - 1]
+    /// Returns true if idxVal is provably within [0, len(arrVal) - 1] inside block.
     [[nodiscard]] bool isProvenWithinBounds(const BasicBlock* block,
                                             ValueId idxVal,
                                             ValueId arrVal,
@@ -112,7 +114,9 @@ public:
         return inductionVars_;
     }
 
+    /// Strips sign-preserving widening integer casts back to the underlying SSA value.
     [[nodiscard]] ValueId unwrapCast(ValueId v) const;
+    /// Resolves MakeView and trivial location paths to the underlying base array value.
     [[nodiscard]] ValueId getRootArray(ValueId val) const;
 
 private:

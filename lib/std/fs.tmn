@@ -1,6 +1,5 @@
-// ============================================================================
-// std.fs - Cross-Platform Filesystem Metadata and Operations for TAMARIN
-// ============================================================================
+// std.fs - Cross-platform filesystem metadata, directory, sync, and mmap helpers.
+// Stack-buffered path wrappers accept paths shorter than 512 bytes.
 
 @cfg(target_os = "windows")
 extern "C" {
@@ -70,6 +69,7 @@ public bool exists(const char path[]) {
     return __builtin_file_exists(path);
 }
 
+// Returns file size in bytes, or -1 on error / missing file.
 public long file_size(const char path[]) {
     int n = (int)path.len;
     if (n <= 0 || n >= 512) {

@@ -1,6 +1,4 @@
-// ============================================================================
-// semver.h - Semantic Versioning 2.0.0 and Version Requirements
-// ============================================================================
+// semver.h - SemVer 2.0.0 parsing, ordering, and requirement matching.
 #pragma once
 
 #include <string>
@@ -15,6 +13,8 @@
 
 namespace troop {
 
+/// Parsed Semantic Versioning 2.0.0 tuple.
+/// Build metadata is retained for formatting but ignored by equality and ordering.
 struct SemVer {
     uint32_t major = 0;
     uint32_t minor = 0;
@@ -22,8 +22,10 @@ struct SemVer {
     std::string preRelease;
     std::string buildMeta;
 
+    /// Parses `[v]major[.minor[.patch]][-prerelease][+build]` with strict numeric rules.
     static std::optional<SemVer> parse(std::string_view str);
 
+    /// Formats this version as `major.minor.patch[-prerelease][+build]`.
     std::string toString() const;
 
     auto operator<=>(const SemVer& other) const {
@@ -85,6 +87,7 @@ struct SemVer {
     }
 };
 
+/// Comparison operator used in a single version requirement clause.
 enum class VersionOp {
     Exact,               // "=1.2.3" or "1.2.3"
     Caret,               // "^1.2.3" (Rust/Cargo compatible)
@@ -96,27 +99,35 @@ enum class VersionOp {
     Wildcard             // "*" or "1.*"
 };
 
+/// Single comparator clause within a `VersionReq`.
 struct VersionPredicate {
     VersionOp op = VersionOp::Exact;
     SemVer target;
     uint32_t wildcardDepth = 0; // 0 = "*", 1 = "1.*", 2 = "1.2.*"
     uint8_t componentCount = 3; // 1 = "1", 2 = "1.2", 3 = "1.2.3"
 
+    /// Returns true if `ver` satisfies this clause under SemVer/Cargo pre-release rules.
     bool matches(const SemVer& ver) const;
 };
 
+/// Conjunction of comma-separated `VersionPredicate` clauses (e.g. `">=1.0, <2.0"`).
 class VersionReq {
 public:
     VersionReq() = default;
 
+    /// Parses one or more comma-separated clauses; bare versions default to caret (`^`).
     static std::optional<VersionReq> parse(std::string_view str);
 
+    /// Returns true if `ver` satisfies every predicate (or is non-prerelease when empty).
     bool matches(const SemVer& ver) const;
 
+    /// Returns the original requirement string, or formats the predicates if unset.
     std::string toString() const;
 
+    /// Returns true for an unconstrained `"*"` or empty requirement.
     bool isWildcard() const { return predicates_.empty() || (predicates_.size() == 1 && predicates_[0].op == VersionOp::Wildcard && predicates_[0].wildcardDepth == 0); }
 
+    /// Returns the parsed comparator clauses.
     const std::vector<VersionPredicate>& predicates() const { return predicates_; }
 
 private:

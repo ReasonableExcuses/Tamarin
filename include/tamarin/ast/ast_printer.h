@@ -1,6 +1,4 @@
-// ============================================================================
-// ast_printer.h - Debug printer for the Tamarin AST
-// ============================================================================
+// ast_printer.h - Debug printer for the Tamarin AST.
 #pragma once
 
 #include "tamarin/ast/ast.h"
@@ -9,9 +7,11 @@
 
 namespace tamarin::ast {
 
+/// Formats a parsed AST as an indented tree dump for debugging.
 class ASTPrinter {
 public:
     explicit ASTPrinter(std::ostream& os) : os_(os) {}
+    /// Write the full formatted program tree to the configured output stream.
     void print(const Program& prog);
 private:
     void printDecl(const Decl& decl, int indent);

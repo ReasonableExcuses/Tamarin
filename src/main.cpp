@@ -1,6 +1,4 @@
-// ============================================================================
-// main.cpp - Tamarin compiler CLI entry point
-// ============================================================================
+// main.cpp - Tamarin compiler CLI entry point.
 
 #include "tamarin/driver/driver.h"
 #include "tamarin/config.h"
@@ -74,6 +72,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    // Forward integrated tool subcommands directly with argv shifted past the subcommand name.
     if (std::string_view(argv[1]) == "troop") {
         return troop::cliMain(argc - 1, argv + 1);
     }
@@ -243,6 +242,7 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--emit-auto-header") {
             opts.headerPath = "__AUTO__";
         } else if (arg == "--emit-header") {
+            // Consume the next argument as a header path only if it looks like a header filename.
             if (i + 1 < argc && argv[i + 1][0] != '-' && hasHeaderExtension(argv[i + 1])) {
                 opts.headerPath = argv[++i];
             } else {
@@ -315,6 +315,7 @@ int main(int argc, char* argv[]) {
             const char* val = requireNextArg(i, arg);
             if (!val) return 1;
             opts.clangPath = val;
+        // Command keywords are recognized only before the positional input file.
         } else if (!hasExplicitCommand && opts.inputFile.empty() && arg == "check") {
             opts.command = tamarin::driver::DriverOptions::Command::Check;
             hasExplicitCommand = true;

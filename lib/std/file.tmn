@@ -1,6 +1,4 @@
-// ============================================================================
-// std.file - Dedicated File Handling and Operations for TAMARIN
-// ============================================================================
+// std.file - File handle wrapper (RAII) and builtin path I/O helpers.
 
 public int SEEK_SET = 0;
 public int SEEK_CUR = 1;
@@ -77,6 +75,8 @@ public int remove(const char path[]) {
     return __builtin_file_remove(cstr_slice_internal(path));
 }
 
+// RAII wrapper around libc FILE*; destructor closes open handles.
+// read/read_bytes/write/write_bytes return -1 on error or closed handle; tell returns -1L.
 public class File {
 private:
     *void fp;
@@ -109,6 +109,7 @@ public:
         }
         modeBuf[mLen] = 0u8;
 
+        // Use a stack buffer for typical paths (<512 bytes) and fall back to heap up to 64 KiB.
         if (pLen < 512) {
             u8 pathBuf[512];
             for (int i = 0; i < pLen; ++i) {

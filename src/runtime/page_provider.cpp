@@ -1,6 +1,4 @@
-// ============================================================================
-// page_provider.cpp - Implementation of OS Virtual Memory Page Providers
-// ============================================================================
+// page_provider.cpp - Virtual memory page providers, thread-local caches, and generational slab.
 
 #include "tamarin/runtime/page_provider.h"
 #include <algorithm>
@@ -110,7 +108,8 @@ static inline size_t parsePositiveSizeEnv(const char* name, size_t fallback) {
     return static_cast<size_t>(val);
 }
 
-// ── Provider Registry & Teardown Guard (SDOF-safe) ──────────────────────────
+// Provider registry and teardown guard (SDOF-safe).
+// Prevents thread-local caches destroyed after ProviderState from touching freed globals.
 
 static std::atomic<bool> s_providerStateDestroyed{false};
 static std::atomic<size_t> s_activeProviderOps{0};
@@ -199,6 +198,8 @@ void WindowsPageProvider::setAllocationGranularity(size_t ag) {
     allocGranularity_ = normalizePow2AtLeast(ag, pageSize_);
 }
 
+// Windows VirtualAlloc reserves at allocation granularity (typically 64 KiB)
+// and commits/decommits at page granularity (typically 4 KiB).
 void* WindowsPageProvider::reserve(size_t size) {
     if (size == 0) return nullptr;
     s_stats.reserve_count.fetch_add(1, std::memory_order_relaxed);
@@ -268,6 +269,8 @@ void PosixPageProvider::setAllocationGranularity(size_t ag) {
     allocGranularity_ = normalizePow2AtLeast(ag, pageSize_);
 }
 
+// POSIX mmap aligns only to OS page size; over-allocate and unmap prefix/suffix
+// to guarantee allocGranularity_ alignment, and record size for munmap in release().
 void* PosixPageProvider::reserve(size_t size) {
     if (size == 0) return nullptr;
     size_t osPage = queryPosixOsPageSize();
@@ -324,6 +327,7 @@ void* PosixPageProvider::reserve(size_t size) {
     return finalPtr;
 }
 
+// Rounds [offset, offset + size) outward to OS page boundaries and enables R/W access.
 bool PosixPageProvider::commit(void* base, size_t offset, size_t size) {
     uintptr_t addr = 0;
     if (!safePtrOffset(base, offset, size, &addr)) return false;
@@ -429,7 +433,7 @@ size_t PosixPageProvider::getResidentWorkingSet() const {
 }
 #endif
 
-// ── Fallback Page Provider ──────────────────────────────────────────────────
+// Fallback page provider.
 
 FallbackPageProvider::FallbackPageProvider(size_t customPageSize, size_t customAllocGran)
     : pageSize_(customPageSize), allocGranularity_(customAllocGran) {
@@ -492,7 +496,7 @@ bool FallbackPageProvider::release(void* base) {
     return true;
 }
 
-// ── Platform Provider Registry ──────────────────────────────────────────────
+// Platform provider registry.
 
 static void ensureDefaultProviderLocked(ProviderState& st) {
     if (!st.defaultProvider) {
@@ -535,7 +539,7 @@ void resetPlatformPageProvider() {
     st.activeProvider = nullptr;
 }
 
-// ── Shared Thread-Local Cache Slot Helpers ──────────────────────────────────
+// Shared thread-local cache slot helpers.
 
 struct CacheSlot {
     void* base = nullptr;
@@ -673,7 +677,8 @@ static inline int32_t putSlotPool(CacheSlot (&slots)[N], size_t& aggregate_commi
     return 1;
 }
 
-// ── Thread-Local Reservation Cache & Fast Small-Region Pool ───────────────────
+// Thread-local reservation cache and fast small-region pool (4 slots, <= alloc_gran).
+// Checks slot 0 first for single-region churn; t_rcacheDestroyed guards post-TLS teardown calls.
 
 static thread_local bool t_rcacheDestroyed = false;
 
@@ -726,7 +731,7 @@ struct ThreadReservationCache {
 
 static thread_local ThreadReservationCache t_rcache;
 
-// ── Thread-Local Large-Chunk and Growth-Chunk Reuse Pool ───────────────────────
+// Thread-local large-chunk and growth-chunk reuse pool (8 slots, <= 8 MiB, best-fit).
 
 static thread_local bool t_chunkCacheDestroyed = false;
 
@@ -778,7 +783,7 @@ struct ThreadChunkCache {
 
 static thread_local ThreadChunkCache t_chunk_cache;
 
-// ── Thread-Local Sidecar Chunk Reuse Pool ────────────────────────────────────
+// Thread-local sidecar chunk reuse pool (single-slot malloc/free cache).
 
 static thread_local bool t_sidecarCacheDestroyed = false;
 
@@ -817,7 +822,7 @@ static thread_local ThreadSidecarCache t_sidecar_cache;
 
 } // namespace tamarin::runtime
 
-// ── C-linkage runtime exports ────────────────────────────────────────────────
+// C-linkage runtime exports.
 
 extern "C" {
 
@@ -981,7 +986,10 @@ tamarin::runtime::MemoryPageProvider* __tamarin_runtime_get_page_provider() {
     return &tamarin::runtime::getPlatformPageProvider();
 }
 
-// ── Generational Slab Runtime Implementation ────────────────────────────────
+// Generational slab runtime.
+// Generation parity: 0 = never used, odd = live, even (>0) = free.
+// Once a slot reaches SLAB_RETIRE_THRESHOLD it becomes SLAB_RETIRED_GEN and is never
+// pushed back onto the free list, preventing 32-bit counter wraparound from aliasing old handles.
 
 static constexpr uint32_t SLAB_RETIRED_GEN = 0xFFFFFFFF;
 static constexpr uint32_t SLAB_RETIRE_THRESHOLD = 0xFFFFFFFE;
@@ -1137,6 +1145,7 @@ void __tamarin_slab_init(tamarin::runtime::TamarinSlab* slab, size_t elem_size, 
     if (initial_cap == 0) initial_cap = 64;
     if (initial_cap > 0xFFFFFFFFULL) return;
 
+    // Intrusive free list stores next-slot uint32_t directly in each free slot (hence stride >= 4).
     size_t stride = std::max(elem_size, static_cast<size_t>(4));
     size_t align = std::max(elem_align, static_cast<size_t>(4));
     if (!tamarin::runtime::safeAlignUp(stride, align, &stride)) return;
@@ -1171,6 +1180,7 @@ void __tamarin_slab_init(tamarin::runtime::TamarinSlab* slab, size_t elem_size, 
     slab->memory_committed = c_com;
 }
 
+// Returns 0 on failure; valid handles always carry an odd generation >= 1.
 uint64_t __tamarin_slab_insert(tamarin::runtime::TamarinSlab* slab, const void* elem_val) {
     if (!slab || !slab->memory_base || slab->slot_stride == 0) return 0;
     while (slab->free_head == 0xFFFFFFFF) {

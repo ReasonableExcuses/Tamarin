@@ -1,7 +1,7 @@
-// ============================================================================
-// std.collections.deque - Growable Power-of-Two Ring Buffer Deque for TAMARIN
-// ============================================================================
+// std.collections.deque - Growable power-of-two ring buffer deque (RAII).
 
+// Circular buffer with amortized O(1) push/pop at both ends and O(1) indexed get().
+// pop_front/pop_back/front/back/get trap via -1 index on empty or out-of-bounds.
 public struct Deque<T> {
     T buffer[];
     int head;

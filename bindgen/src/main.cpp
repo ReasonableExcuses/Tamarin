@@ -1,6 +1,4 @@
-// ============================================================================
-// main.cpp - Standalone executable entry point for tamarin-bindgen
-// ============================================================================
+// main.cpp - tamarin-bindgen executable entry point.
 
 #include "bindgen/cli.h"
 

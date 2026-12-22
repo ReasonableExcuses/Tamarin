@@ -143,6 +143,18 @@ public float vec2_dot(Vec2 a, Vec2 b) {
             </thead>
             <tbody>
               <tr>
+                <td><a href="https://github.com/ReasonableExcuses/Tamarin/tree/main/benchmarks/projects/tamarin_box2d">Box2D-lite</a> (896 bodies, 1T)</td>
+                <td>130.51 ms</td>
+                <td>130.34 ms</td>
+                <td>130.57 ms</td>
+              </tr>
+              <tr>
+                <td><a href="https://github.com/ReasonableExcuses/Tamarin/tree/main/benchmarks/projects/tamarin_box2d">Box2D-lite</a> (896 bodies, parallel)</td>
+                <td>22.06 ms</td>
+                <td>22.32 ms</td>
+                <td>26.63 ms</td>
+              </tr>
+              <tr>
                 <td><a href="https://github.com/ReasonableExcuses/Tamarin/tree/main/benchmarks/projects/tamarin_ecs_physics">ECS physics</a> (65.5M body-steps)</td>
                 <td>6.31 ms (10,392.5 M/s)</td>
                 <td>17.44 ms (3,757.2 M/s)</td>
@@ -195,6 +207,12 @@ public float vec2_dot(Vec2 a, Vec2 b) {
             </thead>
             <tbody>
               <tr>
+                <td><code>tamarin_box2d</code></td>
+                <td>74.5 KB</td>
+                <td>195.5 KB</td>
+                <td>213.5 KB</td>
+              </tr>
+              <tr>
                 <td><code>tamarin_ecs_physics</code></td>
                 <td>46.5 KB</td>
                 <td>176.5 KB</td>
@@ -217,6 +235,10 @@ public float vec2_dot(Vec2 a, Vec2 b) {
         </div>
 
         <p>
+          Against unmodified upstream
+          <a href="https://github.com/erincatto/box2d-lite"><code>erincatto/box2d-lite</code></a>
+          (single-threaded <code>std::map</code>, 346.16 ms, 196.0 KB),
+          <code>tamarin_box2d</code> is 2.65&times; faster single-threaded and 15.69&times; faster in parallel.
           Additional benchmarks against CPython 3.13:
           <a href="https://github.com/ReasonableExcuses/Tamarin/tree/main/benchmarks/projects/tamarinjq"><code>tamarinjq</code></a>
           parses JSON at 478.84 MB/s (vs 116.31 MB/s), and

@@ -1,6 +1,4 @@
-// ============================================================================
-// source_manager.cpp - Source file loading and line/column resolution
-// ============================================================================
+// source_manager.cpp - Source file loading and line/column resolution.
 
 #include "tamarin/source/source_manager.h"
 
@@ -11,7 +9,7 @@
 
 namespace tamarin {
 
-// ── SourceFile ──────────────────────────────────────────────────────────────
+// SourceFile
 
 void SourceFile::buildLineOffsets() const {
     if (lineOffsetsBuilt) return;
@@ -28,7 +26,7 @@ void SourceFile::buildLineOffsets() const {
     lineOffsetsBuilt = true;
 }
 
-// ── SourceManager ───────────────────────────────────────────────────────────
+// SourceManager
 
 Expected<SourceFileId, std::string>
 SourceManager::loadFile(const std::string& path) {
@@ -43,6 +41,7 @@ SourceManager::loadFile(const std::string& path) {
         return Expected<SourceFileId, std::string>::Unexpected{"error reading file: " + path};
     }
 
+    // Strip UTF-8 BOM so stored byte offsets match lexer positions.
     std::string content = ss.str();
     if (content.size() >= 3 &&
         static_cast<unsigned char>(content[0]) == 0xEF &&

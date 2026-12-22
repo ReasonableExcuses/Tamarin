@@ -1,6 +1,4 @@
-// ============================================================================
-// semver.cpp - Semantic Versioning implementation
-// ============================================================================
+// semver.cpp - SemVer 2.0.0 parsing, ordering, and requirement matching.
 #include "troop/semver.h"
 
 #include <charconv>
@@ -22,7 +20,7 @@ static std::string_view trim(std::string_view s) {
 
 static bool parseStrictUint32(std::string_view part, uint32_t& out) {
     if (part.empty()) return false;
-    // SemVer 2.0.0: numeric identifiers MUST NOT include leading zeroes
+    // SemVer 2.0.0 forbids leading zeroes in numeric identifiers.
     if (part.size() > 1 && part.front() == '0') return false;
     for (unsigned char c : part) {
         if (!std::isdigit(c)) return false;
@@ -68,6 +66,8 @@ static bool isValidBuildMeta(std::string_view meta) {
     return true;
 }
 
+// Accepts optional leading v/V and omitted minor/patch (defaulting to 0);
+// outComponentCount records how many components were written for ^/~ bounds.
 static std::optional<SemVer> parseSemVerWithComponents(std::string_view str, uint8_t& outComponentCount) {
     str = trim(str);
     if (str.empty()) return std::nullopt;
@@ -78,7 +78,8 @@ static std::optional<SemVer> parseSemVerWithComponents(std::string_view str, uin
 
     SemVer res;
 
-    // Split build metadata if present (+)
+    // Build metadata (+meta) is validated and kept for formatting, but excluded
+    // from SemVer equality and ordering comparisons.
     auto plusPos = str.find('+');
     if (plusPos != std::string_view::npos) {
         std::string_view meta = str.substr(plusPos + 1);
@@ -155,6 +156,9 @@ bool VersionPredicate::matches(const SemVer& ver) const {
             return ver == target;
 
         case VersionOp::Caret: {
+            // Caret locks the left-most non-zero component (or the last given component for 0/0.0):
+            // ^1.2.3 := >=1.2.3, <2.0.0; ^0.2.3 := >=0.2.3, <0.3.0; ^0.0.3 := >=0.0.3, <0.0.4;
+            // ^0 := >=0.0.0, <1.0.0; ^0.0 := >=0.0.0, <0.1.0.
             if (ver < target) return false;
             if (target.major > 0) {
                 return ver.major == target.major;
@@ -195,6 +199,7 @@ bool VersionPredicate::matches(const SemVer& ver) const {
             return ver <= target;
 
         case VersionOp::Wildcard: {
+            // Only "*" (depth 0), "N.*" (depth 1), and "N.M.*" (depth 2) are accepted.
             if (wildcardDepth == 0) return true; // "*"
             if (wildcardDepth == 1) return ver.major == target.major; // "1.*"
             if (wildcardDepth == 2) return ver.major == target.major && ver.minor == target.minor; // "1.2.*"
@@ -211,7 +216,7 @@ std::optional<VersionReq> VersionReq::parse(std::string_view str) {
     VersionReq req;
     req.rawString_ = std::string(str);
 
-    // Support comma-separated clauses: ">= 1.0.0, < 2.0.0"
+    // Comma-separated clauses are logically ANDed; e.g. ">=1.0.0, <2.0.0".
     size_t start = 0;
     while (start < str.size()) {
         auto commaPos = str.find(',', start);

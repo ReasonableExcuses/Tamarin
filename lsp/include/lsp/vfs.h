@@ -1,6 +1,4 @@
-// ============================================================================
-// vfs.h - Tamarin LSP In-Memory Virtual File System (VFS)
-// ============================================================================
+// In-memory Virtual File System (VFS) tracking open editor document overlays.
 #pragma once
 
 #include "lsp/protocol.h"
@@ -14,12 +12,14 @@
 
 namespace tamarin::lsp {
 
-/// URI utility functions
+/// Normalizes a URI for map lookups without decoding structural delimiters (`%2F`, `%23`, `%3F`).
 std::string normalizeUri(const std::string& uri);
+/// Converts a `file://` URI into a filesystem path (stripping leading `/` before Windows drive letters).
 std::string uriToPath(const std::string& uri);
+/// Converts a filesystem path into a canonical `file://` URI with percent-encoded path segments.
 std::string pathToUri(const std::string& path);
 
-/// An in-memory snapshot of an open text document.
+/// Versioned in-memory snapshot of an open text document with UTF-16 position mapping.
 class VfsDocument {
 public:
     VfsDocument() = default;
@@ -31,22 +31,22 @@ public:
     const std::string& text() const { return text_; }
     size_t lineCount() const { return lineOffsets_.size(); }
 
-    /// Replace full text
+    /// Replaces the entire buffer and rebuilds the line offset table.
     void update(int newVersion, std::string newText);
 
-    /// Apply an LSP content change event (full or incremental)
+    /// Applies a full or incremental UTF-16 range edit, patching line offsets in place.
     bool applyChange(int newVersion, const TextDocumentContentChangeEvent& change);
 
-    /// Convert LSP Position (0-based UTF-16 code units) to UTF-8 byte offset
+    /// Converts a 0-based UTF-16 `Position` to a clamped UTF-8 byte offset.
     size_t positionToOffset(const Position& pos) const;
 
-    /// Convert UTF-8 byte offset to LSP Position (0-based UTF-16 code units)
+    /// Converts a UTF-8 byte offset to a 0-based UTF-16 `Position`.
     Position offsetToPosition(size_t byteOffset) const;
 
-    /// Convert LSP Range to byte offset pair [start, end)
+    /// Converts `range` to an ordered `[start, end)` byte span.
     std::pair<size_t, size_t> rangeToByteSpan(const Range& range) const;
 
-    /// Convert byte offset pair [start, end) to LSP Range
+    /// Converts `[startByte, endByte)` to a UTF-16 `Range`.
     Range byteSpanToRange(size_t startByte, size_t endByte) const;
 
 private:
@@ -59,33 +59,33 @@ private:
     std::vector<size_t> lineOffsets_;
 };
 
-/// Thread-safe in-memory Virtual File System tracking all editor-opened documents.
+/// Thread-safe store of open document overlays keyed by normalized URI (with canonical-path fallback).
 class Vfs {
 public:
     Vfs() = default;
 
-    /// Open or register a document
+    /// Registers or replaces an open document overlay.
     void openDocument(const TextDocumentItem& item);
 
-    /// Replace the entire text of a document
+    /// Replaces the text of `uri`, creating an overlay entry if it is not yet tracked.
     void updateDocument(const std::string& uri, int version, const std::string& newText);
 
-    /// Apply content changes (supports incremental range edits and full replacement)
+    /// Applies ordered content changes to an open overlay; returns false if untracked or out of range.
     bool applyChanges(const DidChangeTextDocumentParams& params);
 
-    /// Close or evict a document from in-memory tracking
+    /// Drops `uri` from in-memory overlay tracking.
     void closeDocument(const std::string& uri);
 
-    /// Check if a document is tracked in memory
+    /// Returns true if an overlay matches `uri` (directly or via canonical filesystem path).
     bool hasDocument(const std::string& uri) const;
 
-    /// Retrieve a snapshot of the document
+    /// Returns a value copy of the open overlay matching `uri`, or `std::nullopt`.
     std::optional<VfsDocument> getDocument(const std::string& uri) const;
 
-    /// List all currently opened document URIs
+    /// Returns normalized URIs of all currently open overlays.
     std::vector<std::string> openDocumentUris() const;
 
-    /// Clear all documents
+    /// Drops all tracked overlays.
     void clear();
 
 private:

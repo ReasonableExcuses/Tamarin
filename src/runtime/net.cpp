@@ -1,6 +1,4 @@
-// ============================================================================
-// net.cpp - Portable Cross-Platform Socket Runtime for TAMARIN (std.net)
-// ============================================================================
+// net.cpp - Portable TCP/UDP socket runtime (Winsock2 / POSIX).
 
 #include <cstdint>
 #include <cstring>
@@ -37,6 +35,7 @@
 static std::once_flag g_wsaInitFlag;
 static int g_wsaInitResult = 0;
 
+// One-time thread-safe Winsock 2.2 initialization; no-op on POSIX.
 static int ensureNetInit() {
 #ifdef _WIN32
     std::call_once(g_wsaInitFlag, []() {
@@ -49,6 +48,7 @@ static int ensureNetInit() {
 #endif
 }
 
+// IPv4-only lookup; an empty host sets AI_PASSIVE for wildcard bind.
 static bool resolveIPv4OrHost(const char* host, int port, int sockType, struct addrinfo** outRes) {
     if (port < 0 || port > 65535 || !outRes) return false;
     *outRes = nullptr;
@@ -201,6 +201,7 @@ int tamarin_net_local_port(int64_t sock) {
     return static_cast<int>(ntohs(addr.sin_port));
 }
 
+// SO_RCVTIMEO takes DWORD milliseconds on Winsock vs struct timeval on POSIX.
 int tamarin_net_set_recv_timeout_ms(int64_t sock, int ms) {
     if (sock < 0 || ms < 0) return -1;
 #ifdef _WIN32
@@ -216,6 +217,7 @@ int tamarin_net_set_recv_timeout_ms(int64_t sock, int ms) {
 #endif
 }
 
+// Win32 toggles non-blocking mode via ioctlsocket(FIONBIO); POSIX updates O_NONBLOCK via fcntl.
 int tamarin_net_set_nonblocking(int64_t sock, int nonblocking) {
     if (sock < 0) return -1;
 #ifdef _WIN32
@@ -230,6 +232,8 @@ int tamarin_net_set_nonblocking(int64_t sock, int nonblocking) {
 #endif
 }
 
+// timeoutMs: 0 = immediate poll, <0 = block indefinitely.
+// Returns 1 if eventMask or POLLHUP fired, 0 on timeout, -1 on POLLERR/POLLNVAL or error.
 static int pollSocketEvent(int64_t sock, short eventMask, int timeoutMs) {
     if (sock < 0) return -1;
 #ifdef _WIN32

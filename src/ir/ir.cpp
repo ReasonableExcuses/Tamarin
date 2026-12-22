@@ -1,6 +1,4 @@
-// ============================================================================
-// ir.cpp - Tamarin IR printer and utility implementation
-// ============================================================================
+// ir.cpp - Tamarin IR printer and opcode formatting.
 
 #include "tamarin/ir/ir.h"
 #include <iostream>

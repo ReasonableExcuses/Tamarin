@@ -1,6 +1,4 @@
-// ============================================================================
-// type_checker.h - Type resolution, compatibility checking, and AST annotation
-// ============================================================================
+// type_checker.h - Type checking, borrow/move tracking, provenance, and generics.
 #pragma once
 
 #include "tamarin/ast/ast.h"
@@ -18,6 +16,7 @@
 
 namespace tamarin::sema {
 
+/// Per-variable layout, lifetime, and destructor record emitted for memory reports.
 struct MemoryReportEntry {
     std::string name;
     std::string typeName;
@@ -35,6 +34,8 @@ struct MemoryReportEntry {
     int64_t payloadContribution = 0;
 };
 
+/// Performs type resolution, borrow/move checking, provenance validation, C ABI
+/// enforcement, parallel-loop race checking, and on-demand monomorphization.
 class TypeChecker {
 public:
     TypeChecker(TypeContext& tc, SymbolTable& syms, DiagnosticEngine& diag);
@@ -62,9 +63,11 @@ public:
     void popScope();
     void markAssigned(const std::string& name);
     bool isAssigned(const std::string& name) const;
+    /// Move-state and borrow-conflict checks for owned local variables.
     void markMoved(const std::string& name);
     bool isMoved(const std::string& name) const;
     bool checkBorrowMove(const std::string& targetOrRoot, SourceLocation loc);
+    /// True if `expr` produces a temporary value rather than referencing an assignable place.
     static bool isRValue(const ast::Expr* expr);
     void markFieldAssigned(const std::string& varName, const std::string& fieldName);
     void markAllFieldsAssigned(const std::string& varName);
@@ -101,6 +104,7 @@ public:
         return it != destructureTypes_.end() ? &it->second : nullptr;
     }
 
+    /// Variable captured by a lambda from an enclosing local scope.
     struct LambdaCapture {
         std::string name;
         const Type* type = nullptr;
@@ -113,7 +117,8 @@ public:
         return it != lambdaCaptures_.end() ? &it->second : nullptr;
     }
 
-    /// C ABI validation for functions and structs
+    /// Validate C ABI compatibility for extern "C", @export, and @c_layout types.
+    /// Rejects fat-pointer slices/closures, tasks, slabs, and async functions.
     void checkCAbiType(const Type* ty, SourceLocation loc);
     void checkFunctionCAbi(const ast::FunctionDecl& fn);
     void checkStructCAbi(const ast::StructDecl& sd);
@@ -152,6 +157,7 @@ public:
         return std::nullopt;
     }
     ast::Program* getActiveProgram() const noexcept { return activeProgram_; }
+    /// Flush specializations instantiated outside an active AST program into `prog`.
     void flushMonomorphizedDecls(ast::Program& prog);
 
     /// Template and trait registrations
@@ -219,6 +225,7 @@ public:
     };
     LValuePath resolveLValuePath(const ast::Expr* expr) const;
 
+    /// True if `srcRegion` lives at least as long as `destRegion` (0 denotes non-region storage).
     bool isRegionAncestor(uint64_t ancestor, uint64_t descendant) const;
     bool doesRegionOutlive(uint64_t srcRegion, uint64_t destRegion) const;
 
@@ -237,12 +244,13 @@ public:
     };
     ConstEvalResult evalIntConstExpr(const ast::Expr& expr) const;
 
-    /// Lifetime validation helper
+    /// Return true if assigning `srcProv` into `destRegionId` (or global storage) preserves lifetime safety.
     bool canAssignProvenance(const ProvenanceSet& srcProv, uint64_t destRegionId,
                              bool isDestGlobal, std::string& outReason) const;
 
-    /// Unified record layout, vtable, methods, constructors & destructor finalization
+    /// Compute field layout, vtable slots, methods, constructors, and destructor for a record.
     const Type* finalizeRecordType(ast::StructDecl& sd);
+    /// Collect record/enum names embedded by value in `node` for cycle detection and topo ordering.
     void collectByValueRecordDeps(const ast::TypeNode* node, const ModuleScope* modScope,
                                   std::vector<std::string>& outDeps) const;
     void checkGlobalConstDecl(ast::ConstDecl& cd, const ModuleScope* modScope);
@@ -302,10 +310,11 @@ private:
     std::vector<std::unordered_map<std::string, std::unordered_set<std::string>>> uninitFieldsStack_;
     std::vector<std::unordered_map<std::string, std::unordered_set<int64_t>>> uninitArrayElementsStack_;
 public:
+    /// Live borrow entry pushed onto `activeBorrowsStack_` and expired on block exit.
     struct ActiveBorrow {
-        std::string borrower;
-        std::string target;
-        std::string rootTarget;
+        std::string borrower;   // Variable or access path holding the reference/pointer.
+        std::string target;     // Borrowed path (e.g. "s.x" or "a[i]").
+        std::string rootTarget; // Root variable name used for aliasing/mutation conflict checks.
         bool isMutable = true;
         size_t scopeDepth = 0;
         SourceLocation loc;

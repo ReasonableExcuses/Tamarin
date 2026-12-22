@@ -1,6 +1,4 @@
-// ============================================================================
-// std.fmt - Lightweight Formatting Helpers for TAMARIN (built on std.string)
-// ============================================================================
+// std.fmt - Lightweight "{}" formatting helpers built on std.string.
 import std.string as str;
 import std.io as io;
 

@@ -1,6 +1,4 @@
-// ============================================================================
-// llvm_verifier.cpp - LLVM IR module and function verification
-// ============================================================================
+// llvm_verifier.cpp - Structural pre-checks and clang-based LLVM IR verification.
 
 #include "tamarin/backend/llvm_verifier.h"
 #include "tamarin/config.h"
@@ -240,7 +238,7 @@ std::string parseReturnTypeBeforeAt(std::string_view prefix) {
         }
         if (isLLVMTypeKeyword(tok)) {
             lastType = normalizeWhitespace(tok);
-            // If function returns a function pointer or something, keep scanning? No, in LLVM IR ret type appears once right before @fn
+            // In LLVM IR the return type is the last type token before @callee.
         }
     }
     return lastType;
@@ -265,6 +263,8 @@ size_t findMatchingParen(std::string_view s, size_t openPos) {
     return std::string_view::npos;
 }
 
+// Pre-check structural invariants before invoking clang: triple/datalayout agreement
+// (COFF/Mach-O/ELF mangling, no x86 f80 on AArch64) and direct call signature/ABI parity.
 VerificationResult validateIRText(const std::string& irText, const std::string& expectedTriple) {
     std::string irTriple;
     std::string irDataLayout;
@@ -523,6 +523,7 @@ VerificationResult LLVMVerifier::verifyFile(const std::filesystem::path& path) {
     ss << in.rdbuf();
     std::string irText = ss.str();
 
+    // Catch target/datalayout and call-site ABI mismatches before spawning clang.
     VerificationResult preCheck = validateIRText(irText, targetTriple_);
     if (!preCheck.ok) {
         return preCheck;

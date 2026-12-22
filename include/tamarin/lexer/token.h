@@ -1,9 +1,7 @@
 #ifndef TAMARIN_LEXER_TOKEN_H
 #define TAMARIN_LEXER_TOKEN_H
 
-/// @file token.h
-/// @brief Token types, Token struct, and SourceLocation-aware lexeme data
-///        for the Tamarin lexer.
+// token.h - Token kinds, lexeme records, and literal value storage.
 
 #include "tamarin/source/source_location.h"
 
@@ -14,22 +12,22 @@
 
 namespace tamarin::lexer {
 
-// ─── TokenKind ──────────────────────────────────────────────────────────
-
 /// Every distinct lexeme class produced by the lexer.
+/// Tag, Span, Min, and Max sit in the keyword range [Void, Select] for
+/// Token::isKeyword(), though the lexer leaves them to contextual lookup.
 enum class TokenKind : uint16_t {
-  // ── Special ──────────────────────────────────────────────────────
+  // Special
   Eof,
   Invalid,
   Identifier,
 
-  // ── Literals ─────────────────────────────────────────────────────
+  // Literals
   IntLiteral,
   FloatLiteral,
   StringLiteral,
   CharLiteral,
 
-  // ── Keywords — primitive types ───────────────────────────────────
+  // Keywords - primitive types
   Void,
   Bool,
   Char,
@@ -55,20 +53,20 @@ enum class TokenKind : uint16_t {
   I128,
   Isize,
 
-  // ── Keywords — native SIMD vectors ──────────────────────────────
+  // Keywords - native SIMD vectors
   Float4,
   Float8,
   Int4,
   Int8,
   Int16,
 
-  // ── Keywords — qualifiers & storage class ────────────────────────
+  // Keywords - qualifiers and storage class
   Const,
   Static,
   Extern,
   Auto,
 
-  // ── Keywords — control flow ──────────────────────────────────────
+  // Keywords - control flow
   If,
   Else,
   While,
@@ -82,7 +80,7 @@ enum class TokenKind : uint16_t {
   Return,
   Match,
 
-  // ── Keywords — declarations ──────────────────────────────────────
+  // Keywords - declarations
   Struct,
   Class,
   Interface,
@@ -93,7 +91,7 @@ enum class TokenKind : uint16_t {
   Sizeof,
   Fn,
 
-  // ── Keywords — OOP & access ──────────────────────────────────────
+  // Keywords - OOP and access
   Public,
   Private,
   Protected,
@@ -102,12 +100,12 @@ enum class TokenKind : uint16_t {
   This,
   Operator,
 
-  // ── Keywords — literals / values ─────────────────────────────────
+  // Keywords - literals / values
   Null,
   True,
   False,
 
-  // ── Keywords — Tamarin extensions ────────────────────────────────
+  // Keywords - Tamarin extensions
   Import,
   As,
   Region,
@@ -133,21 +131,21 @@ enum class TokenKind : uint16_t {
   Reduction,
   Select,
 
-  // ── Operators — arithmetic ───────────────────────────────────────
+  // Operators - arithmetic
   Plus,    // +
   Minus,   // -
   Star,    // *
   Slash,   // /
   Percent, // %
 
-  // ── Operators — bitwise ──────────────────────────────────────────
+  // Operators - bitwise
   Amp,   // &
   Pipe,  // |
   Caret, // ^
   Tilde, // ~
   Bang,  // !
 
-  // ── Operators — comparison ───────────────────────────────────────
+  // Operators - comparison
   Lt,     // <
   Gt,     // >
   LtEq,   // <=
@@ -155,11 +153,11 @@ enum class TokenKind : uint16_t {
   EqEq,   // ==
   BangEq, // !=
 
-  // ── Operators — logical ──────────────────────────────────────────
+  // Operators - logical
   AmpAmp,   // &&
   PipePipe, // ||
 
-  // ── Operators — assignment ───────────────────────────────────────
+  // Operators - assignment
   Eq,        // =
   PlusEq,    // +=
   MinusEq,   // -=
@@ -172,15 +170,15 @@ enum class TokenKind : uint16_t {
   LtLtEq,    // <<=
   GtGtEq,    // >>=
 
-  // ── Operators — shift ────────────────────────────────────────────
+  // Operators - shift
   LtLt, // <<
   GtGt, // >>
 
-  // ── Operators — increment / decrement ────────────────────────────
+  // Operators - increment / decrement
   PlusPlus,   // ++
   MinusMinus, // --
 
-  // ── Operators — member access ────────────────────────────────────
+  // Operators - member access
   Arrow,      // ->
   FatArrow,   // =>
   Dot,        // .
@@ -189,7 +187,7 @@ enum class TokenKind : uint16_t {
   ColonColon, // ::
   Colon,      // :
 
-  // ── Punctuation ──────────────────────────────────────────────────
+  // Punctuation
   Semicolon, // ;
   Comma,     // ,
   Question,  // ?
@@ -203,22 +201,15 @@ enum class TokenKind : uint16_t {
   Hash,      // #
 };
 
-// ─── Literal value storage ──────────────────────────────────────────────
-
-/// Holds the parsed value of a literal token.
-/// std::monostate represents "no value" (for non-literal tokens).
+/// Parsed literal payload; std::monostate for non-literal tokens.
 using LiteralValue = std::variant<std::monostate, int64_t, double, std::string>;
 
-// ─── Token ──────────────────────────────────────────────────────────────
-
-/// A single token produced by the lexer.
+/// A single lexed token with its source slice, location, and optional value.
 struct Token {
   TokenKind kind = TokenKind::Eof;
-  std::string_view text;   ///< The raw lexeme in source.
-  SourceLocation location; ///< Where it appears.
-  LiteralValue value;      ///< Parsed value for literals.
-
-  // ── Convenience predicates ───────────────────────────────────────
+  std::string_view text;   ///< Raw lexeme slice in the source buffer.
+  SourceLocation location; ///< Starting position in the source file.
+  LiteralValue value;      ///< Parsed value for literal tokens.
 
   [[nodiscard]] bool is(TokenKind k) const noexcept { return kind == k; }
   [[nodiscard]] bool isNot(TokenKind k) const noexcept { return kind != k; }
@@ -237,21 +228,19 @@ struct Token {
     return kind >= TokenKind::Void && kind <= TokenKind::Select;
   }
 
-  /// Get the int value (undefined if not an IntLiteral).
+  /// Integer payload; throws std::bad_variant_access if not IntLiteral.
   [[nodiscard]] int64_t intValue() const { return std::get<int64_t>(value); }
 
-  /// Get the float value (undefined if not a FloatLiteral).
+  /// Floating-point payload; throws std::bad_variant_access if not FloatLiteral.
   [[nodiscard]] double floatValue() const { return std::get<double>(value); }
 
-  /// Get the string value (undefined if not a StringLiteral / CharLiteral).
+  /// Decoded text payload; throws std::bad_variant_access if not String/CharLiteral.
   [[nodiscard]] const std::string &stringValue() const {
     return std::get<std::string>(value);
   }
 };
 
-// ─── Utility ────────────────────────────────────────────────────────────
-
-/// Return a human-readable name for a TokenKind (e.g. "Identifier", "+", "if").
+/// Human-readable name or spelling for `kind` (e.g. "Identifier", "+", "if").
 [[nodiscard]] const char *tokenKindToString(TokenKind kind) noexcept;
 
 } // namespace tamarin::lexer

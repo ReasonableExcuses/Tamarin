@@ -1,7 +1,6 @@
-// ============================================================================
-// std.mem - Dynamic Memory and Buffer Operations for TAMARIN
-// ============================================================================
+// std.mem - Heap allocation, raw memory ops, and unchecked slice accessors.
 
+// Allocates count elements; caller owns the returned slice and must call free().
 public T[] alloc<T>(int count) {
     return __builtin_alloc<T>(count);
 }
@@ -26,6 +25,7 @@ public void set<T>(T dst[], int dstOffset, int byteVal, int count) {
     __builtin_memset<T>(dst, dstOffset, byteVal, count);
 }
 
+// Skips bounds checking; caller must guarantee 0 <= idx < len(slice).
 public T get_unchecked<T>(const T slice[], int idx) {
     return __builtin_get_unchecked<T>(slice, idx);
 }

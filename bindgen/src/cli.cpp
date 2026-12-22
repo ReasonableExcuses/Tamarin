@@ -1,6 +1,4 @@
-// ============================================================================
-// cli.cpp - CLI implementation for tamarin-bindgen
-// ============================================================================
+// cli.cpp - tamarin-bindgen CLI argument parser and driver.
 
 #include "bindgen/cli.h"
 #include "bindgen/c_parser.h"
@@ -16,6 +14,8 @@ namespace tamarin::bindgen {
 
 namespace {
 
+// Scans an existing .tmn file by line regexes; functions are only collected inside
+// `extern "C"` blocks, and excluded structs/enums are qualified with `importAlias`.
 void loadExcludesFromFile(const std::string& path,
                           const std::string& importAlias,
                           EmitterOptions& emitOpts) {
@@ -157,7 +157,7 @@ int cliMain(int argc, char* argv[]) {
         } else if (!arg.starts_with("-")) {
             parseOpts.headerPath = std::string(arg);
         } else {
-            // Pass through unknown options to Clang (e.g. -Wno-everything)
+            // Forward unrecognized flags (e.g. -Wno-everything) directly to libclang.
             parseOpts.extraClangArgs.push_back(std::string(arg));
         }
     }

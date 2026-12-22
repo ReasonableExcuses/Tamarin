@@ -1,6 +1,4 @@
-// ============================================================================
-// driver.h - Compiler orchestration pipeline (check, build, run)
-// ============================================================================
+// driver.h - Compiler orchestration pipeline (check, build, run).
 #pragma once
 
 #include "tamarin/source/source_manager.h"
@@ -11,6 +9,7 @@
 
 namespace tamarin::driver {
 
+/// Configuration passed from CLI flags to the compiler driver pipeline.
 struct DriverOptions {
     enum class Command { Check, Build, Run, Help, Version };
     enum class OutputKind { Exe, Obj, StaticLib, SharedLib };
@@ -43,20 +42,21 @@ struct DriverOptions {
     std::vector<std::string> linkerFlags;
 };
 
+/// Orchestrates module loading, semantic checking, IR/LLVM lowering, and linking.
 class Driver {
 public:
     explicit Driver(DriverOptions options);
 
-    /// Execute the requested driver command. Returns process exit code (0 = success).
+    /// Dispatch `options_.command` and return a process exit code (0 = success).
     int run();
 
-    /// Semantic check only (no code generation).
+    /// Parse and semantically analyze the module graph without emitting code.
     int check();
 
-    /// Full compilation to native executable.
+    /// Compile the module graph to the requested artifact (exe, obj, static/shared lib).
     int build();
 
-    /// Compile and execute.
+    /// Build an executable artifact and invoke it directly.
     int execute();
 
 private:

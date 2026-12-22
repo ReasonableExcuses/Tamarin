@@ -1,6 +1,4 @@
-// ============================================================================
-// std.path - Cross-Platform Path Slice Utilities for TAMARIN
-// ============================================================================
+// std.path - Zero-copy cross-platform path slice utilities (returned slices borrow from p).
 
 public bool is_sep(char c) {
     return c == 47 || c == 92; // '/' or '\\'
@@ -75,6 +73,7 @@ public const char[] parent(const char p[]) {
     return p[0..i];
 }
 
+// Returns the extension without leading '.', ignoring a leading dot on dotfiles (e.g. ".env").
 public const char[] extension(const char p[]) {
     const char[] name = file_name(p);
     int n = (int)name.len;

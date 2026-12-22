@@ -1,6 +1,4 @@
-// ============================================================================
-// c_parser.cpp - Implementation of C header parsing via libclang
-// ============================================================================
+// c_parser.cpp - libclang C header parser and ABI layout normalizer.
 
 #include "bindgen/c_parser.h"
 #include <iostream>
@@ -344,7 +342,7 @@ bool CParser::isFromTargetHeader(CXCursor cursor) const {
 
     if (cursorPath == targetPath) return true;
 
-    // Also accept headers located in user-specified include dirs
+    // Also admit headers under user -I dirs so local umbrella-included files are kept.
     for (const auto& inc : options_.includeDirs) {
         fs::path incPath = fs::canonical(inc, ec);
         if (ec) incPath = fs::absolute(inc);
@@ -474,6 +472,8 @@ CType CParser::convertType(CXType type, CXCursor cursor) {
                 return res;
             }
             if (pointee.kind == CXType_FunctionProto) {
+                // Erase function pointers to *void and preserve the signature in a trailing
+                // comment, stripping nested /* ... */ from parameter/return types.
                 res.isFunctionPointer = true;
                 CXType retType = clang_getResultType(pointee);
                 std::string fnSig = "fn(";
@@ -517,6 +517,7 @@ CType CParser::convertType(CXType type, CXCursor cursor) {
             res.arraySize = sz;
             CXType elemTy = clang_getArrayElementType(type);
             CType inner = convertType(elemTy);
+            // Parenthesize pointer elements so (*T)[N] binds as an array of pointers.
             if (inner.isPointer) {
                 std::string mainInner = inner.tamarinType;
                 std::string commentSuffix;
@@ -572,7 +573,7 @@ CType CParser::convertType(CXType type, CXCursor cursor) {
             }
             if (canon.kind != CXType_Record &&
                 canon.kind != CXType_Invalid && canon.kind != CXType_Unexposed) {
-                // Note: for typedef enum, pass the typedef name if it was emitted as a sequential enum
+                // Prefer the typedef name when emitted as a sequential enum; lower others to int.
                 if (canon.kind == CXType_Enum) {
                     if (visitedEnums_.contains(tName) && !nonSequentialEnums_.contains(tName)) {
                         res.tamarinType = tName;
@@ -693,6 +694,7 @@ struct VisitorContext {
     CHeaderModel* model;
 };
 
+// Top-level libclang cursor dispatch; skips declarations outside target/include headers.
 CXChildVisitResult CParser::visitTopLevel(CXCursor cursor, CXCursor /*parent*/, CXClientData clientData) {
     auto* ctx = static_cast<VisitorContext*>(clientData);
     if (!ctx->parser->isFromTargetHeader(cursor)) {
@@ -725,6 +727,8 @@ CXChildVisitResult CParser::visitTopLevel(CXCursor cursor, CXCursor /*parent*/, 
     return CXChildVisit_Continue;
 }
 
+// Coalesces consecutive bitfields sharing a storage unit into _bfN fields with explicit
+// _padN gaps so computed Tamarin offsets and total size match C sizeof(st).
 void CParser::synthesizeBitfieldLayout(CStruct& st) {
     bool hasBitfield = false;
     for (const auto& f : st.fields) {
@@ -931,6 +935,8 @@ CXChildVisitResult CParser::visitStructFields(CXCursor cursor, CXCursor /*parent
     auto* ctx = static_cast<FieldVisitorContext*>(clientData);
     CXCursorKind kind = clang_getCursorKind(cursor);
     if (kind == CXCursor_UnionDecl || kind == CXCursor_StructDecl) {
+        // Defer anonymous record emission until the next FieldDecl: a named field with the
+        // same USR consumes the record, while an unnamed member flushes an _anonN placeholder.
         if (clang_Cursor_isAnonymous(cursor) || clang_Cursor_isAnonymousRecordDecl(cursor)) {
             flushPendingAnon(ctx);
             CXType anonTy = clang_getCursorType(cursor);
@@ -957,6 +963,7 @@ CXChildVisitResult CParser::visitStructFields(CXCursor cursor, CXCursor /*parent
         }
         if (clang_Cursor_isBitField(cursor)) {
             int bw = clang_getFieldDeclBitWidth(cursor);
+            // Zero-width bitfields only force alignment in C; libclang offsets already reflect them.
             if (bw == 0) {
                 return CXChildVisit_Continue; // Unnamed zero-width bitfield
             }
@@ -1121,7 +1128,7 @@ void CParser::processFunction(CXCursor cursor, CHeaderModel& model) {
             param.name = "arg" + std::to_string(i);
         }
         CXType argTy = clang_getCursorType(argCursor);
-        // BND-06: Decay C array parameters (int arr[4], char buf[]) to element pointers (*int, *u8)
+        // Decay C array parameters (e.g. int arr[4], char buf[]) to element pointers.
         CXType canonArg = clang_getCanonicalType(argTy);
         if (argTy.kind == CXType_ConstantArray || argTy.kind == CXType_IncompleteArray) {
             param.type = convertArrayParamType(clang_getArrayElementType(argTy));
@@ -1147,7 +1154,7 @@ void CParser::processTypedef(CXCursor cursor, CHeaderModel& model) {
     CXCursor declCursor = clang_getTypeDeclaration(uType);
     CXCursorKind declKind = clang_getCursorKind(declCursor);
 
-    // Handle struct/union/class typedefs (even before prefix filtering so anonymous structs get named)
+    // Process record typedefs before prefix filtering so anonymous structs can adopt the alias.
     if (declKind == CXCursor_StructDecl || declKind == CXCursor_UnionDecl || declKind == CXCursor_ClassDecl) {
         std::string usr = getCanonicalUSR(declCursor);
         std::string structSpelling = normalizeTypeName(toStdString(clang_getCursorSpelling(declCursor)));
@@ -1193,6 +1200,7 @@ void CParser::processTypedef(CXCursor cursor, CHeaderModel& model) {
             if (!usr.empty() && usrToStructIndex_.contains(usr)) {
                 auto& st = model.structs[usrToStructIndex_[usr]];
                 if (st.name == structSpelling) {
+                    // Promote C tag names (tag*, _*, *_t, *_s) to the public typedef alias.
                     if (structSpelling.starts_with("tag") || structSpelling.starts_with("_") ||
                         structSpelling.ends_with("_t") || structSpelling.ends_with("_s")) {
                         st.name = name;
@@ -1299,7 +1307,7 @@ void CParser::processMacro(CXCursor cursor, CHeaderModel& /*model*/) {
         return;
     }
 
-    // BND-13: Deduplicate macro definitions
+    // Deduplicate repeated macro definitions across included headers.
     if (!visitedMacros_.insert(name).second) return;
 
     CandidateMacro cand;
@@ -1325,6 +1333,7 @@ void CParser::processMacro(CXCursor cursor, CHeaderModel& /*model*/) {
     unsigned numTokens = 0;
     clang_tokenize(tu_, range, &tokens, &numTokens);
 
+    // Token 0 is the macro name; collect only replacement tokens for deferred resolution.
     if (numTokens >= 2) {
         for (unsigned i = 1; i < numTokens; ++i) {
             CXTokenKind tk = clang_getTokenKind(tokens[i]);
@@ -1367,7 +1376,7 @@ void CParser::resolveMacros(CHeaderModel& model) {
         pm.name = cand.name;
         pm.tokens = cand.tokens;
 
-        // 1. Reject any blacklisted keyword/token or disallowed punctuation
+        // Reject blacklisted keywords/attributes and unsupported statement punctuation.
         for (const auto& tok : pm.tokens) {
             if (isBlacklistedMacroToken(tok.text)) {
                 pm.valid = false;
@@ -1376,7 +1385,7 @@ void CParser::resolveMacros(CHeaderModel& model) {
         }
         if (!pm.valid) continue;
 
-        // 2. Unwrap *_C(arg) integer-width macro wrappers (e.g. INT64_C, SDL_UINT64_C)
+        // Unwrap *_C(arg) width wrappers (e.g. INT64_C, SDL_UINT64_C) before rejecting calls.
         {
             std::vector<MacroToken> unwrapped;
             for (size_t i = 0; i < pm.tokens.size(); ++i) {
@@ -1417,7 +1426,7 @@ void CParser::resolveMacros(CHeaderModel& model) {
             pm.tokens = std::move(unwrapped);
         }
 
-        // 3. Reject any remaining function-like macro/function invocation: IDENT ( ... )
+        // Reject remaining function-like macro or function calls: IDENT ( ... ).
         for (size_t i = 0; i + 1 < pm.tokens.size(); ++i) {
             if (isIdentifierTokenStr(pm.tokens[i].text) && pm.tokens[i + 1].text == "(") {
                 pm.valid = false;
@@ -1426,7 +1435,7 @@ void CParser::resolveMacros(CHeaderModel& model) {
         }
         if (!pm.valid) continue;
 
-        // 4. Iteratively strip C-style casts: ( TypeSpec [*...] ) followed by operand
+        // Iteratively strip scalar C-style casts while preserving width hints.
         bool strippedAny = true;
         while (strippedAny && pm.valid) {
             strippedAny = false;
@@ -1479,7 +1488,7 @@ void CParser::resolveMacros(CHeaderModel& model) {
                 }
 
                 if (hasPointerStar) {
-                    // Pointer-cast macros (e.g. (void*)0, (HWND)-1) are not scalar constants
+                    // Pointer-cast macros (e.g. (void*)0, (HWND)-1) cannot become scalar constants.
                     pm.valid = false;
                     break;
                 }
@@ -1495,7 +1504,7 @@ void CParser::resolveMacros(CHeaderModel& model) {
         }
         if (!pm.valid || pm.tokens.empty()) continue;
 
-        // 5. Reject any leftover C type keywords, function names, or struct names in RHS
+        // Reject leftover C type keywords, function names, or struct names in RHS.
         for (const auto& tok : pm.tokens) {
             if (isIdentifierTokenStr(tok.text)) {
                 if (isCTypeKeyword(tok.text) || visitedFunctions_.contains(tok.text) ||
@@ -1530,7 +1539,8 @@ void CParser::resolveMacros(CHeaderModel& model) {
         parsed.push_back(std::move(pm));
     }
 
-    // 6. Fixed-point validation: only allow macros whose referenced identifiers are known enums or valid macros
+    // Fixed-point prune: keep only macros whose referenced identifiers resolve to known
+    // enum constants or other surviving macros.
     std::unordered_set<std::string> validMacroNames;
     for (const auto& pm : parsed) {
         validMacroNames.insert(pm.name);
@@ -1551,7 +1561,7 @@ void CParser::resolveMacros(CHeaderModel& model) {
         }
     }
 
-    // 7. Classify surviving macros (BND-01 & BND-08) and emit in order
+    // Classify surviving macros and emit in source order.
     for (auto& pm : parsed) {
         if (!pm.valid) continue;
 
@@ -1590,7 +1600,7 @@ void CParser::resolveMacros(CHeaderModel& model) {
         } else if (litIdx + 1 == hi && pm.tokens[litIdx].kind == CXToken_Literal) {
             std::string& tokText = pm.tokens[litIdx].text;
             bool isHex = tokText.starts_with("0x") || tokText.starts_with("0X");
-            // BND-01: Classify hex literals BEFORE checking float 'f'/'F'/'e+' suffixes
+            // Check hex float syntax before integer suffix stripping so 0x...f stays an integer.
             if (isHex) {
                 FloatLiteralInfo fl = inspectFloatToken(tokText);
                 if (fl.isFloatLiteral) {
@@ -1790,7 +1800,8 @@ std::string CParser::remapTypeString(const std::string& typeStr) const {
         baseName = (uit != enumUnderlyingTypes_.end()) ? uit->second : "int";
     }
 
-    // Check if baseName is an external opaque handle behind a pointer (BND-12)
+    // Collapse external undefined opaque structs behind pointers to *void when requested
+    // or when the external type is excluded by --prefix.
     if (!prefixQuals.empty() && !visitedStructs_.contains(baseName) && opaqueStructs_.contains(baseName)) {
         bool isExt = externalOpaqueCandidates_.contains(baseName) ||
                      (!options_.prefixFilter.empty() && !baseName.starts_with(options_.prefixFilter));
@@ -1806,7 +1817,7 @@ std::string CParser::remapTypeString(const std::string& typeStr) const {
 }
 
 void CParser::resolveSecondPass(CHeaderModel& model) {
-    // 1. Resolve USR-tracked forward typedefs and anonymous struct typedefs
+    // Resolve USR-tracked forward typedefs and name anonymous structs from their aliases.
     for (const auto& [usr, aliases] : typedefAliasesForUsr_) {
         if (aliases.empty()) continue;
         if (usrToStructIndex_.contains(usr)) {
@@ -1843,7 +1854,7 @@ void CParser::resolveSecondPass(CHeaderModel& model) {
                        [](const CStruct& s) { return s.name.empty(); }),
         model.structs.end());
 
-    // 2. Remap all field/param/return/typedef type references
+    // Remap field, parameter, return, and typedef type references through resolved aliases.
     for (auto& st : model.structs) {
         for (auto& f : st.fields) {
             f.type.tamarinType = remapTypeString(f.type.tamarinType);
@@ -1859,7 +1870,7 @@ void CParser::resolveSecondPass(CHeaderModel& model) {
         td.targetType.tamarinType = remapTypeString(td.targetType.tamarinType);
     }
 
-    // 3. Collect only opaque structs that are actually referenced after remapping
+    // Synthesize 1-byte stubs only for opaque structs still referenced after remapping.
     std::unordered_set<std::string> stillNeededOpaque;
     auto checkTypeRef = [&](const std::string& typeStr) {
         std::string mainType = typeStr;
@@ -1932,6 +1943,7 @@ bool CParser::parse(CHeaderModel& outModel, std::string& outError) {
         args.push_back(extra.c_str());
     }
 
+    // DetailedPreprocessingRecord enables macro cursors; SkipFunctionBodies avoids parsing impls.
     unsigned flags = CXTranslationUnit_DetailedPreprocessingRecord |
                      CXTranslationUnit_SkipFunctionBodies;
 
@@ -1950,6 +1962,7 @@ bool CParser::parse(CHeaderModel& outModel, std::string& outError) {
         return false;
     }
 
+    // Ignore non-fatal libclang diagnostics so headers with partial include graphs still parse.
     unsigned numDiag = clang_getNumDiagnostics(tu_);
     for (unsigned i = 0; i < numDiag; ++i) {
         CXDiagnostic diag = clang_getDiagnostic(tu_, i);

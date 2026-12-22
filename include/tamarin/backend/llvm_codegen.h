@@ -1,6 +1,4 @@
-// ============================================================================
-// llvm_codegen.h - Lowers Tamarin IR to LLVM IR and produces native executables
-// ============================================================================
+// llvm_codegen.h - Lowers Tamarin IR to LLVM IR and native artifacts.
 #pragma once
 
 #include "tamarin/ir/ir.h"
@@ -19,6 +17,7 @@
 
 namespace tamarin::backend {
 
+/// Deduplication key for `!llvm.loop` metadata hints attached to backedges.
 struct LoopMetaKey {
     int32_t unrollCount = 0;
     int32_t vectorizeWidth = 0;
@@ -34,29 +33,41 @@ struct LoopMetaKey {
     }
 };
 
+/// Selects dynamic or static C/C++ runtime linkage for native outputs.
 enum class CrtLinkage {
     Dynamic,
     Static
 };
 
+/// Lowers a Tamarin `IRModule` to LLVM IR and compiles it via clang.
 class LLVMCodeGen {
 public:
+    /// Create a code generator targeting the given module and optional clang binary.
     explicit LLVMCodeGen(const ir::IRModule& module, DiagnosticEngine& diag, std::string clangPath = "");
 
+    /// Override the clang executable path and invalidate any cached version probe.
     void setClangPath(std::string path);
+    /// Return the active clang executable path.
     const std::string& getClangPath() const;
 
+    /// Set the target triple used for datalayout, ABI classification, and clang flags.
     void setTargetTriple(target::TargetTriple triple) { targetTriple_ = std::move(triple); }
+    /// Parse and set the target triple string.
     void setTargetTriple(std::string_view tripleStr) { targetTriple_ = target::TargetTriple::parse(tripleStr); }
+    /// Return the active target triple.
     const target::TargetTriple& getTargetTriple() const { return targetTriple_; }
 
+    /// Set the target CPU/arch override (`-mcpu=` on AArch64, `-march=` on x86_64).
     void setTargetCPU(std::string cpu) { targetCPU_ = std::move(cpu); }
+    /// Return the configured target CPU/arch override.
     const std::string& getTargetCPU() const { return targetCPU_; }
 
+    /// Enable or disable debug metadata (`DWARF` on Unix, `CodeView` on Windows).
     void setDebugInfo(bool enable, std::string sourceFile = "") {
         debugInfo_ = enable;
         debugSourceFile_ = std::move(sourceFile);
     }
+    /// Return whether debug info emission is enabled.
     bool getDebugInfo() const { return debugInfo_; }
 
     /// Emit LLVM IR assembly (.ll) to the given output stream.
@@ -95,23 +106,36 @@ public:
                                 const std::filesystem::path& libPath,
                                 int optLevel = 0);
 
+    /// Toggle runtime region memory statistics output at region destruction.
     void setEnableMemoryStats(bool enable) { enableMemoryStats_ = enable; }
+    /// Return whether region memory statistics reporting is enabled.
     bool isMemoryStatsEnabled() const { return enableMemoryStats_; }
 
+    /// Enable LLVM `fast` math flags and clang `-ffast-math`.
     void setFastMath(bool enable) { fastMath_ = enable; }
+    /// Return whether fast-math lowering is enabled.
     bool isFastMath() const { return fastMath_; }
 
+    /// Configure dynamic or static C/C++ runtime linkage.
     void setCrtLinkage(CrtLinkage linkage) { crtLinkage_ = linkage; }
+    /// Return the configured C/C++ runtime linkage mode.
     CrtLinkage getCrtLinkage() const { return crtLinkage_; }
+    /// Return true when static runtime linkage is selected.
     bool isStaticLinkage() const { return crtLinkage_ == CrtLinkage::Static; }
 
+    /// Set native libraries to pass when linking executables or shared libraries.
     void setLinkLibraries(std::vector<std::string> libs) { linkLibs_ = std::move(libs); }
+    /// Return configured native link libraries.
     const std::vector<std::string>& getLinkLibraries() const { return linkLibs_; }
 
+    /// Set native library search directories (`-L`, plus `-rpath` on non-Windows).
     void setLinkDirectories(std::vector<std::string> dirs) { linkDirs_ = std::move(dirs); }
+    /// Return configured native library search directories.
     const std::vector<std::string>& getLinkDirectories() const { return linkDirs_; }
 
+    /// Set extra raw linker flags forwarded to clang.
     void setLinkerFlags(std::vector<std::string> flags) { linkerFlags_ = std::move(flags); }
+    /// Return configured extra linker flags.
     const std::vector<std::string>& getLinkerFlags() const { return linkerFlags_; }
 
     /// Formats native library directories, library names, and linker flags for the compiler/linker command.
@@ -131,12 +155,12 @@ private:
 
     /// Unified target C ABI lowering classification for parameters and returns.
     enum class CABIKind {
-        Direct,
-        ZeroExtBool,
-        CoerceSingle,
-        CoercePair,
-        IndirectPtr,
-        SRet
+        Direct,       // Pass/return using the lowered LLVM type directly.
+        ZeroExtBool,  // Pass/return i1 with zeroext to match C _Bool ABI.
+        CoerceSingle, // Pack small aggregate into one scalar/array register type.
+        CoercePair,   // Split 9-16B SysV aggregate across two eightbyte types.
+        IndirectPtr,  // Pass aggregate via caller-allocated pointer (byval on SysV).
+        SRet          // Return aggregate via hidden caller-allocated sret pointer.
     };
 
     struct CABIArgSpec {

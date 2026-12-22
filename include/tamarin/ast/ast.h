@@ -1,6 +1,4 @@
-// ============================================================================
-// ast.h - Tamarin Abstract Syntax Tree node definitions
-// ============================================================================
+// ast.h - Tamarin Abstract Syntax Tree node definitions.
 #pragma once
 
 #include "tamarin/source/source_location.h"
@@ -14,7 +12,7 @@
 
 namespace tamarin::ast {
 
-// ── Forward declarations ────────────────────────────────────────────────────
+// Forward declarations
 struct Expr;
 struct Stmt;
 struct TypeNode;
@@ -23,9 +21,7 @@ using ExprPtr = std::unique_ptr<Expr>;
 using StmtPtr = std::unique_ptr<Stmt>;
 using TypePtr = std::unique_ptr<TypeNode>;
 
-// ═══════════════════════════════════════════════════════════════════════════
-//  TYPE NODES
-// ═══════════════════════════════════════════════════════════════════════════
+// Type nodes
 
 enum class PrimitiveKind {
   Void,
@@ -75,6 +71,7 @@ enum class TypeNodeKind {
   Task
 };
 
+/// Base node for all parsed type expressions.
 struct TypeNode {
   TypeNodeKind kind;
   SourceLocation loc;
@@ -157,9 +154,7 @@ struct FunctionTypeNode : TypeNode {
         returnType(std::move(ret)) {}
 };
 
-// ═══════════════════════════════════════════════════════════════════════════
-//  EXPRESSIONS
-// ═══════════════════════════════════════════════════════════════════════════
+// Expressions
 
 enum class ExprKind {
   IntLiteral,
@@ -237,6 +232,7 @@ enum class AssignOp {
   ShrAssign,
 };
 
+/// Base node for all value-producing expressions.
 struct Expr {
   ExprKind kind;
   SourceLocation loc;
@@ -317,7 +313,7 @@ struct CallExpr : Expr {
   std::string callee;
   std::vector<TypePtr> typeArgs;
   std::vector<ExprPtr> args;
-  ExprPtr calleeExpr = nullptr;
+  ExprPtr calleeExpr = nullptr; // non-null for indirect calls (callee is "<indirect>")
   CallExpr(std::string name, std::vector<ExprPtr> a, SourceLocation l)
       : Expr(ExprKind::Call, l), callee(std::move(name)), args(std::move(a)) {}
   CallExpr(std::string name, std::vector<TypePtr> tArgs, std::vector<ExprPtr> a,
@@ -418,9 +414,7 @@ struct TupleIndexExpr : Expr {
       : Expr(ExprKind::TupleIndex, l), tuple(std::move(t)), index(idx) {}
 };
 
-// ═══════════════════════════════════════════════════════════════════════════
-//  STATEMENTS
-// ═══════════════════════════════════════════════════════════════════════════
+// Statements
 
 enum class StmtKind {
   VarDecl,
@@ -443,6 +437,7 @@ enum class StmtKind {
   Defer,
 };
 
+/// Base node for all executable statements and local declarations.
 struct Stmt {
   StmtKind kind;
   SourceLocation loc;
@@ -459,7 +454,7 @@ struct VarDeclStmt : Stmt {
   bool isConst;
   bool isArray;                    // true if declared with [] suffix
   ExprPtr arraySize;               // for fixed [N], nullptr for inferred []
-  int64_t evaluatedArraySize = -1; // compile-time evaluated constant size
+  int64_t evaluatedArraySize = -1; // -1 until sema folds a constant array bound
   VarDeclStmt(TypePtr ty, std::string n, ExprPtr init, bool cnst, bool arr,
               ExprPtr arrSize, SourceLocation l)
       : Stmt(StmtKind::VarDecl, l), type(std::move(ty)), name(std::move(n)),
@@ -707,9 +702,7 @@ struct SizeofExpr : Expr {
       : Expr(ExprKind::Sizeof, l), targetExpr(std::move(expr)) {}
 };
 
-// ═══════════════════════════════════════════════════════════════════════════
-//  TOP-LEVEL DECLARATIONS
-// ═══════════════════════════════════════════════════════════════════════════
+// Top-level declarations
 
 enum class DeclKind { Function, Struct, Enum, Const, Var, Trait, Impl };
 
@@ -749,9 +742,7 @@ struct AwaitExpr : Expr {
       : Expr(ExprKind::Await, l), operand(std::move(op)) {}
 };
 
-// ═══════════════════════════════════════════════════════════════════════════
-//  CONDITIONAL COMPILATION (@cfg)
-// ═══════════════════════════════════════════════════════════════════════════
+// Conditional compilation (@cfg)
 
 enum class CfgOp {
   TargetOS,
@@ -761,6 +752,7 @@ enum class CfgOp {
   Not
 };
 
+/// Boolean predicate tree for `@cfg(...)` conditional compilation directives.
 struct CfgExpr {
   CfgOp op;
   std::string value; // e.g. "windows", "linux", "macos", "x86_64", "aarch64"
@@ -811,6 +803,7 @@ struct ImportDecl {
   std::shared_ptr<CfgExpr> cfg = nullptr;
 };
 
+/// Base node for all top-level declarations.
 struct Decl {
   DeclKind kind;
   SourceLocation loc;
@@ -833,7 +826,7 @@ struct FunctionDecl : Decl {
   std::vector<std::string> typeParams;
   std::vector<std::pair<std::string, std::string>> traitBounds;
   std::vector<ParamDecl> params;
-  std::unique_ptr<BlockStmt> body;
+  std::unique_ptr<BlockStmt> body; // nullptr for prototypes and extern declarations
   bool isNoInline = false;
   bool isAlwaysInline = false;
   bool isExtern = false;
@@ -923,6 +916,7 @@ struct BaseClassSpec {
   std::vector<TypePtr> typeArgs;
 };
 
+/// Unified AST node for `struct`, `class`, and `interface` declarations.
 struct StructDecl : Decl {
   std::string name;
   std::vector<std::string> typeParams;
@@ -1030,7 +1024,7 @@ struct GlobalVarDecl : Decl {
   bool isConst = false;
   bool isArray = false;
   ExprPtr arraySize;               // nullptr for inferred or unsized
-  int64_t evaluatedArraySize = -1; // compile-time evaluated constant size
+  int64_t evaluatedArraySize = -1; // -1 until sema folds a constant array bound
   bool isExtern = false;
   bool isStatic = false;
   std::string linkage;
@@ -1041,8 +1035,9 @@ struct GlobalVarDecl : Decl {
         arraySize(std::move(arrSize)), evaluatedArraySize(-1) {}
 };
 
-// ── Program ─────────────────────────────────────────────────────────────────
+// Program
 
+/// Parsed translation unit containing leading imports and top-level declarations.
 struct Program {
   std::vector<ImportDecl> imports;
   std::vector<DeclPtr> decls;

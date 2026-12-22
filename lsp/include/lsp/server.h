@@ -1,6 +1,4 @@
-// ============================================================================
-// server.h - Tamarin LSP Server core orchestrator
-// ============================================================================
+// Core LSP lifecycle orchestrator and request/notification dispatcher.
 #pragma once
 
 #include "lsp/json.h"
@@ -17,6 +15,7 @@
 
 namespace tamarin::lsp {
 
+/// LSP session lifecycle states (`initialize` -> `shutdown` -> `exit`).
 enum class ServerState {
     Uninitialized,
     Initialized,
@@ -24,40 +23,37 @@ enum class ServerState {
     Exited
 };
 
+/// Runs the JSON-RPC 2.0 session loop over an `LspTransport`.
 class LspServer {
 public:
     explicit LspServer(LspTransport& transport);
     ~LspServer() = default;
 
-    /// Enter the main JSON-RPC message processing loop.
-    /// Returns the process exit code (0 on normal exit, 1 on abnormal exit).
+    /// Runs the blocking message loop; returns 0 after `shutdown`+`exit`, or 1 otherwise.
     int run();
 
-    /// Process a single incoming raw message payload.
-    /// Useful for testing without blocking in run().
+    /// Dispatches one raw JSON-RPC payload (object or batch array); exposed for direct testing.
     bool processMessage(std::string_view payload);
 
-    /// Server state query.
+    /// Current lifecycle state.
     [[nodiscard]] ServerState state() const noexcept { return state_; }
 
-    /// Virtual File System access
     [[nodiscard]] const Vfs& vfs() const noexcept { return vfs_; }
     [[nodiscard]] Vfs& vfs() noexcept { return vfs_; }
 
-    /// Document analyzer access
     [[nodiscard]] const DocumentAnalyzer& analyzer() const noexcept { return analyzer_; }
     [[nodiscard]] DocumentAnalyzer& analyzer() noexcept { return analyzer_; }
 
-    /// Run analysis pipeline and publish diagnostic squiggles
+    /// Re-analyzes `uri` with VFS overlays, publishes diagnostics, and refreshes the cache.
     void analyzeAndPublish(const std::string& uri);
 
-    /// Publish diagnostics for a document.
+    /// Emits `textDocument/publishDiagnostics` for `uri`.
     bool publishDiagnostics(const std::string& uri, const std::vector<Diagnostic>& diagnostics);
 
-    /// Send an arbitrary notification to the client.
+    /// Serializes and sends a JSON-RPC notification.
     bool sendNotification(const JsonRpcNotification& notif);
 
-    /// Send a response to the client.
+    /// Serializes and sends a JSON-RPC response.
     bool sendResponse(const JsonRpcResponse& resp);
 
 private:

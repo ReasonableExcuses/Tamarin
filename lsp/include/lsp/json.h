@@ -1,6 +1,4 @@
-// ============================================================================
-// json.h - Lightweight JSON DOM for Language Server Protocol (LSP)
-// ============================================================================
+// Lightweight JSON DOM, parser, and serializer for LSP messages.
 #pragma once
 
 #include <cstdint>
@@ -12,6 +10,7 @@
 
 namespace tamarin::lsp {
 
+/// Discriminated tag for a `JsonValue` node.
 enum class JsonType {
     Null,
     Bool,
@@ -22,9 +21,11 @@ enum class JsonType {
     Object
 };
 
+/// Order-preserving JSON value used for JSON-RPC 2.0 payloads.
 class JsonValue {
 public:
     using Array = std::vector<JsonValue>;
+    /// Stored as a vector rather than a map to preserve insertion order with small LSP objects.
     using Object = std::vector<std::pair<std::string, JsonValue>>;
 
     // Constructors
@@ -74,6 +75,7 @@ public:
         static const Array empty;
         return isArray() ? arrVal_ : empty;
     }
+    /// Mutates this node into an Array and clears existing elements if it is not already an Array.
     [[nodiscard]] Array& asArray() {
         if (!isArray()) { type_ = JsonType::Array; arrVal_.clear(); }
         return arrVal_;
@@ -82,6 +84,7 @@ public:
         static const Object empty;
         return isObject() ? objVal_ : empty;
     }
+    /// Mutates this node into an Object and clears existing entries if it is not already an Object.
     [[nodiscard]] Object& asObject() {
         if (!isObject()) { type_ = JsonType::Object; objVal_.clear(); }
         return objVal_;
@@ -101,8 +104,9 @@ public:
 
     void push_back(JsonValue val);
 
-    // Serialization & Parsing
+    /// Serializes to UTF-8 JSON; non-finite floats are emitted as `null`.
     [[nodiscard]] std::string serialize(bool pretty = false) const;
+    /// Parses a single RFC 8259 JSON value, enforcing a maximum nesting depth and rejecting trailing input.
     static std::optional<JsonValue> parse(std::string_view json, std::string* error = nullptr);
 
     // Factory helpers

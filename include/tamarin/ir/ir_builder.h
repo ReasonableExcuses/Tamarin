@@ -1,6 +1,4 @@
-// ============================================================================
-// ir_builder.h - Lowers typed AST to Tamarin Intermediate Representation
-// ============================================================================
+// ir_builder.h - Lowering from typed AST to Tamarin IR.
 #pragma once
 
 #include "tamarin/ast/ast.h"
@@ -21,6 +19,7 @@ namespace tamarin::driver {
 
 namespace tamarin::ir {
 
+/// Lexical variable entry tracking storage slot, array length metadata, and drop flag.
 struct Binding {
     ValueId ptr = InvalidValue;
     const sema::Type* type = nullptr;
@@ -31,6 +30,7 @@ struct Binding {
     ValueId dropFlag = InvalidValue;
 };
 
+/// Active loop or switch target used to resolve break/continue and unwind cleanup scopes.
 struct LoopTarget {
     std::string breakLabel;
     std::string continueLabel;
@@ -39,6 +39,7 @@ struct LoopTarget {
     bool isSwitch = false;
 };
 
+/// Lowers type-checked AST declarations, statements, and expressions into TIR.
 class IRBuilder {
 public:
     explicit IRBuilder(sema::TypeChecker& checker);
@@ -99,7 +100,7 @@ private:
     void markVariableMoved(const std::string& name);
     void markVariableReassigned(const std::string& name, ValueId ptr, const sema::Type* ty);
 
-    // ── Shared lowering & operator helpers ────────────────────────────
+    // Shared lowering and operator helpers.
     ValueId lowerCallArg(ast::Expr& argExpr, const sema::Type* expectedParamTy);
     ValueId lowerConstructRecord(const sema::Type& recTy, const std::vector<ast::ExprPtr>& args);
     ValueId emitCompoundAssign(ValueId ptr,
@@ -116,12 +117,12 @@ private:
     bool evalFloatConstExpr(const ast::Expr& expr, double& outVal) const;
     bool evalStringConstExpr(const ast::Expr& expr, std::string& outVal) const;
 
-    // ── Object construction helpers ──────────────────────────────────
+    // Object construction helpers.
     bool needsDefaultConstruction(const sema::Type* type) const;
     void constructDefaultObject(ValueId objPtr, const sema::Type* type);
     void constructArrayElements(ValueId arrayBasePtr, const sema::Type* elemTy, int64_t startIndex, int64_t count);
 
-    // ── Instruction emission helpers ──────────────────────────────────
+    // Instruction emission helpers.
     ValueId nextValueId();
     std::string nextLabel(const std::string& prefix = "bb");
 
@@ -132,7 +133,7 @@ private:
     bool isBlockTerminated(const BasicBlock* block) const noexcept;
     bool isCurrentBlockTerminated() const noexcept;
 
-    // ── Scoped Binding Management ─────────────────────────────────────
+    // Scoped binding management.
     void pushScope();
     void popScope();
     void setBinding(const std::string& name, Binding binding);
@@ -144,7 +145,7 @@ private:
     ValueId emitFloatConstant(double val, const sema::Type* ty = nullptr);
     ValueId emitBoolConstant(bool val);
 
-    // ── State ─────────────────────────────────────────────────────────
+    // Builder state.
     sema::TypeChecker& checker_;
     IRModule* currentModule_ = nullptr;
     IRFunction* currentFunction_ = nullptr;
@@ -158,13 +159,14 @@ private:
     // Scoped variable bindings stack
     std::vector<std::unordered_map<std::string, Binding>> scopeStack_;
 
-    // RAII Cleanup Stack
+    // RAII cleanup stack (unwound in reverse order on scope exit, break, continue, and return).
     enum class CleanupKind { Destructor, RegionDestroy, SlabDestroy, TaskScopeEnd, TaskFree, Defer };
     struct CleanupItem {
         CleanupKind kind = CleanupKind::Destructor;
         ValueId ptr = InvalidValue;
         const sema::Type* type = nullptr;
         std::string varName;
+        /// Runtime liveness flag for conditionally moved values; InvalidValue uses static isMoved.
         ValueId dropFlag = InvalidValue;
         bool isMoved = false;
         const ast::Stmt* deferStmt = nullptr;

@@ -1,6 +1,4 @@
-// ============================================================================
-// monomorphizer.cpp - Zero-Cost Monomorphizer & AST Type Substitutor
-// ============================================================================
+// monomorphizer.cpp - Generic AST cloning, type substitution, and name mangling.
 
 #include "tamarin/sema/monomorphizer.h"
 #include <algorithm>
@@ -9,8 +7,8 @@ namespace tamarin::sema {
 
 using namespace ast;
 
-// ── Mangling & Depth Helpers ────────────────────────────────────────────────
-
+// Mangling and recursion-depth guards.
+// Guard recursive AST/type walks so cyclic generic expansions terminate cleanly.
 static constexpr int MAX_MONO_DEPTH = 256;
 
 static ast::TypePtr typeToASTTypeNodeImpl(const Type* type, SourceLocation loc, int depth);
@@ -18,6 +16,7 @@ static ast::TypePtr substituteTypeImpl(const ast::TypeNode* node, const TypeSubs
 static ast::ExprPtr substituteExprImpl(const ast::Expr* expr, const TypeSubstMap& subst, int depth);
 static ast::StmtPtr substituteStmtImpl(const ast::Stmt* stmt, const TypeSubstMap& subst, int depth);
 
+// Encode punctuation into alphanumeric tokens so specialized names stay valid C/LLVM identifiers.
 static std::string sanitizeMangleIdent(const std::string& str) {
     std::string out;
     out.reserve(str.size() + 8);
@@ -211,6 +210,7 @@ static std::string mangleTypeNodeImpl(const ast::TypeNode* node, int depth) {
     return "unknown";
 }
 
+// Canonical specialization name: <baseName>__<mangledArg1>__<mangledArg2>...
 std::string Monomorphizer::mangleSpecialization(
     const std::string& baseName,
     const std::vector<const Type*>& typeArgs) {
@@ -305,7 +305,7 @@ static ast::TypePtr typeToASTTypeNodeImpl(const Type* type, SourceLocation loc, 
     }
 }
 
-// ── Type Substitution ───────────────────────────────────────────────────────
+// Type substitution.
 
 ast::TypePtr Monomorphizer::substituteType(const ast::TypeNode* node, const TypeSubstMap& subst) {
     return substituteTypeImpl(node, subst, 0);
@@ -386,7 +386,7 @@ static ast::TypePtr substituteTypeImpl(const ast::TypeNode* node, const TypeSubs
     return nullptr;
 }
 
-// ── Expression Substitution ────────────────────────────────────────────────
+// Expression substitution.
 
 ast::ExprPtr Monomorphizer::substituteExpr(const ast::Expr* expr, const TypeSubstMap& subst) {
     return substituteExprImpl(expr, subst, 0);
@@ -657,7 +657,7 @@ static ast::ExprPtr substituteExprImpl(const ast::Expr* expr, const TypeSubstMap
     return nullptr;
 }
 
-// ── Statement Substitution ─────────────────────────────────────────────────
+// Statement substitution.
 
 ast::StmtPtr Monomorphizer::substituteStmt(const ast::Stmt* stmt, const TypeSubstMap& subst) {
     return substituteStmtImpl(stmt, subst, 0);
@@ -838,7 +838,7 @@ static ast::StmtPtr substituteStmtImpl(const ast::Stmt* stmt, const TypeSubstMap
     return nullptr;
 }
 
-// ── Declaration Monomorphization ───────────────────────────────────────────
+// Declaration monomorphization (deep-clones templates and clears free type params).
 
 std::unique_ptr<ast::FunctionDecl> Monomorphizer::monomorphizeFunction(
     const ast::FunctionDecl& templateFn,

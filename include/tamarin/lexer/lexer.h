@@ -1,6 +1,4 @@
-// ============================================================================
-// lexer.h - Tamarin lexer: transforms source text into a token stream
-// ============================================================================
+// lexer.h - Tamarin source lexer producing a token stream.
 #pragma once
 
 #include "tamarin/lexer/token.h"
@@ -13,25 +11,25 @@
 
 namespace tamarin::lexer {
 
-/// Transforms Tamarin source text into a stream of tokens.
+/// Converts a SourceManager buffer into a stream of positioned tokens.
 class Lexer {
 public:
     Lexer(const SourceManager& sm, SourceFileId fileId, DiagnosticEngine& diag);
 
-    /// Lex the next token and return it.
+    /// Consume and return the next token (draining any peeked tokens first).
     [[nodiscard]] Token nextToken();
 
-    /// Peek at the next token without consuming it.
+    /// Return the n-th upcoming token (0 = next) without consuming it.
     [[nodiscard]] const Token& peek(size_t n = 0);
 
 private:
-    // ── Character access ──────────────────────────────────────────────
+    // Character access
     [[nodiscard]] char current() const noexcept;
     [[nodiscard]] char peekChar(int offset = 1) const noexcept;
     char advance() noexcept;
     [[nodiscard]] bool isAtEnd() const noexcept;
 
-    // ── Scanning helpers ──────────────────────────────────────────────
+    // Scanning helpers
     void skipWhitespace();
     void skipLineComment();
     bool skipBlockComment();
@@ -49,10 +47,10 @@ private:
     SourceLocation locationAt(uint32_t offset) const;
     void skipIntegerSuffix();
 
-    // ── Keyword map ───────────────────────────────────────────────────
+    // Keyword map
     static const std::unordered_map<std::string_view, TokenKind> keywords_;
 
-    // ── State ─────────────────────────────────────────────────────────
+    // State
     const SourceManager& sm_;
     SourceFileId         fileId_;
     DiagnosticEngine&    diag_;

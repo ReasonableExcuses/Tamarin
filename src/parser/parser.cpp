@@ -1,6 +1,4 @@
-// ============================================================================
-// parser.cpp - Tamarin recursive descent parser implementation
-// ============================================================================
+// parser.cpp - Tamarin recursive-descent parser implementation.
 
 #include "tamarin/parser/parser.h"
 #include <cctype>
@@ -15,6 +13,7 @@ using namespace ast;
 
 namespace {
 
+// Temporarily registers generic type parameters in knownTypes_ for the current scope.
 struct KnownTypesGuard {
     std::unordered_set<std::string, TransparentStringHash, std::equal_to<>>& set;
     std::vector<std::string> inserted;
@@ -139,9 +138,7 @@ Parser::Parser(Lexer& lex, DiagnosticEngine& diag)
     typedefScopes_.emplace_back();
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-//  Token utilities
-// ═══════════════════════════════════════════════════════════════════════════
+// Token utilities
 
 const Token& Parser::peek() { return current_; }
 
@@ -202,6 +199,7 @@ Token Parser::expect(TokenKind kind, const std::string& msg) {
     return advance();
 }
 
+// Split '>>' in-place into '>' so nested generic lists (e.g. Vec<Vec<int>>) close cleanly.
 bool Parser::expectClosingAngle(const std::string& msg) {
     if (check(TokenKind::Gt)) {
         advance();
@@ -223,9 +221,7 @@ void Parser::error(const std::string& msg) {
     throw std::runtime_error("parse error");
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-//  Type checking helper
-// ═══════════════════════════════════════════════════════════════════════════
+// Type checking helpers
 
 bool Parser::isTypeNameKind(TokenKind k) const {
     return k == TokenKind::Auto || k == TokenKind::Fn ||
@@ -409,7 +405,7 @@ bool Parser::isTypeName() {
             return false;
         }
         if (after == TokenKind::LBracket) {
-            // Only a type (e.g. Point[3] pts;) if after balanced [...] (and optional */&) comes an identifier!
+            // Treat as a type (e.g. Point[3] pts;) only if balanced [...] (and */&) precedes an identifier.
             size_t kIdx = idx;
             while (kIdx < 64) {
                 auto tk = lex_.peek(kIdx).kind;
@@ -733,9 +729,7 @@ bool Parser::isCastAhead() {
     return false;
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-//  Type parsing
-// ═══════════════════════════════════════════════════════════════════════════
+// Type parsing
 
 const TypeNode* Parser::lookupTypedef(std::string_view name) const {
     for (auto it = typedefScopes_.rbegin(); it != typedefScopes_.rend(); ++it) {
@@ -985,9 +979,7 @@ TypePtr Parser::parseType() {
     return baseType;
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-//  Program and declarations
-// ═══════════════════════════════════════════════════════════════════════════
+// Program and declarations
 
 ast::ImportDecl Parser::parseImport() {
     auto loc = current_.location;
@@ -1117,7 +1109,7 @@ Program Parser::parseProgram() {
         }
     };
 
-    // 1. Imports at the beginning of the file (can have @cfg)
+    // Leading imports (may carry @cfg attributes)
     while (true) {
         if (check(TokenKind::Import)) {
             try {
@@ -1155,7 +1147,7 @@ Program Parser::parseProgram() {
         }
     }
 
-    // 2. Declarations
+    // Top-level declarations (iterOff guards ensure forward progress on recovery)
     while (!check(TokenKind::Eof)) {
         auto iterOff = current_.location.offset;
         try {
@@ -1945,7 +1937,7 @@ DeclPtr Parser::parseFunctionDecl(TypePtr retType, const std::string& name,
 
     std::unique_ptr<BlockStmt> body = nullptr;
     if (match(TokenKind::Semicolon)) {
-        // Prototype / forward declaration / extern declaration without body
+        // Bodyless prototype/extern declaration.
         isExtern = true;
     } else {
         body = parseBlock();
@@ -2025,9 +2017,7 @@ ParamDecl Parser::parseParam() {
     };
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-//  Statements
-// ═══════════════════════════════════════════════════════════════════════════
+// Statements
 
 std::unique_ptr<BlockStmt> Parser::parseBlock() {
     if (++stmtDepth_ > MAX_STMT_DEPTH) {
@@ -2059,9 +2049,7 @@ std::unique_ptr<BlockStmt> Parser::parseBlock() {
                     if (s.contains(name)) { stillVisible = true; break; }
                 }
                 if (!stillVisible) {
-                    // Only erase names introduced solely as block-local typedefs
-                    // (keep global struct/enum names untouched — simple safe heuristic:
-                    // don't erase if already used outside, which can't happen for new locals).
+                    // Remove block-local typedef names once no outer typedef scope shadows them.
                     known.erase(name);
                 }
             }
@@ -2216,6 +2204,7 @@ StmtPtr Parser::parseStmt() {
         case TokenKind::Defer:     return parseDeferStmt();
         case TokenKind::Typedef:
             parseTypedef(true);
+            // Return an empty block as a no-op placeholder statement.
             return std::make_unique<BlockStmt>(std::vector<StmtPtr>{}, current_.location);
         case TokenKind::For:       return parseForStmt();
         case TokenKind::Parallel:  return parseParallelForStmt();
@@ -2261,9 +2250,7 @@ StmtPtr Parser::parseVarDeclOrExprStmt(bool isConst) {
 
     if (isConst) advance(); // consume 'const'
 
-    // Try to parse as variable declaration
-    // We need to distinguish "int x = ..." from "x + y;"
-    // If we see a type keyword followed by identifier, it's a decl
+    // Caller has already verified a type prefix or const qualifier starts a declaration.
     auto type = parseType();
     if (isConst && type && type->kind == TypeNodeKind::Reference) {
         static_cast<ReferenceTypeNode*>(type.get())->isConst = true;
@@ -2816,14 +2803,14 @@ MatchPattern Parser::parseMatchPattern() {
     MatchPattern pat;
     pat.loc = current_.location;
 
-    // 1. Wildcard '_'
+    // Wildcard '_'
     if (check(TokenKind::Identifier) && current_.text == "_") {
         advance();
         pat.kind = MatchPatternKind::Wildcard;
         return pat;
     }
 
-    // 2. Negative numeric literal (-42, -3.14)
+    // Negative numeric literal (-42, -3.14)
     if (match(TokenKind::Minus)) {
         if (check(TokenKind::IntLiteral)) {
             int64_t v = current_.intValue();
@@ -2849,7 +2836,7 @@ MatchPattern Parser::parseMatchPattern() {
         return pat;
     }
 
-    // 3. Literals (including null)
+    // Literals (including null)
     if (check(TokenKind::IntLiteral) || check(TokenKind::FloatLiteral) ||
         check(TokenKind::StringLiteral) || check(TokenKind::CharLiteral) ||
         check(TokenKind::True) || check(TokenKind::False) || check(TokenKind::Null)) {
@@ -2858,7 +2845,7 @@ MatchPattern Parser::parseMatchPattern() {
         return pat;
     }
 
-    // 3. Identifier: could be Enum::Variant, Variant(bindings), or binding
+    // Identifier: Enum::Variant, Variant(bindings), or variable binding
     if (check(TokenKind::Identifier)) {
         std::string firstId = std::string(current_.text);
         advance();
@@ -2939,9 +2926,7 @@ MatchCase Parser::parseMatchCase() {
     return c;
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-//  Expressions — precedence climbing
-// ═══════════════════════════════════════════════════════════════════════════
+// Expressions (precedence climbing)
 
 ExprPtr Parser::parseExpr() {
     if (++exprDepth_ > MAX_EXPR_DEPTH) {
@@ -3203,10 +3188,8 @@ ExprPtr Parser::parseUnary() {
         }
     }
 
-    // C-style cast: (Type)expr
+    // C-style casts and compound literals are handled in parsePrimary() via isCastAhead().
     if (check(TokenKind::LParen) && isTypeName()) {
-        // Ambiguous: could be (expr) or (Type)expr
-        // For now, skip C-style casts — treat as grouped expression
     }
 
     auto expr = parsePostfix();
@@ -3259,7 +3242,6 @@ ExprPtr Parser::parsePostfix() {
             }
         }
         if (check(TokenKind::LParen)) {
-            // Function call — but only if expr is an identifier
             advance();
             std::vector<ExprPtr> args;
             if (!check(TokenKind::RParen)) {
@@ -3269,7 +3251,7 @@ ExprPtr Parser::parsePostfix() {
             }
             expect(TokenKind::RParen, "expected ')'");
 
-            // Extract callee name from identifier expr
+            // Dispatch Field -> MethodCallExpr, Identifier -> direct CallExpr, else indirect call.
             if (expr->kind == ExprKind::Field) {
                 auto fe = static_cast<FieldExpr*>(expr.get());
                 expr = std::make_unique<MethodCallExpr>(
@@ -3317,6 +3299,7 @@ ExprPtr Parser::parsePostfix() {
                 advance();
                 expr = std::make_unique<TupleIndexExpr>(std::move(expr), idx, loc);
             } else if (check(TokenKind::FloatLiteral)) {
+                // Chained tuple index like `t.0.1` lexes `0.1` as a FloatLiteral; split into two steps.
                 std::string_view txt = current_.text;
                 auto dotPos = txt.find('.');
                 bool validNested = (dotPos != std::string_view::npos && dotPos > 0 && dotPos + 1 < txt.size());
@@ -3401,7 +3384,7 @@ ExprPtr Parser::parsePostfix() {
                 break;
             }
             if (nextK == TokenKind::Minus || nextK == TokenKind::Star || nextK == TokenKind::Amp) {
-                // Disambiguate `f()? * 2` (TryExpr) vs `cond ? *p : q` (TernaryExpr)
+                // Disambiguate `f()? * 2` (TryExpr) vs `cond ? *p : q` (TernaryExpr) by counting ':' past ternaryThenDepth_.
                 int pDepth = 0, bDepth = 0, cDepth = 0;
                 int colonCount = 0;
                 size_t scan = 1;
@@ -3668,7 +3651,7 @@ ExprPtr Parser::parsePrimary() {
         return std::make_unique<StringLiteralExpr>(std::move(val), loc);
     }
 
-    // Char literal (treated as integer constant of character value)
+    // Char literal (decoded from UTF-8 into a single Unicode codepoint IntLiteralExpr)
     if (check(TokenKind::CharLiteral)) {
         auto val = current_.stringValue();
         advance();

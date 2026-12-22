@@ -1,6 +1,4 @@
-// ============================================================================
-// bounds_check_elimination.h - TIR Bounds-Check Elimination (BCE) Pass
-// ============================================================================
+// bounds_check_elimination.h - TIR bounds-check elimination (BCE) pass.
 #pragma once
 
 #include "tamarin/ir/opt/pass.h"
@@ -8,6 +6,7 @@
 
 namespace tamarin::ir::opt {
 
+/// Replaces provably in-bounds BoundsCheck instructions with Nop using RangeAnalysis.
 class BoundsCheckEliminationPass : public TIRFunctionPass {
 public:
     BoundsCheckEliminationPass() = default;
@@ -16,6 +15,7 @@ public:
 
     bool runOnFunction(IRFunction& fn, const sema::TypeContext* typeCtx = nullptr) override;
 
+    /// Total BoundsCheck instructions replaced with Nop since construction or resetStats().
     [[nodiscard]] size_t getEliminatedCount() const noexcept { return eliminatedCount_; }
     void resetStats() noexcept { eliminatedCount_ = 0; }
 

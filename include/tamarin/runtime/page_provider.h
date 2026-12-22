@@ -1,6 +1,4 @@
-// ============================================================================
-// page_provider.h - Operating System Virtual Memory Page Provider Abstraction
-// ============================================================================
+// page_provider.h - OS virtual memory page provider and generational slab ABI.
 #pragma once
 
 #include <cstddef>
@@ -123,7 +121,9 @@ void setPlatformPageProvider(MemoryPageProvider* provider);
 /// Reset platform page provider to default.
 void resetPlatformPageProvider();
 
-// ── Generational Slab Runtime Structures and ABI ────────────────────────────
+// Generational slab runtime structures and ABI.
+// Handles pack (generation << 32) | slot; generation is odd when live, even when free,
+// and 0 is reserved as the invalid handle sentinel.
 struct TamarinSlabChunk {
     uint8_t* slots;              // Chunk slots memory
     uint32_t* generations;       // Chunk generation array
@@ -156,7 +156,7 @@ struct TamarinSlab {
 using TamarinSlabChunk = tamarin::runtime::TamarinSlabChunk;
 using TamarinSlab = tamarin::runtime::TamarinSlab;
 
-// ── C-linkage runtime exports for generated TAMARIN programs ─────────────────
+// C-linkage runtime exports for generated Tamarin programs.
 extern "C" {
 void* __tamarin_runtime_page_reserve(size_t size);
 void* __tamarin_runtime_page_commit(void* base, size_t offset, size_t size);
@@ -166,7 +166,7 @@ size_t __tamarin_runtime_page_size();
 size_t __tamarin_runtime_allocation_granularity();
 size_t __tamarin_runtime_working_set_bytes();
 
-// Thread-local reservation cache and fast small-region pool API
+// Thread-local reservation cache and fast small-region pool (policy: 0 = decommit, 1 = retain).
 void* __tamarin_runtime_rcache_acquire(size_t needed_res, size_t* out_reserved = nullptr, size_t* out_committed = nullptr);
 int32_t __tamarin_runtime_rcache_put(void* base, size_t reserved_size, size_t committed_size, size_t used_size = 0);
 void __tamarin_runtime_rcache_clear();
@@ -174,7 +174,7 @@ void __tamarin_runtime_rcache_set_policy(int32_t policy, size_t memory_cap);
 int32_t __tamarin_runtime_rcache_get_policy();
 size_t __tamarin_runtime_rcache_get_aggregate_committed();
 
-// Thread-local large-chunk and growth-chunk reuse pool API
+// Thread-local large-chunk and growth-chunk reuse pool (policy: 0 = decommit, 1 = retain).
 void* __tamarin_runtime_chunk_cache_acquire(size_t needed_res, size_t* out_reserved = nullptr, size_t* out_committed = nullptr);
 int32_t __tamarin_runtime_chunk_cache_put(void* base, size_t reserved_size, size_t committed_size, size_t used_size = 0);
 void __tamarin_runtime_chunk_cache_clear();
@@ -182,7 +182,7 @@ void __tamarin_runtime_chunk_cache_set_policy(int32_t policy, size_t memory_cap)
 int32_t __tamarin_runtime_chunk_cache_get_policy();
 size_t __tamarin_runtime_chunk_cache_get_aggregate_committed();
 
-// Thread-local sidecar chunk reuse pool API
+// Thread-local sidecar chunk reuse pool (single-slot malloc/free cache).
 void* __tamarin_runtime_sidecar_cache_acquire();
 void __tamarin_runtime_sidecar_cache_put(void* chunk);
 void __tamarin_runtime_sidecar_cache_clear();

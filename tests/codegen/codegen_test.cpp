@@ -2957,6 +2957,39 @@ TAMARIN_TEST(CodeGen, RegionMultiLevelHelperBorrowingAndAggregateExecution) {
     return true;
 }
 
+TAMARIN_TEST(CodeGen, StructRefFromArrayIndexAndPointerDerefExecution) {
+    std::string src =
+        "struct Pair {\n"
+        "    int x;\n"
+        "    int y;\n"
+        "};\n"
+        "void bump(Pair& p, int dx, int dy) {\n"
+        "    p.x = p.x + dx;\n"
+        "    p.y = p.y + dy;\n"
+        "}\n"
+        "void bumpPtr(Pair* ptr) {\n"
+        "    Pair& rd = *ptr;\n"
+        "    rd.x = rd.x + 11;\n"
+        "}\n"
+        "int main() {\n"
+        "    Pair items[3];\n"
+        "    items[0].x = 1; items[0].y = 2;\n"
+        "    items[1].x = 10; items[1].y = 20;\n"
+        "    items[2].x = 100; items[2].y = 200;\n"
+        "    {\n"
+        "        Pair& r = items[1];\n"
+        "        bump(r, 5, 7);\n"
+        "    }\n"
+        "    bumpPtr(&items[2]);\n"
+        "    return (items[1].x == 15 && items[1].y == 27 && items[2].x == 111 && items[2].y == 200) ? 0 : 1;\n"
+        "}\n";
+    int exitCode = -1;
+    std::string out;
+    EXPECT_TRUE(compileAndRunProgram(src, 2, exitCode, out));
+    EXPECT_EQ(exitCode, 0);
+    return true;
+}
+
 // ── v0.5.3 Adaptive Memory Engine & Sparse RAII Tests ───────────────────────
 
 TAMARIN_TEST(PageProvider, WindowsAllocationAndGranularity) {

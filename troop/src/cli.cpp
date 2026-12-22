@@ -1,6 +1,4 @@
-// ============================================================================
-// cli.cpp - Troop CLI Command Parser & Dispatcher
-// ============================================================================
+// cli.cpp - Troop CLI argument parser and command dispatcher.
 #include "troop/cli.h"
 #include "troop/version.h"
 #include "troop/package_manager.h"
@@ -150,7 +148,7 @@ int cliMain(int argc, char* argv[]) {
         return 0;
     }
 
-    // For build, run, test, add, clean: locate troop.toml
+    // Remaining commands require a troop.toml in the working directory or an ancestor.
     auto manifestPath = PackageManager::findManifest();
     if (!manifestPath) {
         std::cerr << "troop: error: could not find `troop.toml` in `"

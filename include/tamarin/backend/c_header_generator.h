@@ -1,6 +1,4 @@
-// ============================================================================
-// c_header_generator.h - Generates C99 headers for exported Tamarin symbols
-// ============================================================================
+// c_header_generator.h - Generates C99 headers for exported Tamarin symbols.
 #pragma once
 
 #include "tamarin/ast/ast.h"
@@ -14,6 +12,7 @@
 
 namespace tamarin::backend {
 
+/// Emits C99 headers declaring exported Tamarin functions, enums, and structs.
 class CHeaderGenerator {
 public:
     explicit CHeaderGenerator(DiagnosticEngine& diag);

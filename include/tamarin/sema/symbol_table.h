@@ -1,6 +1,4 @@
-// ============================================================================
-// symbol_table.h - Scoped symbol table for name resolution
-// ============================================================================
+// symbol_table.h - Lexically scoped symbol table and binding index.
 #pragma once
 
 #include "tamarin/sema/types.h"
@@ -14,11 +12,13 @@
 
 namespace tamarin::sema {
 
+/// Unique monotonic identity assigned to every declared symbol binding.
 using BindingId = uint64_t;
 
+/// Metadata for a resolved variable, parameter, constant, or function binding.
 struct Symbol {
     std::string    name;
-    std::string    mangledName;
+    std::string    mangledName;   // Linker/IR name (module-prefixed for non-main non-extern decls).
     const Type*    type         = nullptr;
     bool           isConst      = false;
     bool           isFunction   = false;
@@ -26,13 +26,14 @@ struct Symbol {
     bool           isPublic     = false;
     bool           isGlobal     = false;
     bool           isAsync      = false;
-    uint64_t       bindingId    = 0;
-    uint64_t       regionId     = 0;
+    uint64_t       bindingId    = 0; // Unique identity for provenance maps across shadowing.
+    uint64_t       regionId     = 0; // Owning lexical region ID, or 0 for stack/global storage.
     ProvenanceSet  provenance;
     std::optional<int64_t> constIntValue;
     SourceLocation loc;
 };
 
+/// Stack of lexical scopes indexed both by name and by BindingId.
 class SymbolTable {
 public:
     SymbolTable();

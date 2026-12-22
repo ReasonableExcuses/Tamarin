@@ -1,7 +1,7 @@
-// ============================================================================
-// std.collections.vec - Production-Grade Growable Contiguous Dynamic Vector
-// ============================================================================
+// std.collections.vec - Growable contiguous dynamic vector (RAII).
 
+// 2x growth capped at INT_MAX; amortized O(1) push.
+// pop/get/set/at/peek trap via -1 index when empty or out-of-bounds.
 public struct Vec<T> {
     T buffer[];
     int length;
@@ -126,6 +126,7 @@ public struct Vec<T> {
         this.length = 0;
     }
 
+    // Borrows backing buffer; invalidated by push/reserve/release.
     T[] as_slice() {
         return this.buffer[0..this.length];
     }

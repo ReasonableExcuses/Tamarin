@@ -1,6 +1,4 @@
-// ============================================================================
-// diagnostic_engine.cpp - Compiler diagnostic formatting and output
-// ============================================================================
+// diagnostic_engine.cpp - Compiler diagnostic formatting and output.
 
 #include "tamarin/diagnostics/diagnostic_engine.h"
 #include "tamarin/source/source_manager.h"
@@ -9,7 +7,7 @@
 
 namespace tamarin {
 
-// ── Severity helpers ────────────────────────────────────────────────────────
+// Severity helpers
 
 const char* severityToString(Severity sev) noexcept {
     switch (sev) {
@@ -20,7 +18,7 @@ const char* severityToString(Severity sev) noexcept {
     return "unknown";
 }
 
-// ── DiagnosticEngine ────────────────────────────────────────────────────────
+// DiagnosticEngine
 
 DiagnosticEngine::DiagnosticEngine(const SourceManager& sm,
                                    std::ostream& os)
@@ -52,7 +50,7 @@ void DiagnosticEngine::report(Severity sev, std::string message) {
 }
 
 void DiagnosticEngine::emit(const Diagnostic& diag) {
-    // ── Header line: filename:line:column: severity: message ─────────────
+    // Header: filename:line:column: severity: message
     if (diag.location.isValid()) {
         os_ << diag.location.filename
             << ':' << diag.location.line
@@ -63,7 +61,7 @@ void DiagnosticEngine::emit(const Diagnostic& diag) {
     os_ << severityToString(diag.severity)
         << ": " << diag.message << "\n\n";
 
-    // ── Source context with caret ────────────────────────────────────────
+    // Source context with caret
     if (!diag.location.isValid() || diag.location.filename.empty()) {
         return;
     }
@@ -77,7 +75,7 @@ void DiagnosticEngine::emit(const Diagnostic& diag) {
         // Print the source line (even if blank so the caret context is preserved)
         os_ << "    " << lineText << "\n\n";
 
-        // Print the caret indicator, respecting tabs and UTF-8 multi-byte characters
+        // Advance caret per tab/UTF-8 lead byte (skipping 10xxxxxx continuations).
         os_ << "    ";
         for (uint32_t c = 0; c + 1 < diag.location.column && c < lineText.size(); ++c) {
             unsigned char ch = static_cast<unsigned char>(lineText[c]);

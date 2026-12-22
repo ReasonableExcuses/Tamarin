@@ -1,6 +1,4 @@
-// ============================================================================
-// std.process - Cross-Platform Subprocess Execution for TAMARIN
-// ============================================================================
+// std.process - Cross-platform shell command execution (commands capped at 1023 bytes).
 import std.string as str;
 
 @cfg(target_os = "windows")

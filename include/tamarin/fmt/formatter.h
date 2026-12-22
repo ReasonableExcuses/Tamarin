@@ -1,6 +1,4 @@
-// ============================================================================
-// formatter.h - Source-code formatter for Tamarin (tamarin fmt)
-// ============================================================================
+// formatter.h - Source-code formatter for Tamarin (tamarin fmt).
 #pragma once
 
 #include <string>
@@ -8,6 +6,7 @@
 
 namespace tamarin::fmt {
 
+/// Configuration for formatSource(). `indentWidth` is clamped to [1, 16].
 struct FormatOptions {
     int indentWidth = 4;
     bool normalizeTrailingNewline = true;

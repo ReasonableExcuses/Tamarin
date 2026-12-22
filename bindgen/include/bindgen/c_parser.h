@@ -1,6 +1,4 @@
-// ============================================================================
-// c_parser.h - C header parser using libclang
-// ============================================================================
+// c_parser.h - libclang-based C header parser.
 
 #pragma once
 
@@ -13,6 +11,7 @@
 
 namespace tamarin::bindgen {
 
+/// Configuration controlling header filtering, Clang flags, and opaque handling.
 struct ParserOptions {
     std::string headerPath;
     std::vector<std::string> includeDirs;
@@ -23,11 +22,13 @@ struct ParserOptions {
     bool externalOpaqueAsVoid = false;
 };
 
+/// Parses a C header via libclang into a normalized `CHeaderModel`.
 class CParser {
 public:
     explicit CParser(ParserOptions options);
     ~CParser();
 
+    /// Parses the configured header, resolves typedef/opaque references, and extracts macro constants.
     bool parse(CHeaderModel& outModel, std::string& outError);
 
 private:

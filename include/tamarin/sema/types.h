@@ -1,6 +1,4 @@
-// ============================================================================
-// types.h - Tamarin type representation for semantic analysis
-// ============================================================================
+// types.h - Semantic type representation, ABI layout queries, and TypeContext.
 #pragma once
 
 #include <cstdint>
@@ -16,6 +14,7 @@ struct Expr;
 
 namespace tamarin::sema {
 
+/// Discriminator for all primitive, aggregate, handle, SIMD, and async types.
 enum class TypeKind {
     Void,
     Bool,
@@ -44,6 +43,7 @@ enum class TypeKind {
 
 struct Type;
 
+/// Layout and payload metadata for one tagged-union enum variant.
 struct EnumVariantType {
     std::string name;
     int32_t tag = 0;
@@ -52,6 +52,7 @@ struct EnumVariantType {
     size_t payloadAlignment = 1;
 };
 
+/// Computed ABI layout and access metadata for one struct/class field.
 struct StructFieldType {
     std::string name;
     const Type* type = nullptr;
@@ -64,6 +65,7 @@ struct StructFieldType {
     std::string definingClass;
 };
 
+/// Signature, dispatch, and access metadata for a struct/class/interface method.
 struct MethodType {
     std::string name;
     std::string definingClass;
@@ -80,17 +82,20 @@ struct MethodType {
     int access = 0;      // 0 = Public, 1 = Private, 2 = Protected
 };
 
+/// Constructor overload metadata for a class or struct.
 struct ConstructorType {
     std::vector<const Type*> paramTypes;
     std::vector<std::string> paramNames;
     int access = 0;      // 0 = Public, 1 = Private, 2 = Protected
 };
 
+/// Destructor dispatch and access metadata.
 struct DestructorType {
     bool isVirtual = false;
     int access = 0;      // 0 = Public, 1 = Private, 2 = Protected
 };
 
+/// Mangle a method or overloaded operator name using its receiver record name.
 inline std::string mangleMethodName(const std::string& recName, const std::string& methodName, size_t paramCount = 1) {
     if (methodName == "operator+") return recName + (paramCount == 0 ? "_op_pos" : "_op_add");
     if (methodName == "operator-") return recName + (paramCount == 0 ? "_op_neg" : "_op_sub");
@@ -114,6 +119,7 @@ inline std::string mangleMethodName(const std::string& recName, const std::strin
     return recName + "_" + methodName;
 }
 
+/// Interned semantic type node owned by TypeContext.
 struct Type {
     TypeKind kind;
     const Type* elementType = nullptr;   // for Array, ArrayView, and Reference
@@ -129,7 +135,7 @@ struct Type {
     std::vector<StructFieldType> structFields{};
     size_t structSize = 0;
     size_t structAlignment = 1;
-    int layoutDirective = 0; // cast from ast::LayoutDirective
+    int layoutDirective = 0; // Cast from ast::LayoutDirective (2 = Scan / SoA, 4 = CLayout).
 
     // OOP metadata
     std::string baseClassName{};
@@ -156,7 +162,7 @@ struct Type {
     std::vector<EnumVariantType> enumVariants;
     size_t maxPayloadSize = 0;
     size_t maxPayloadAlignment = 1;
-    bool isNicheOptimized = false;
+    bool isNicheOptimized = false; // Two-variant enum with empty + Handle payload fits in 8 bytes.
 
     // Tuple metadata
     std::vector<const Type*> tupleElements;
@@ -231,7 +237,9 @@ struct Type {
         return -1;
     }
 
+    /// True if this type or any owned field/base/element/payload has a destructor or Slab.
     [[nodiscard]] bool hasNonTrivialDestructor() const noexcept;
+    /// True if this type or any contained field/element/payload may hold a borrow, view, or closure.
     [[nodiscard]] bool canContainBorrow() const noexcept;
 
     [[nodiscard]] std::string destructorName() const {
@@ -249,6 +257,7 @@ struct Type {
         return "";
     }
 
+    /// True if this type is or contains a class with a non-trivial destructor (by-value copy/move forbidden).
     [[nodiscard]] bool hasResourceOwningClass() const noexcept {
         if (isClass() && hasNonTrivialDestructor()) return true;
         if (isRecord()) {
@@ -321,6 +330,8 @@ struct Type {
         return isUnsigned();
     }
 
+    /// Return ABI byte alignment. References, handles, functions, tasks, slices, and slabs
+    /// are 8-byte aligned; SIMD vectors align to 16/32/64 bytes based on total vector width.
     [[nodiscard]] size_t alignment() const noexcept {
         switch (kind) {
             case TypeKind::Bool:
@@ -375,6 +386,9 @@ struct Type {
         }
     }
 
+    /// Return ABI byte size. Fat pointers (Function, ArrayView) are 16 bytes; Slab<T> is
+    /// an 88-byte header; tagged enums store a 4-byte tag padded to maxPayloadAlignment
+    /// unless niche-optimized to 8 bytes.
     [[nodiscard]] size_t size() const noexcept {
         if (isTuple()) {
             size_t total = 0;
@@ -701,8 +715,9 @@ struct Type {
     }
 };
 
-// ── Built-in singleton types ────────────────────────────────────────────────
+// Built-in singleton types and interning arena.
 
+/// Owns all Type instances and interns compound types for pointer equality.
 class TypeContext {
 public:
     TypeContext();
@@ -758,6 +773,8 @@ public:
     std::vector<const Type*> getStructTypes() const;
     std::vector<const Type*> getRecordTypes() const;
 
+    /// Compute the common arithmetic type for binary ops (wider float/int wins;
+    /// mixed signed/unsigned promotes to unsigned unless signed is strictly wider).
     [[nodiscard]] const Type* getCommonArithmeticType(const Type* lhs, const Type* rhs) const noexcept;
 
 private:

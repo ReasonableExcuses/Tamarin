@@ -1,6 +1,4 @@
-// ============================================================================
-// pass_manager.h - TIR Pass Pipeline Orchestration & Execution
-// ============================================================================
+// pass_manager.h - TIR pass pipeline orchestration.
 #pragma once
 
 #include "tamarin/ir/opt/pass.h"
@@ -20,6 +18,7 @@ public:
     bool runOnFunction(IRFunction& fn, const sema::TypeContext* typeCtx = nullptr) override;
 };
 
+/// Runs registered function passes on each function, followed by module passes.
 class PassManager {
 public:
     PassManager() = default;
@@ -32,9 +31,10 @@ public:
         modulePasses_.push_back(std::move(pass));
     }
 
+    /// Executes all registered passes on module; returns true if any pass modified the IR.
     bool run(IRModule& module, const sema::TypeContext* typeCtx = nullptr);
 
-    /// Constructs standard optimization pipeline for requested optimization level (0, 1, 2, 3)
+    /// Constructs the default optimization pipeline for optLevel (0 enables no passes; >= 1 enables all default passes).
     static PassManager createDefaultPipeline(int optLevel);
 
 private:

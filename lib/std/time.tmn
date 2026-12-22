@@ -1,6 +1,4 @@
-// ============================================================================
-// std.time - Cross-Platform Monotonic Clock and Sleep Utilities for TAMARIN
-// ============================================================================
+// std.time - Cross-platform monotonic clock and millisecond sleep helpers.
 
 @cfg(target_os = "windows")
 extern "C" {
@@ -22,6 +20,7 @@ extern "C" {
     int usleep(u32 usec);
 }
 
+// Monotonic nanoseconds from an unspecified platform epoch; use for deltas via elapsed_ms().
 @cfg(target_os = "windows")
 public i64 now_ns() {
     i64 freq = 0i64;

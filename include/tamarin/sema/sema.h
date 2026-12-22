@@ -1,6 +1,4 @@
-// ============================================================================
-// sema.h - Semantic analyzer for Tamarin
-// ============================================================================
+// sema.h - Multi-module semantic analysis driver.
 #pragma once
 
 #include "tamarin/ast/ast.h"
@@ -19,6 +17,7 @@ struct Module;
 
 namespace tamarin::sema {
 
+/// Coordinates multi-pass semantic analysis across single or multi-module programs.
 class Sema {
 public:
     Sema(DiagnosticEngine& diag);
@@ -32,17 +31,21 @@ public:
     TypeContext& context() noexcept { return tc_; }
     SymbolTable& symbols() noexcept { return syms_; }
     TypeChecker& checker() noexcept { return checker_; }
+    /// Return the ModuleScope for `logicalName`, or nullptr if unknown.
     const ModuleScope* getModuleScope(const std::string& logicalName) const {
         auto it = moduleScopes_.find(logicalName);
         return it != moduleScopes_.end() ? it->second.get() : nullptr;
     }
 
+    /// Disable the requirement for a `main` entry point when compiling a library.
     void setLibraryMode(bool isLib) noexcept { isLibraryMode_ = isLib; }
     bool isLibraryMode() const noexcept { return isLibraryMode_; }
 
+    /// Set target triple used to evaluate `@cfg` conditional compilation gates.
     void setTargetTriple(target::TargetTriple triple) noexcept { targetTriple_ = std::move(triple); }
     const target::TargetTriple& getTargetTriple() const noexcept { return targetTriple_; }
 
+    /// Remove imports and declarations whose `@cfg` predicate is false for `triple`.
     static void pruneInactiveDeclarations(ast::Program& prog, const target::TargetTriple& triple);
 
 private:

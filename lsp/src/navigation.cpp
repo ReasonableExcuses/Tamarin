@@ -1,6 +1,4 @@
-// ============================================================================
-// navigation.cpp - Tamarin LSP Hover, Definition, References, Document Symbols
-// ============================================================================
+// Symbol indexing, hover, go-to-definition, references, and document outline.
 
 #include "lsp/navigation.h"
 #include "tamarin/diagnostics/diagnostic_engine.h"
@@ -19,7 +17,9 @@ static bool isIdentChar(char c) {
     return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
 }
 
-// ── Shared Token & Scope Helpers ────────────────────────────────────────────
+// Shared token and scope helpers.
+
+// Lexes source into byte-offset slices (comments skipped, literals preserved).
 
 std::vector<SourceToken> tokenizeSource(const std::string& text) {
     std::vector<SourceToken> result;
@@ -99,6 +99,8 @@ std::pair<size_t, size_t> findDeclByteSpan(const std::vector<SourceToken>& token
     return {declLocOffset, last.offset + last.length};
 }
 
+// For callables, prefer the first match before '(' or '<' to skip return types.
+// For non-callables, take the last match before terminators to skip preceding type names.
 size_t findDeclNameOffset(const std::vector<SourceToken>& tokens,
                           const std::string& text,
                           size_t declLocOffset,
@@ -148,7 +150,7 @@ static std::pair<size_t, size_t> findStmtSpan(const std::vector<SourceToken>& to
     if (stmt->kind == ast::StmtKind::While) {
         auto* ws = static_cast<const ast::WhileStmt*>(stmt);
         if (ws->body && ws->body->loc.isValid() && ws->body->loc.offset < startOff) {
-            // do { ... } while (...);
+            // Backtrack do-while start from `while` keyword to the body opening brace.
             startOff = ws->body->loc.offset;
         }
     }
@@ -173,7 +175,7 @@ static std::pair<size_t, size_t> findStmtSpan(const std::vector<SourceToken>& to
         else if (k == TokenKind::LBrace && parenDepth == 0) {
             size_t closeIdx = findMatchingBraceClose(tokens, i);
             size_t endOff = tokens[closeIdx].offset + tokens[closeIdx].length;
-            // For do-while, continue past closing '}' to trailing `while (...);`
+            // Extend do-while span past closing '}' through trailing `while (...);`.
             if (stmt->kind == ast::StmtKind::While &&
                 closeIdx + 1 < tokens.size() && tokens[closeIdx + 1].kind == TokenKind::While) {
                 for (size_t j = closeIdx + 1; j < tokens.size(); ++j) {
@@ -498,6 +500,7 @@ ScopeContext collectScopeAtOffset(const std::vector<SourceToken>& tokens,
     return ctx;
 }
 
+// Sema prefixes imported AST decl names with `<logical_name>_` (`.` mapped to `_`).
 std::string unmangleModuleSymbolName(const driver::Module& mod, const std::string& name) {
     if (mod.id.logicalName == "main" || mod.id.logicalName.empty()) return name;
     std::string prefix = mod.id.logicalName;
@@ -626,11 +629,11 @@ static const ast::TypeNode* resolveBaseExprType(const std::string& baseIdent,
     }
 
     if (!isCall) {
-        // 1. Locals (innermost-to-outermost)
+        // Locals (innermost first).
         for (auto it = scope.locals.rbegin(); it != scope.locals.rend(); ++it) {
             if (it->name == baseIdent) return it->type;
         }
-        // 2. Parameters
+        // Enclosing callable parameters.
         const std::vector<ast::ParamDecl>* params = nullptr;
         if (scope.enclosingMethod) params = &scope.enclosingMethod->params;
         else if (scope.enclosingFn) params = &scope.enclosingFn->params;
@@ -639,13 +642,13 @@ static const ast::TypeNode* resolveBaseExprType(const std::string& baseIdent,
                 if (p.name == baseIdent) return p.type.get();
             }
         }
-        // 3. Enclosing struct fields
+        // Enclosing struct fields.
         if (scope.enclosingStruct) {
             for (const auto& f : scope.enclosingStruct->fields) {
                 if (f.name == baseIdent) return f.type.get();
             }
         }
-        // 4. Globals
+        // Globals and constants.
         for (const auto& d : analysis.program.decls) {
             if (!d) continue;
             if (d->kind == ast::DeclKind::Var) {
@@ -688,6 +691,7 @@ const ast::StructDecl* resolveChainedReceiverStruct(const std::vector<SourceToke
         int indexCount = 0;
     };
 
+    // Walk backward across `[]`, `()`, `::`, `.`, and `->`, then resolve segments left to right.
     std::vector<ChainSegment> chain;
     size_t idx = dotTokenIdx;
 
@@ -815,7 +819,7 @@ const ast::StructDecl* resolveChainedReceiverStruct(const std::vector<SourceToke
     return currentStruct;
 }
 
-// ── Identifier Extraction ───────────────────────────────────────────────────
+// Identifier extraction and type formatting.
 
 std::string getIdentifierAtPosition(const VfsDocument& doc, const Position& pos, Range* outRange) {
     const auto& text = doc.text();
@@ -959,7 +963,7 @@ std::string formatType(const ast::TypeNode* type) {
     return "unknown";
 }
 
-// ── Formatting Helpers ──────────────────────────────────────────────────────
+// Hover markdown formatting.
 
 static std::string formatFunctionHover(const ast::FunctionDecl& fn) {
     std::string md = "```tamarin\n";
@@ -1017,7 +1021,7 @@ static std::optional<size_t> findTokenAtOffset(const std::vector<SourceToken>& t
     return std::nullopt;
 }
 
-// ── Hover ───────────────────────────────────────────────────────────────────
+// Hover.
 
 std::optional<Hover> getHover(const VfsDocument& doc, const AnalysisResult& analysis, const Position& pos) {
     Range wordRange;
@@ -1031,7 +1035,7 @@ std::optional<Hover> getHover(const VfsDocument& doc, const AnalysisResult& anal
 
     ScopeContext scope = collectScopeAtOffset(tokens, text, analysis.program, identStartOffset);
 
-    // 0a. Check qualified access `qualifier::ident`
+    // Qualified access (`qualifier::ident`).
     if (tokIdxOpt && *tokIdxOpt >= 2 &&
         tokens[*tokIdxOpt - 1].kind == TokenKind::ColonColon &&
         tokens[*tokIdxOpt - 2].kind == TokenKind::Identifier) {
@@ -1090,7 +1094,7 @@ std::optional<Hover> getHover(const VfsDocument& doc, const AnalysisResult& anal
         }
     }
 
-    // 0b. Check member access `expr.ident` or `expr->ident`
+    // Member access (`expr.ident` / `expr->ident`); return nullopt if receiver fails to resolve.
     if (tokIdxOpt && *tokIdxOpt >= 2 &&
         (tokens[*tokIdxOpt - 1].kind == TokenKind::Dot || tokens[*tokIdxOpt - 1].kind == TokenKind::Arrow)) {
         const auto* recvStruct = resolveChainedReceiverStruct(tokens, text, analysis, scope, *tokIdxOpt - 1);
@@ -1109,7 +1113,7 @@ std::optional<Hover> getHover(const VfsDocument& doc, const AnalysisResult& anal
         return std::nullopt;
     }
 
-    // 1. Scope-aware local variables (innermost-to-outermost)
+    // Local variables (innermost first).
     for (auto it = scope.locals.rbegin(); it != scope.locals.rend(); ++it) {
         if (it->name == ident) {
             std::string md = "```tamarin\n";
@@ -1119,7 +1123,7 @@ std::optional<Hover> getHover(const VfsDocument& doc, const AnalysisResult& anal
         }
     }
 
-    // 2. Scope-aware function or method parameters
+    // Parameters of enclosing callable.
     const std::vector<ast::ParamDecl>* params = nullptr;
     if (scope.enclosingMethod) params = &scope.enclosingMethod->params;
     else if (scope.enclosingFn) params = &scope.enclosingFn->params;
@@ -1132,7 +1136,7 @@ std::optional<Hover> getHover(const VfsDocument& doc, const AnalysisResult& anal
         }
     }
 
-    // 3. Enclosing struct fields & methods (when cursor is inside a struct or its methods)
+    // Enclosing struct fields and methods.
     if (scope.enclosingStruct) {
         for (const auto& f : scope.enclosingStruct->fields) {
             if (f.name == ident) {
@@ -1147,7 +1151,7 @@ std::optional<Hover> getHover(const VfsDocument& doc, const AnalysisResult& anal
         }
     }
 
-    // 4. Top-level declarations in the current file
+    // Top-level declarations in the current file.
     for (const auto& decl : analysis.program.decls) {
         if (!decl) continue;
 
@@ -1197,7 +1201,7 @@ std::optional<Hover> getHover(const VfsDocument& doc, const AnalysisResult& anal
     return std::nullopt;
 }
 
-// ── Go-To-Definition ────────────────────────────────────────────────────────
+// Go-to-definition.
 
 std::optional<Location> getDefinition(const VfsDocument& doc, const AnalysisResult& analysis, const Position& pos) {
     Range wordRange;
@@ -1209,6 +1213,8 @@ std::optional<Location> getDefinition(const VfsDocument& doc, const AnalysisResu
     size_t identStartOffset = doc.positionToOffset(wordRange.start);
     auto tokIdxOpt = findTokenAtOffset(tokens, identStartOffset);
 
+    // Local targets remap through findDeclNameOffset and UTF-16 byte spans; imported targets
+    // below convert 1-based SourceLocation line/column directly to 0-based Position.
     auto makeLocalLoc = [&](SourceLocation loc, bool isCallable) -> Location {
         size_t nameOff = findDeclNameOffset(tokens, text, loc.offset, ident, isCallable);
         return Location{doc.uri(), doc.byteSpanToRange(nameOff, nameOff + ident.size())};
@@ -1216,7 +1222,7 @@ std::optional<Location> getDefinition(const VfsDocument& doc, const AnalysisResu
 
     ScopeContext scope = collectScopeAtOffset(tokens, text, analysis.program, identStartOffset);
 
-    // 0a. Qualified access `qualifier::ident`
+    // Qualified access (`qualifier::ident`).
     if (tokIdxOpt && *tokIdxOpt >= 2 &&
         tokens[*tokIdxOpt - 1].kind == TokenKind::ColonColon &&
         tokens[*tokIdxOpt - 2].kind == TokenKind::Identifier) {
@@ -1265,7 +1271,7 @@ std::optional<Location> getDefinition(const VfsDocument& doc, const AnalysisResu
         }
     }
 
-    // 0b. Member access `expr.ident` or `expr->ident`
+    // Member access (`expr.ident` / `expr->ident`).
     if (tokIdxOpt && *tokIdxOpt >= 2 &&
         (tokens[*tokIdxOpt - 1].kind == TokenKind::Dot || tokens[*tokIdxOpt - 1].kind == TokenKind::Arrow)) {
         const auto* recvStruct = resolveChainedReceiverStruct(tokens, text, analysis, scope, *tokIdxOpt - 1);
@@ -1292,14 +1298,14 @@ std::optional<Location> getDefinition(const VfsDocument& doc, const AnalysisResu
         return std::nullopt;
     }
 
-    // 1. Scope-aware local variables
+    // Local variables (innermost first).
     for (auto it = scope.locals.rbegin(); it != scope.locals.rend(); ++it) {
         if (it->name == ident && it->loc.isValid()) {
             return makeLocalLoc(it->loc, false);
         }
     }
 
-    // 2. Scope-aware parameters
+    // Parameters of enclosing callable.
     const std::vector<ast::ParamDecl>* params = nullptr;
     if (scope.enclosingMethod) params = &scope.enclosingMethod->params;
     else if (scope.enclosingFn) params = &scope.enclosingFn->params;
@@ -1311,7 +1317,7 @@ std::optional<Location> getDefinition(const VfsDocument& doc, const AnalysisResu
         }
     }
 
-    // 3. Enclosing struct fields & methods
+    // Enclosing struct fields and methods.
     if (scope.enclosingStruct) {
         for (const auto& f : scope.enclosingStruct->fields) {
             if (f.name == ident && f.loc.isValid()) {
@@ -1325,7 +1331,7 @@ std::optional<Location> getDefinition(const VfsDocument& doc, const AnalysisResu
         }
     }
 
-    // 4. Top-level declarations
+    // Top-level declarations.
     for (const auto& decl : analysis.program.decls) {
         if (!decl || !decl->loc.isValid()) continue;
 
@@ -1356,7 +1362,7 @@ std::optional<Location> getDefinition(const VfsDocument& doc, const AnalysisResu
     return std::nullopt;
 }
 
-// ── Find References (Token & Scope-Aware) ───────────────────────────────────
+// References.
 
 static bool isMemberAccessToken(const std::vector<SourceToken>& tokens, size_t idx) {
     if (idx == 0) return false;
@@ -1379,7 +1385,7 @@ std::vector<Location> getReferences(const VfsDocument& doc, const AnalysisResult
     size_t identStartOffset = doc.positionToOffset(wordRange.start);
     auto tokIdxOpt = findTokenAtOffset(tokens, identStartOffset);
 
-    // Must land on an actual Identifier token (ignores comments and string literals)
+    // Ignore cursors in comments, strings, or non-identifier tokens.
     if (!tokIdxOpt || tokens[*tokIdxOpt].kind != TokenKind::Identifier) {
         return {};
     }
@@ -1495,7 +1501,7 @@ std::vector<Location> getReferences(const VfsDocument& doc, const AnalysisResult
             if (!isQualifiedAccessToken(tokens, i) || i < 2 ||
                 tokens[i - 2].kind != TokenKind::Identifier ||
                 tokenText(text, tokens[i - 2]) != targetQualifier) {
-                // Also include enum variant declaration site if inside matching enum
+                // Include the enum variant's own declaration site when matching `Enum::Variant`.
                 bool isDeclSite = false;
                 if (const auto* en = findEnumDecl(analysis, targetQualifier)) {
                     for (const auto& v : en->variants) {
@@ -1509,7 +1515,7 @@ std::vector<Location> getReferences(const VfsDocument& doc, const AnalysisResult
                 if (!isDeclSite) continue;
             }
         } else {
-            // TopLevel symbol: exclude `.ident` / `->ident` and exclude shadowed locals/params
+            // Top-level symbol: exclude member accesses and references shadowed by locals or parameters.
             if (isMemberAccessToken(tokens, i)) continue;
             ScopeContext tokScope = collectScopeAtOffset(tokens, text, analysis.program, tokOff);
             bool shadowed = false;
@@ -1535,7 +1541,7 @@ std::vector<Location> getReferences(const VfsDocument& doc, const AnalysisResult
     return refs;
 }
 
-// ── Document Symbols ────────────────────────────────────────────────────────
+// Document outline.
 
 std::vector<DocumentSymbol> getDocumentSymbols(const VfsDocument& doc, const AnalysisResult& analysis) {
     std::vector<DocumentSymbol> symbols;

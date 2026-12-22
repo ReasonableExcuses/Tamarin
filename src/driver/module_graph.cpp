@@ -1,6 +1,4 @@
-// ============================================================================
-// module_graph.cpp - Static module loading, dependency graph, and cycle detection
-// ============================================================================
+// module_graph.cpp - Static module loading, dependency graph, and cycle detection.
 
 #include "tamarin/driver/module_graph.h"
 #include "tamarin/lexer/lexer.h"
@@ -32,7 +30,7 @@ std::optional<std::string> ModuleGraph::resolveModulePath(const std::string& dot
         return std::nullopt;
     }
 
-    // 1. Validate dotted components (including trailing dot detection)
+    // Validate dotted components (rejecting empty segments, '.'/'..', and path separators).
     std::vector<std::string> parts;
     size_t start = 0;
     while (true) {
@@ -54,13 +52,15 @@ std::optional<std::string> ModuleGraph::resolveModulePath(const std::string& dot
         return cacheIt->second;
     }
 
-    // 2. Build relative path components
+    // Build relative path from dotted module segments.
     std::filesystem::path relBasePath;
     for (size_t i = 0; i < parts.size(); ++i) {
         relBasePath /= parts[i];
     }
 
-    // 3. Search through roots in precedence order
+    // Probe roots in caller-supplied precedence order. Within each root, try
+    // <mod>.tam/.tmn, <mod>/lib.tam/.tmn, <mod>/src/lib.tam/.tmn, then direct
+    // src/lib.* or lib.* when the root itself matches the package directory.
     std::vector<std::string> attemptedPaths;
     for (const auto& root : searchRoots_) {
         std::filesystem::path rootPath(root);
@@ -104,7 +104,7 @@ std::optional<std::string> ModuleGraph::resolveModulePath(const std::string& dot
         }
     }
 
-    // 4. Report error with search context
+    // Report resolution failure with every probed path.
     std::string errMsg = "cannot find module '" + dottedName + "'\nsearched in:";
     for (const auto& att : attemptedPaths) {
         errMsg += "\n  " + att;
@@ -211,7 +211,8 @@ bool ModuleGraph::buildGraph(const std::string& entryFilePath) {
 }
 
 bool ModuleGraph::checkCyclesAndOrder() {
-    // 0 = White (unvisited), 1 = Gray (visiting), 2 = Black (visited)
+    // Three-color DFS (0 = unvisited, 1 = visiting, 2 = visited); post-order
+    // places every dependency before the modules that import it.
     std::unordered_map<std::string, int> color;
     std::vector<std::string> visitingStack;
     std::vector<std::shared_ptr<Module>> postOrder;
@@ -230,7 +231,7 @@ bool ModuleGraph::checkCyclesAndOrder() {
             for (const auto& imp : mod->imports) {
                 const auto& targetPath = imp.target.canonicalPath;
                 if (color[targetPath] == 1) {
-                    // Circular dependency detected!
+                    // Back-edge to a gray node indicates an import cycle.
                     auto cycleStartIt = std::find(visitingStack.begin(), visitingStack.end(), targetPath);
                     std::vector<std::string> cycleNodes(cycleStartIt, visitingStack.end());
                     cycleNodes.push_back(targetPath);

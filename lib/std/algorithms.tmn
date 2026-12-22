@@ -1,6 +1,4 @@
-// ============================================================================
-// std.algorithms - Cache-Friendly High-Throughput Algorithms for TAMARIN
-// ============================================================================
+// std.algorithms - Cache-friendly sorting, searching, and slice algorithms.
 
 public void swap<T>(T& a, T& b) {
     T tmp = a;
@@ -29,6 +27,7 @@ public void fill<T>(T arr[], T val) {
     }
 }
 
+// Returns the index of key in sorted arr, or -1 if not found.
 public int binary_search<T>(T arr[], T key) {
     isize n = (isize)len(arr);
     if (n <= 0isize) { return -1; }
@@ -100,7 +99,8 @@ void quicksort_impl<T>(T arr[], isize low, isize high) {
     }
 }
 
-// High-throughput cache-optimized quicksort with bounds validation & tail-call elimination
+// Sorts arr[low..=high] (bounds clamped) via median-of-three quicksort with insertion cutoff <= 16.
+// Recurses on the smaller partition to bound stack depth to O(log n).
 public void quicksort<T>(T arr[], int low, int high) {
     isize n = (isize)len(arr);
     if (n <= 1isize) { return; }
@@ -119,7 +119,8 @@ public void sort<T>(T arr[]) {
     }
 }
 
-// High-speed O(N) 8-bit LSD Radix Sort for 32-bit integers
+// O(n) 4-pass 8-bit LSD radix sort for signed 32-bit ints (flips sign bit on pass 3).
+// Falls back to sort<int> when n <= 32; frees its temporary buffer before returning.
 public void radix_sort(int arr[]) {
     isize n = (isize)len(arr);
     if (n <= 32isize) {

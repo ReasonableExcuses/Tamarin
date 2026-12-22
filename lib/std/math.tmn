@@ -1,6 +1,4 @@
-// ============================================================================
-// std.math - Common Mathematical Functions for TAMARIN
-// ============================================================================
+// std.math - Common scalar math helpers and libm bindings.
 
 public const double PI   = 3.14159265358979323846;
 public const double E    = 2.71828182845904523536;
@@ -30,6 +28,7 @@ extern "C" {
     public double trunc(double x);
 }
 
+// Saturates INT_MIN (-2^31) to INT_MAX instead of overflowing.
 public int abs(int x) {
     if (x == -2147483647 - 1) {
         return 2147483647;
@@ -68,6 +67,7 @@ public int max(int a, int b) {
     return b;
 }
 
+// Returns a or b, propagating the non-NaN operand if only one is NaN.
 public float fmin(float a, float b) {
     if (a != a) {
         return b;
@@ -108,6 +108,7 @@ public double fmax_d(double a, double b) {
     return b;
 }
 
+// Clamps val to [low, high], swapping bounds if low > high.
 public int clamp(int val, int low, int high) {
     if (low > high) {
         int tmp = low;
@@ -149,6 +150,7 @@ public double dclamp(double val, double low, double high) {
     return val;
 }
 
+// Integer exponentiation by squaring; returns 0 for negative exp when |base| != 1.
 public int ipow(int base, int exp) {
     if (exp < 0) {
         if (base == 1) {

@@ -1,6 +1,4 @@
-// ============================================================================
-// ir.h - Tamarin Intermediate Representation (TIR)
-// ============================================================================
+// ir.h - Tamarin Intermediate Representation (TIR).
 #pragma once
 
 #include "tamarin/sema/types.h"
@@ -12,11 +10,13 @@
 
 namespace tamarin::ir {
 
-// ── Value identifiers ───────────────────────────────────────────────────────
+// Value identifiers.
+/// SSA value identifier local to an IRFunction (or InvalidValue when unused).
 using ValueId = uint32_t;
 constexpr ValueId InvalidValue = 0xFFFFFFFF;
 
-// ── IR Opcode ───────────────────────────────────────────────────────────────
+// IR opcodes.
+/// Flat three-address TIR opcode; operand slots vary by opcode as noted below.
 enum class Opcode {
     // Special
     Nop,
@@ -25,7 +25,7 @@ enum class Opcode {
     IConst,
     FConst,
     BoolConst,
-    StringConst,
+    StringConst,   // intImm = string table index, op1 = byte length (not a ValueId), result = ArrayView<u8>
 
     // Arithmetic
     Add, Sub, Mul, SDiv, UDiv, SRem, URem,
@@ -40,31 +40,31 @@ enum class Opcode {
     FCmpEq, FCmpNe, FCmpLt, FCmpLe, FCmpGt, FCmpGe,
 
     // Memory
-    Alloca,
-    Load,
-    Store,
+    Alloca,        // Stack slot: type = slot value type (or strImm = "__tamarin_region"), result = ptr
+    Load,          // op1 = ptr, type = loaded value type, result = val
+    Store,         // op1 = dst ptr, op2 = value
 
     // Control flow
-    Branch,
-    Jump,
-    Return,
-    Call,
-    FunctionPtr,   // Pointer to function or lambda: strImm = fn_name, type = fn_type, result = ptr
+    Branch,        // Conditional branch: op1 = cond, label1 = true target, label2 = false target
+    Jump,          // Unconditional branch: label1 = target
+    Return,        // op1 = return value (or InvalidValue for void)
+    Call,          // Direct call: strImm = callee name, callArgs = args, type = return type
+    FunctionPtr,   // Function/lambda fat pointer: strImm = fn_name, op1 = env_ptr (or InvalidValue), type = fn_type, result = ptr
     GlobalPtr,     // Pointer to global variable: strImm = global_name, type = ptr, result = ptr
 
     // Tamarin-specific: safety and arrays
-    ArrayAlloc,    // Allocate local array with length: (elementType, length) -> {ptr, len}
-    ArrayLoad,     // Load from array with bounds check info: (array, index) -> val
-    ArrayStore,    // Store to array with bounds check info: (array, index, val)
-    BoundsCheck,   // Explicit bounds check: (index, length) -> abort if out of bounds
-    GetLen,        // Extract length from array/view: (array) -> i64
-    MakeView,      // Construct array view from (ptr, len) -> {ptr, len}
+    ArrayAlloc,    // Allocate local array: intImm = length, type = array_type, result = array_ptr
+    ArrayLoad,     // Load element: op1 = array, op2 = index, type = elem_type, result = val
+    ArrayStore,    // Store element: op1 = array, op2 = index, op3 = val
+    BoundsCheck,   // Explicit bounds check: op1 = index, op2 = array_or_view (abort if out of bounds)
+    GetLen,        // Extract length from array/view: op1 = array_or_view, result = usize/i64
+    MakeView,      // Construct array view: op1 = data_ptr, op2 = length, result = {ptr, len}
     GetFieldPtr,   // GEP to struct field: op1 = struct_ptr, intImm = field_index, type = field_type, strImm = struct_name
     GetArrayElemPtr,// GEP to array element: op1 = array_val, op2 = index_val, type = elem_type
     CallVirtual,   // Dynamic dispatch via vtable: op1 = this_ptr, intImm = vtable_slot, strImm = method_name
     GetVTablePtr,  // Pointer to class vtable: strImm = class_name
-    SoAArrayAlloc, // Allocate SoA bundle { [N x F0], [N x F1], ... }
-    SoAGetFieldPtr,// GEP to field array in SoA: op1 = bundle_ptr, op2 = index, intImm = field_index, type = field_type
+    SoAArrayAlloc, // Allocate SoA bundle: intImm = length, strImm = struct_name, type = array_type
+    SoAGetFieldPtr,// GEP to element in SoA field array: op1 = bundle_ptr, op2 = index, intImm = field_index, type = field_type
 
     // Regions & Arena Allocation
     RegionInit,    // Initialize region: op1 = region_ptr, intImm = initial_cap
@@ -93,7 +93,7 @@ enum class Opcode {
     // Algebraic Data Types & Pattern Matching
     TagGet,            // Extract discriminant tag: op1 = union_ptr, result = tag (i32)
     TagSet,            // Set discriminant tag: op1 = union_ptr, intImm = tag (i32)
-    VariantPayloadPtr, // Pointer to payload field: op1 = union_ptr, intImm = field_index, type = field_type, result = ptr
+    VariantPayloadPtr, // Pointer to payload field: op1 = union_ptr, intImm = field_index, intImm2 = aligned byte offset, type = enum_or_field_type, result = ptr
     Switch,            // Multi-way branch: op1 = switch_val, label1 = default_label, switchCases = { (val, label) }
 
     // Dynamic Heap & Memory Primitives
@@ -131,45 +131,47 @@ enum class Opcode {
     AtomicCmpXchg,     // op1 = ptr, op2 = expected, op3 = desired, type = val_type, result = bool
 };
 
-// ── Instruction ─────────────────────────────────────────────────────────────
+// Instruction.
+/// Single TIR instruction; operand slots and immediates are interpreted per Opcode.
 struct Instruction {
     Opcode opcode;
     ValueId result = InvalidValue;
     const sema::Type* type = nullptr;
 
-    // Operands
+    // SSA operands (except StringConst.op1, which stores byte length).
     ValueId op1 = InvalidValue;
     ValueId op2 = InvalidValue;
     ValueId op3 = InvalidValue;
 
-    // Immediates
+    // Immediate payloads (intImm2 carries secondary metadata such as stride or byte offset).
     int64_t intImm = 0;
     int64_t intImm2 = 0;
     double  floatImm = 0.0;
     std::string strImm;
 
-    // Control flow targets
+    // Control-flow target labels (Switch uses label1 for default).
     std::string label1;
     std::string label2;
 
-    // Loop optimization hints
+    // Loop optimization hints.
     int32_t unrollCount = 0;
     int32_t vectorizeWidth = 0;
     int32_t interleaveCount = 0;
     int32_t vectorizeEnable = 0;
 
-    // Arguments for calls
+    // Arguments for Call, CallVirtual, and MemCopy/MemMove/MemSet.
     std::vector<ValueId> callArgs;
 
-    // Multi-way branch cases for Switch: (case_val, target_label)
+    // Multi-way branch cases for Switch: (case_val, target_label).
     std::vector<std::pair<int64_t, std::string>> switchCases;
 
-    // Source location for debug info (-g)
+    // Source location for debug info (-g).
     uint32_t line = 0;
     uint32_t column = 0;
 };
 
-// ── Basic Block ─────────────────────────────────────────────────────────────
+// Basic block.
+/// Labeled sequence of instructions ending in a control-flow terminator.
 struct BasicBlock {
     std::string label;
     std::vector<Instruction> instructions;
@@ -183,13 +185,15 @@ struct BasicBlock {
     }
 };
 
-// ── IR Function ─────────────────────────────────────────────────────────────
+// IR function.
+/// Function parameter binding its lowered SSA ValueId.
 struct IRParam {
     std::string name;
     const sema::Type* type;
     ValueId valueId;
 };
 
+/// Lowered function with parameters, CFG blocks, and linkage attributes.
 struct IRFunction {
     std::string name;
     const sema::Type* returnType;
@@ -213,7 +217,8 @@ struct IRFunction {
     }
 };
 
-// ── IR Global Variable ──────────────────────────────────────────────────────
+// IR global variable.
+/// Module-scope global storage with optional constant/array/string initializer.
 struct IRGlobal {
     std::string name;
     const sema::Type* type = nullptr;
@@ -231,7 +236,8 @@ struct IRGlobal {
     std::string linkage;
 };
 
-// ── IR Module ───────────────────────────────────────────────────────────────
+// IR module.
+/// Translation unit container holding lowered functions, globals, types, and string pool.
 struct IRModule {
     std::string name;
     std::string sourceFile;

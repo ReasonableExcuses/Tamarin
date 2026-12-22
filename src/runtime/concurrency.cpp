@@ -1,6 +1,4 @@
-// ============================================================================
-// concurrency.cpp - High-Performance Structured Concurrency Implementation
-// ============================================================================
+// concurrency.cpp - Thread pool, TaskScope, and async task runtime.
 #include "tamarin/runtime/concurrency.h"
 
 #include <algorithm>
@@ -22,6 +20,9 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#endif
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>
 #endif
 
 namespace tamarin::runtime {
@@ -52,7 +53,9 @@ struct TaskPoolState {
     std::vector<TamarinAsyncTask*> remoteFree;
     std::atomic<bool> ownerAlive{true};
     std::atomic<bool> hasRemoteFree{false};
-    std::atomic<size_t> stateRefs{1}; // 1 for owning ThreadTaskPool + 1 per TamarinAsyncTask
+    // Refcount: 1 for owning ThreadTaskPool + 1 per live TamarinAsyncTask;
+    // whichever drops the last ref frees TaskPoolState after TLS teardown.
+    std::atomic<size_t> stateRefs{1};
 };
 
 struct TamarinAsyncTask {
@@ -245,10 +248,25 @@ struct ParallelJob {
     void* ctx = nullptr;
     alignas(64) std::atomic<uint64_t> nextOffset{0};
     alignas(64) std::atomic<int64_t> activeWorkers{0};
+    // 3-state completion latch avoids missed wakeups and stack-allocated ParallelJob UAF:
+    //   0 = running, 1 = caller parked/waiting on cv, 2 = last worker finished.
+    alignas(64) std::atomic<int> completionState{0};
     alignas(64) std::mutex mtx;
     std::condition_variable cv;
     bool completed = false;
 };
+
+static inline void cpuRelax() noexcept {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    __asm__ __volatile__("yield" ::: "memory");
+#else
+    std::this_thread::yield();
+#endif
+}
 
 struct TaskScope {
     std::atomic<int32_t> pendingTasks{0};
@@ -284,6 +302,8 @@ public:
         {
             std::unique_lock<std::mutex> lock(queueMutex_, std::defer_lock);
             if (avoidJoinOnWindowsDll) {
+                // Under DLL_PROCESS_DETACH the loader lock is held; if a worker
+                // holds queueMutex_ while waiting on the loader lock, blocking here deadlocks.
                 if (!lock.try_lock()) {
                     stop_.store(true, std::memory_order_release);
                     cvTask_.notify_all();
@@ -309,6 +329,7 @@ public:
             remainingAsync.swap(asyncQueue_);
             tasksQueue_.clear();
             parallelQueue_.clear();
+            pendingCount_.store(0, std::memory_order_release);
         }
 
         cvTask_.notify_all();
@@ -409,6 +430,7 @@ public:
                 for (size_t i = 0; i < queuedWorkers; ++i) {
                     parallelQueue_.push_back(&job);
                 }
+                pendingCount_.fetch_add(queuedWorkers, std::memory_order_release);
             }
             if (queuedWorkers >= numWorkers_) {
                 cvTask_.notify_all();
@@ -422,20 +444,23 @@ public:
         // Calling thread participates directly
         runParallelJob(&job);
 
-        // Help drain pending work (preventing nested parallelFor/TaskScope deadlocks)
-        while (true) {
-            {
-                std::unique_lock<std::mutex> lk(job.mtx);
-                if (job.completed) break;
+        // Drain pending work to prevent nested parallelFor/TaskScope deadlocks.
+        // Guard with pendingCount_ so empty-queue spins do not contend on queueMutex_.
+        for (int spin = 0; spin < 4096; ++spin) {
+            if (job.completionState.load(std::memory_order_acquire) == 2) {
+                return;
             }
-            if (executeOnePendingTask()) {
+            if (pendingCount_.load(std::memory_order_acquire) > 0 && executeOnePendingTask()) {
+                spin = 0;
                 continue;
             }
+            cpuRelax();
+        }
+        int expected = 0;
+        if (job.completionState.compare_exchange_strong(
+                expected, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
             std::unique_lock<std::mutex> lk(job.mtx);
-            if (!job.completed) {
-                job.cv.wait(lk, [&]() { return job.completed; });
-                break;
-            }
+            job.cv.wait(lk, [&]() { return job.completed; });
         }
     }
 
@@ -450,6 +475,7 @@ public:
             std::unique_lock<std::mutex> lock(queueMutex_);
             ensureWorkersLocked();
             tasksQueue_.push_back(TaskItem{fn, ctx, scope});
+            pendingCount_.fetch_add(1, std::memory_order_release);
         }
         cvTask_.notify_one();
     }
@@ -460,6 +486,7 @@ public:
             std::unique_lock<std::mutex> lock(queueMutex_);
             ensureWorkersLocked();
             asyncQueue_.push_back(task);
+            pendingCount_.fetch_add(1, std::memory_order_release);
         }
         cvTask_.notify_one();
     }
@@ -472,19 +499,25 @@ public:
         bool hasTItem = false;
         bool hasATask = false;
 
+        if (pendingCount_.load(std::memory_order_acquire) == 0) {
+            return false;
+        }
         {
             std::unique_lock<std::mutex> lock(queueMutex_);
             if (!parallelQueue_.empty()) {
                 pJob = parallelQueue_.front();
                 parallelQueue_.pop_front();
+                pendingCount_.fetch_sub(1, std::memory_order_release);
                 hasPJob = true;
             } else if (!tasksQueue_.empty()) {
                 tItem = tasksQueue_.front();
                 tasksQueue_.pop_front();
+                pendingCount_.fetch_sub(1, std::memory_order_release);
                 hasTItem = true;
             } else if (!asyncQueue_.empty()) {
                 aTask = asyncQueue_.front();
                 asyncQueue_.pop_front();
+                pendingCount_.fetch_sub(1, std::memory_order_release);
                 hasATask = true;
             }
         }
@@ -509,7 +542,7 @@ public:
         if (!scope) return;
         if (!scope->anySpawned.load(std::memory_order_acquire)) return;
 
-        // Calling thread actively helps execute tasks across all queues while waiting
+        // Wait for all remaining tasks in this scope to finish, helping drain queues meanwhile.
         while (true) {
             {
                 std::unique_lock<std::mutex> lk(scope->mtx);
@@ -564,9 +597,11 @@ private:
             }
         }
         if (j->activeWorkers.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            std::lock_guard<std::mutex> lk(j->mtx);
-            j->completed = true;
-            j->cv.notify_all();
+            if (j->completionState.exchange(2, std::memory_order_acq_rel) == 1) {
+                std::lock_guard<std::mutex> lk(j->mtx);
+                j->completed = true;
+                j->cv.notify_all();
+            }
         }
     }
 
@@ -587,6 +622,7 @@ private:
 
     static void runAsyncTaskItem(TamarinAsyncTask* aTask) {
         if (!aTask) return;
+        // Single-start guard ensures only one thread runs fn even if awaited concurrently.
         bool expected = false;
         if (aTask->started.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
             if (aTask->fn) {
@@ -624,6 +660,16 @@ private:
             bool hasTItem = false;
             bool hasATask = false;
 
+            // Briefly spin-wait before parking on cvTask_ to avoid OS wake/sleep latency
+            // between back-to-back parallel loops and spawned tasks.
+            for (int spin = 0; spin < 1024; ++spin) {
+                if (stop_.load(std::memory_order_acquire) ||
+                    pendingCount_.load(std::memory_order_acquire) > 0) {
+                    break;
+                }
+                cpuRelax();
+            }
+
             {
                 std::unique_lock<std::mutex> lock(queueMutex_);
                 cvTask_.wait(lock, [this]() {
@@ -643,14 +689,17 @@ private:
                 if (!parallelQueue_.empty()) {
                     pJob = parallelQueue_.front();
                     parallelQueue_.pop_front();
+                    pendingCount_.fetch_sub(1, std::memory_order_release);
                     hasPJob = true;
                 } else if (!tasksQueue_.empty()) {
                     tItem = tasksQueue_.front();
                     tasksQueue_.pop_front();
+                    pendingCount_.fetch_sub(1, std::memory_order_release);
                     hasTItem = true;
                 } else if (!asyncQueue_.empty()) {
                     aTask = asyncQueue_.front();
                     asyncQueue_.pop_front();
+                    pendingCount_.fetch_sub(1, std::memory_order_release);
                     hasATask = true;
                 }
             }
@@ -674,6 +723,7 @@ private:
     std::mutex queueMutex_;
     std::condition_variable cvTask_;
     std::atomic<bool> stop_{false};
+    std::atomic<size_t> pendingCount_{0};
     std::atomic<size_t> activeWorkerLoops_{0};
 };
 
@@ -742,6 +792,7 @@ void* tamarin_async_task_create(tamarin_async_fn fn, const void* ctx_data, int64
         task->heapResult = true;
     }
 
+    // Caller owns the initial ref (refCount = 1); queued workers hold their own ref if dispatched.
     // Fiber eager execution: execute body immediately on current fiber stack with zero thread-switch latency
     task->fn(task->ctxPtr, task->resultPtr);
     task->ready.store(true, std::memory_order_release);

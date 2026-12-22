@@ -1,6 +1,4 @@
-// ============================================================================
-// tamarin_emitter.cpp - Code generator emitting Tamarin FFI definitions
-// ============================================================================
+// tamarin_emitter.cpp - Tamarin FFI source code emitter.
 
 #include "bindgen/tamarin_emitter.h"
 #include <cctype>
@@ -12,6 +10,7 @@ namespace tamarin::bindgen {
 TamarinEmitter::TamarinEmitter(EmitterOptions options) : options_(std::move(options)) {}
 
 std::string TamarinEmitter::transformName(const std::string& name) const {
+    // Keep the original name if stripping the prefix would leave an empty identifier.
     if (!options_.stripPrefix.empty() && name.starts_with(options_.stripPrefix)) {
         std::string stripped = name.substr(options_.stripPrefix.size());
         if (!stripped.empty()) return stripped;
@@ -22,7 +21,7 @@ std::string TamarinEmitter::transformName(const std::string& name) const {
 std::string TamarinEmitter::transformType(
     const std::string& type,
     const std::unordered_map<std::string, std::string>& nonSeqEnums) const {
-    // Preserve trailing /* ... */ comment (e.g. function pointer signature comment)
+    // Preserve trailing /* ... */ metadata (e.g. erased function-pointer signatures).
     std::string mainType = type;
     std::string commentSuffix;
     size_t commentPos = type.find(" /*");
@@ -65,6 +64,8 @@ std::string TamarinEmitter::transformType(
         baseName.pop_back();
     }
 
+    // Lower non-sequential enums to their underlying integer type, qualify imported
+    // types with `alias::`, and strip the configured prefix on local symbols.
     if (!baseName.empty()) {
         auto nseIt = nonSeqEnums.find(baseName);
         if (nseIt != nonSeqEnums.end()) {
@@ -122,7 +123,7 @@ void TamarinEmitter::emit(const CHeaderModel& model, std::ostream& out) const {
         out << "\n";
     }
 
-    // Build lookup of non-sequential enums so any lingering enum type reference maps cleanly
+    // Non-sequential enums emit constants only; map type references to their underlying int type.
     std::unordered_map<std::string, std::string> nonSeqEnums;
     for (const auto& en : model.enums) {
         if (!en.name.empty() && !en.isSequential()) {
@@ -133,7 +134,7 @@ void TamarinEmitter::emit(const CHeaderModel& model, std::ostream& out) const {
     bool isPub = options_.emitPublic || !options_.moduleName.empty();
     std::string pub = isPub ? "public " : "";
 
-    // 1. Constants & Macros
+    // Constants and preprocessor macros
     bool hasEmittedConsts = false;
     for (const auto& c : model.constants) {
         std::string tName = transformName(c.name);
@@ -168,7 +169,7 @@ void TamarinEmitter::emit(const CHeaderModel& model, std::ostream& out) const {
         out << "\n";
     }
 
-    // 2. Enumerations
+    // Enumerations (sequential enums also emit a typed enum block)
     bool hasEmittedEnums = false;
     for (const auto& en : model.enums) {
         std::string eName = transformName(en.name);
@@ -211,7 +212,7 @@ void TamarinEmitter::emit(const CHeaderModel& model, std::ostream& out) const {
         out << "\n";
     }
 
-    // 3. Structures and Unions
+    // Structs and unions (@c_layout)
     bool hasEmittedStructs = false;
     for (const auto& st : model.structs) {
         std::string sName = transformName(st.name);
@@ -223,6 +224,7 @@ void TamarinEmitter::emit(const CHeaderModel& model, std::ostream& out) const {
             out << "// ── C-Compatible Structures ───────────────────────────────────────────────\n";
             hasEmittedStructs = true;
         }
+        // Emit unions as aligned _raw storage; expose a leading 32/64-bit scalar field at offset 0.
         if (st.isUnion) {
             int64_t sz = st.sizeInBytes > 0 ? st.sizeInBytes : 8;
             int64_t align = st.alignInBytes > 0 ? st.alignInBytes : 1;
@@ -276,6 +278,7 @@ void TamarinEmitter::emit(const CHeaderModel& model, std::ostream& out) const {
             }
             out << "\n";
         }
+        // Opaque or flexible-array-only structs require a non-empty placeholder for ABI sizing.
         if (!emittedAnyField) {
             int64_t sz = st.sizeInBytes > 0 ? st.sizeInBytes : 1;
             out << "    u8[" << sz << "] _opaque;\n";
@@ -283,7 +286,7 @@ void TamarinEmitter::emit(const CHeaderModel& model, std::ostream& out) const {
         out << "};\n\n";
     }
 
-    // 4. Function Prototypes (extern "C")
+    // Function prototypes (extern "C")
     bool hasEmittedFns = false;
     for (const auto& fn : model.functions) {
         if (options_.excludedSymbols.contains(fn.name)) {
@@ -294,6 +297,7 @@ void TamarinEmitter::emit(const CHeaderModel& model, std::ostream& out) const {
             out << "extern \"C\" {\n";
             hasEmittedFns = true;
         }
+        // Preserve the exact C symbol name (no prefix stripping) for ABI linkage.
         std::string fName = fn.name; // Keep C linkage name intact for symbol resolution
         std::string retType = transformType(fn.returnType.tamarinType, nonSeqEnums);
         out << "    " << pub << retType << " " << fName << "(";

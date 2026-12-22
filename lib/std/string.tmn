@@ -1,6 +1,4 @@
-// ============================================================================
-// std.string - High-Performance Dynamic UTF-8 String for TAMARIN
-// ============================================================================
+// std.string - Growable NUL-terminated UTF-8 String and stack FixedString.
 
 // C-string helpers for NUL-padded char[N] buffers
 public int cstr_len(const char buf[]) {
@@ -42,6 +40,8 @@ public int write_cstr(char dst[], const char src[]) {
     return n;
 }
 
+// Heap-allocated NUL-terminated string (RAII ~String()).
+// view(), substr(), and trim_view() borrow internal storage invalidated by mutation or release().
 public struct String {
     char buffer[];
     int len;
@@ -193,6 +193,7 @@ public struct String {
         }
     }
 
+    // Bounds-checked accessors trap via -1 index on out-of-bounds.
     char get(int idx) {
         if (idx < 0 || idx >= this.len) {
             return this.buffer[-1];
@@ -286,6 +287,7 @@ public struct String {
         return true;
     }
 
+    // Returns index of first occurrence of needle, or -1 if absent (0 for empty needle).
     int find(const char needle[]) const {
         int nLen = (int)len(needle);
         if (nLen == 0) { return 0; }
@@ -360,6 +362,7 @@ public struct String {
         this.buffer[newLen] = 0;
     }
 
+    // Accumulates negatively so INT_MIN / I64_MIN parse without signed overflow.
     bool try_to_int(int& out) {
         if (this.len <= 0 || this.capacity <= 0) { return false; }
         int i = 0;
@@ -398,6 +401,7 @@ public struct String {
         return true;
     }
 
+    // Parses leading decimal int; saturates to INT_MIN/INT_MAX on overflow, 0 if invalid.
     int to_int() {
         if (this.len <= 0 || this.capacity <= 0) { return 0; }
         int i = 0;
@@ -562,7 +566,8 @@ public struct String {
     }
 };
 
-// Fixed-capacity stack C-string buffer (256 bytes, always NUL-terminated)
+// Fixed-capacity stack C-string buffer (255 usable bytes, always NUL-terminated).
+// append() returns false on truncation; as_cstr() and bytes() borrow internal storage.
 public struct FixedString {
     u8 data[256];
     int len;

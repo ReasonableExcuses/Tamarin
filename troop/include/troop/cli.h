@@ -1,6 +1,4 @@
-// ============================================================================
-// cli.h - Troop Package Manager CLI Entry Point
-// ============================================================================
+// cli.h - Troop package manager CLI entry point.
 #pragma once
 
 namespace troop {

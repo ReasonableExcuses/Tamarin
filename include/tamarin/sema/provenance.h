@@ -1,6 +1,4 @@
-// ============================================================================
-// provenance.h - Semantic provenance and escape analysis representation
-// ============================================================================
+// provenance.h - Provenance and escape analysis representation.
 #pragma once
 
 #include <cstdint>
@@ -10,16 +8,24 @@
 
 namespace tamarin::sema {
 
+/// Storage origin lattice element used for lifetime and escape checking.
+/// Join (ProvenanceSet::merge) forms the union of all reachable origins; a value
+/// can escape only if every origin in its set outlives the destination.
+/// Ordering: StaticStorage outlives all regions/frames; LocalRegion(id) outlives
+/// region d iff id is an ancestor of d (or id == d); LocalStack, ParameterBorrow,
+/// ThisBorrow, and Unknown never escape to static/global storage.
 enum class ProvenanceKind {
-    None,            // Untracked or primitive value (no region or borrow tracking)
-    StaticStorage,   // Global or static storage (outlives all functions and regions)
-    LocalRegion,     // Storage allocated in a lexical region with unique regionId
-    ParameterBorrow, // Value borrowed from function parameter
-    ThisBorrow,      // Value borrowed from method receiver 'this'
-    LocalStack,      // Value pointing to local stack frame variable/storage
-    Unknown          // Indeterminate origin (conservatively treated as unable to escape)
+    None,            // Untracked or primitive value (no region or borrow tracking).
+    StaticStorage,   // Global or static storage; outlives all frames and regions.
+    LocalRegion,     // Allocated in the lexical region identified by `identity`.
+    ParameterBorrow, // Borrowed from function parameter at index `identity`.
+    ThisBorrow,      // Borrowed from method receiver `this`.
+    LocalStack,      // Points into a local stack slot; `identity` holds scope depth.
+    Unknown          // Indeterminate origin; conservatively forbidden from escaping.
 };
 
+/// Single origin entry inside a ProvenanceSet. Equality ignores `detail`, which
+/// exists solely for source-located diagnostics.
 struct ProvenanceOrigin {
     ProvenanceKind kind = ProvenanceKind::None;
     uint64_t identity = 0; // regionId for LocalRegion, paramIndex for ParameterBorrow, 0 otherwise
@@ -61,6 +67,8 @@ struct ProvenanceOrigin {
     }
 };
 
+/// Join-semilattice element representing the deduplicated union of origins.
+/// `None` is the bottom (identity) element and is never stored.
 struct ProvenanceSet {
     std::vector<ProvenanceOrigin> origins;
 
@@ -143,6 +151,7 @@ struct ProvenanceSet {
         return false;
     }
 
+    /// True if any origin cannot safely escape to static/global storage.
     [[nodiscard]] bool hasNonStaticBorrowOrRegion() const noexcept {
         for (const auto& o : origins) {
             if (o.isRegion() || o.isBorrow() || o.isStack() || o.kind == ProvenanceKind::Unknown) {
@@ -170,12 +179,14 @@ struct ProvenanceSet {
     }
 };
 
+/// Escape contract for a single parameter or receiver across a call boundary.
 enum class BorrowEffect {
-    NoEscape, // Parameter or receiver proven not to escape function or caller scope
-    Escapes,  // Parameter or receiver may escape to static/global storage or outer lifetime
-    Unknown   // Indeterminate escape contract (external or unanalyzed)
+    NoEscape, // Proven not to escape the callee or caller lifetime.
+    Escapes,  // May escape to static/global storage or an outer lifetime.
+    Unknown   // External or unanalyzed; conservatively rejects borrows/stack args.
 };
 
+/// Per-callable borrow and return-aliasing summary used at call sites.
 struct FunctionBorrowSummary {
     std::string functionName;
     std::vector<BorrowEffect> parameterEffects;

@@ -1,6 +1,4 @@
-// ============================================================================
-// main.cpp - Entry point for tamarin-lsp Language Server
-// ============================================================================
+// Executable entry point for tamarin-lsp.
 
 #include "lsp/cli.h"
 
