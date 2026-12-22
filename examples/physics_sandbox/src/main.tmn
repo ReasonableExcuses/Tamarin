@@ -1,0 +1,1525 @@
+// Real-time 2D physics sandbox using Raylib 5.5, flat SoA buffers, counting-sort
+// spatial grid, and race-free double-buffered parallel for collision solving.
+import raylib as rl;
+import std.env as env;
+import std.io as io;
+import std.math as math;
+import std.time as tm;
+
+extern "C" {
+    void tamarin_concurrency_set_num_threads(int num_threads);
+    int tamarin_concurrency_get_max_threads();
+}
+
+const int WIN_W = 1280;
+const int WIN_H = 760;
+const int PANEL_W = 256;
+const float ARENA_X = 256.0f;
+const float ARENA_Y = 0.0f;
+const float ARENA_W = 1024.0f;
+const float ARENA_H = 760.0f;
+
+const int MAX_BODIES = 8192;
+const float CELL_SIZE = 16.0f;
+const int GRID_W = 64;     // 64 * 16 == ARENA_W
+const int GRID_H = 48;     // 48 * 16 >= ARENA_H
+const int NUM_CELLS = 3072;
+const int SUBSTEPS = 2;
+const float GRAVITY_Y = 580.0f;
+const float RESTITUTION = 0.42f;
+const float POS_CORRECTION = 0.48f;
+const float WALL_RESTITUTION = 0.55f;
+const int HIST_LEN = 120;
+const int MAX_BUMPERS = 3;
+
+// Scene IDs
+const int SCENE_CASCADE = 0;
+const int SCENE_DAM = 1;
+const int SCENE_ORBITAL = 2;
+
+// Color mode IDs
+const int COLOR_SPEED = 0;
+const int COLOR_THREAD = 1;
+const int COLOR_MATERIAL = 2;
+
+struct Bumper {
+    float x;
+    float y;
+    float vx;
+    float vy;
+    float r;
+};
+
+struct Spinner {
+    float cx;
+    float cy;
+    float halfLen;
+    float halfThick;
+    float angle;
+    float angVel;
+};
+
+// Lightweight integer PRNG (xorshift32) for deterministic scene setup.
+static int rng_next(int& state) {
+    int s = state;
+    u32 x = (u32)s;
+    x = x ^ (x << 13u32);
+    x = x ^ (x >> 17u32);
+    x = x ^ (x << 5u32);
+    state = (int)x;
+    return (int)(x & 2147483647u32);
+}
+
+static float rng_float(int& state, float lo, float hi) {
+    float t = (float)(rng_next(state) & 65535) / 65535.0f;
+    return lo + t * (hi - lo);
+}
+
+@inline
+static float clampf(float v, float lo, float hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+@inline
+static int clampi(int v, int lo, int hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+// Allocation-free text formatting helpers for HUD labels.
+static int buf_char(u8 buf[], int pos, u8 c) {
+    if (pos < 95) {
+        buf[pos] = c;
+        buf[pos + 1] = 0u8;
+        return pos + 1;
+    }
+    return pos;
+}
+
+static int buf_int(u8 buf[], int pos, int v) {
+    if (v < 0) {
+        pos = buf_char(buf, pos, 45u8);
+        v = -v;
+    }
+    u8 tmp[16];
+    int n = 0;
+    if (v == 0) {
+        tmp[0] = 48u8;
+        n = 1;
+    } else {
+        while (v > 0 && n < 15) {
+            tmp[n] = (u8)(48 + (v % 10));
+            n = n + 1;
+            v = v / 10;
+        }
+    }
+    int k = n - 1;
+    while (k >= 0) {
+        pos = buf_char(buf, pos, tmp[k]);
+        k = k - 1;
+    }
+    return pos;
+}
+
+static int buf_fixed1(u8 buf[], int pos, float v) {
+    if (v < 0.0f) {
+        pos = buf_char(buf, pos, 45u8);
+        v = -v;
+    }
+    int scaled = (int)(v * 10.0f + 0.5f);
+    pos = buf_int(buf, pos, scaled / 10);
+    pos = buf_char(buf, pos, 46u8);
+    pos = buf_int(buf, pos, scaled % 10);
+    return pos;
+}
+
+static int buf_fixed2(u8 buf[], int pos, float v) {
+    if (v < 0.0f) {
+        pos = buf_char(buf, pos, 45u8);
+        v = -v;
+    }
+    int scaled = (int)(v * 100.0f + 0.5f);
+    int ip = scaled / 100;
+    int fp = scaled % 100;
+    pos = buf_int(buf, pos, ip);
+    pos = buf_char(buf, pos, 46u8);
+    pos = buf_char(buf, pos, (u8)(48 + (fp / 10)));
+    pos = buf_char(buf, pos, (u8)(48 + (fp % 10)));
+    return pos;
+}
+
+static rl::Color rgb(int r, int g, int b) {
+    rl::Color c = { (u8)r, (u8)g, (u8)b, 255u8 };
+    return c;
+}
+
+static rl::Color rgba(int r, int g, int b, int a) {
+    rl::Color c = { (u8)r, (u8)g, (u8)b, (u8)a };
+    return c;
+}
+
+static rl::Color speed_color(float speed) {
+    float t = clampf(speed / 480.0f, 0.0f, 1.0f);
+    if (t < 0.33f) {
+        float u = t / 0.33f;
+        return rgb(
+            (int)(46.0f + u * (38.0f - 46.0f)),
+            (int)(134.0f + u * (208.0f - 134.0f)),
+            (int)(222.0f + u * (216.0f - 222.0f))
+        );
+    } else if (t < 0.66f) {
+        float u = (t - 0.33f) / 0.33f;
+        return rgb(
+            (int)(38.0f + u * (250.0f - 38.0f)),
+            (int)(208.0f + u * (197.0f - 208.0f)),
+            (int)(216.0f + u * (64.0f - 216.0f))
+        );
+    }
+    float u = (t - 0.66f) / 0.34f;
+    return rgb(
+        (int)(250.0f + u * (245.0f - 250.0f)),
+        (int)(197.0f + u * (84.0f - 197.0f)),
+        (int)(64.0f + u * (92.0f - 64.0f))
+    );
+}
+
+static rl::Color thread_color(int tid) {
+    int m = tid % 8;
+    if (m == 0) return rgb(86, 180, 233);
+    if (m == 1) return rgb(240, 113, 120);
+    if (m == 2) return rgb(130, 214, 134);
+    if (m == 3) return rgb(255, 196, 86);
+    if (m == 4) return rgb(186, 134, 252);
+    if (m == 5) return rgb(72, 219, 200);
+    if (m == 6) return rgb(255, 145, 77);
+    return rgb(247, 134, 204);
+}
+
+static rl::Color material_color(int mat) {
+    int m = mat % 4;
+    if (m == 0) return rgb(92, 168, 255);
+    if (m == 1) return rgb(98, 212, 168);
+    if (m == 2) return rgb(247, 188, 92);
+    return rgb(235, 112, 138);
+}
+
+static bool point_in_rect(rl::Vector2 p, float x, float y, float w, float h) {
+    return p.x >= x && p.x <= x + w && p.y >= y && p.y <= y + h;
+}
+
+static bool draw_button(
+    rl::Vector2 mouse,
+    bool clicked,
+    float x, float y, float w, float h,
+    *const u8 label,
+    bool active,
+    rl::Color activeBg
+) {
+    bool hov = point_in_rect(mouse, x, y, w, h);
+    rl::Color bg = active ? activeBg : (hov ? rgb(52, 60, 78) : rgb(34, 40, 54));
+    rl::Color border = active ? rgba(255, 255, 255, 110) : (hov ? rgb(102, 120, 152) : rgb(56, 65, 86));
+    rl::Color txt = active ? rgb(15, 20, 30) : rgb(224, 230, 242);
+
+    rl::Rectangle r = { x, y, w, h };
+    rl::DrawRectangleRec(r, bg);
+    rl::DrawRectangleLinesEx(r, 1.0f, border);
+
+    int tw = rl::MeasureText(label, 12);
+    int tx = (int)(x + (w - (float)tw) * 0.5f);
+    int ty = (int)(y + (h - 12.0f) * 0.5f);
+    rl::DrawText(label, tx, ty, 12, txt);
+
+    return hov && clicked;
+}
+
+static void init_scene(
+    int sceneId,
+    int count,
+    int& seed,
+    float px[], float py[],
+    float vx[], float vy[],
+    float rad[], float invM[],
+    int matId[],
+    Bumper bumpers[],
+    Spinner spinners[]
+) {
+    if (sceneId == SCENE_CASCADE) {
+        bumpers[0].x = ARENA_X + 330.0f; bumpers[0].y = 330.0f; bumpers[0].r = 38.0f;
+        bumpers[1].x = ARENA_X + 694.0f; bumpers[1].y = 330.0f; bumpers[1].r = 38.0f;
+        bumpers[2].x = ARENA_X + 512.0f; bumpers[2].y = 535.0f; bumpers[2].r = 46.0f;
+
+        spinners[0].cx = ARENA_X + 512.0f; spinners[0].cy = 225.0f;
+        spinners[0].halfLen = 105.0f; spinners[0].halfThick = 9.0f;
+        spinners[0].angle = 0.0f; spinners[0].angVel = 1.65f;
+
+        spinners[1].cx = ARENA_X + 225.0f; spinners[1].cy = 515.0f;
+        spinners[1].halfLen = 88.0f; spinners[1].halfThick = 8.0f;
+        spinners[1].angle = 0.6f; spinners[1].angVel = -1.9f;
+
+        spinners[2].cx = ARENA_X + 799.0f; spinners[2].cy = 515.0f;
+        spinners[2].halfLen = 88.0f; spinners[2].halfThick = 8.0f;
+        spinners[2].angle = -0.6f; spinners[2].angVel = 1.9f;
+    } else if (sceneId == SCENE_DAM) {
+        bumpers[0].x = ARENA_X + 640.0f; bumpers[0].y = 540.0f; bumpers[0].r = 42.0f;
+        bumpers[1].x = ARENA_X + 800.0f; bumpers[1].y = 430.0f; bumpers[1].r = 36.0f;
+        bumpers[2].x = ARENA_X + 860.0f; bumpers[2].y = 635.0f; bumpers[2].r = 36.0f;
+
+        spinners[0].cx = ARENA_X + 560.0f; spinners[0].cy = 340.0f;
+        spinners[0].halfLen = 92.0f; spinners[0].halfThick = 8.0f;
+        spinners[0].angle = 0.25f; spinners[0].angVel = 1.3f;
+
+        spinners[1].cx = ARENA_X + 710.0f; spinners[1].cy = 670.0f;
+        spinners[1].halfLen = 70.0f; spinners[1].halfThick = 8.0f;
+        spinners[1].angle = 0.0f; spinners[1].angVel = -1.7f;
+
+        spinners[2].cx = ARENA_X + 915.0f; spinners[2].cy = 240.0f;
+        spinners[2].halfLen = 65.0f; spinners[2].halfThick = 8.0f;
+        spinners[2].angle = 0.4f; spinners[2].angVel = 1.1f;
+    } else {
+        bumpers[0].x = ARENA_X + 512.0f; bumpers[0].y = 380.0f; bumpers[0].r = 52.0f;
+        bumpers[1].x = ARENA_X + 260.0f; bumpers[1].y = 380.0f; bumpers[1].r = 26.0f;
+        bumpers[2].x = ARENA_X + 764.0f; bumpers[2].y = 380.0f; bumpers[2].r = 26.0f;
+
+        spinners[0].cx = ARENA_X + 512.0f; spinners[0].cy = 185.0f;
+        spinners[0].halfLen = 62.0f; spinners[0].halfThick = 7.0f;
+        spinners[0].angle = 0.0f; spinners[0].angVel = 1.2f;
+
+        spinners[1].cx = ARENA_X + 512.0f; spinners[1].cy = 575.0f;
+        spinners[1].halfLen = 62.0f; spinners[1].halfThick = 7.0f;
+        spinners[1].angle = 0.0f; spinners[1].angVel = -1.2f;
+
+        spinners[2].cx = ARENA_X + 512.0f; spinners[2].cy = 380.0f;
+        spinners[2].halfLen = 0.0f; spinners[2].halfThick = 0.0f;
+        spinners[2].angle = 0.0f; spinners[2].angVel = 0.0f;
+    }
+    for (int k = 0; k < MAX_BUMPERS; ++k) {
+        bumpers[k].vx = 0.0f;
+        bumpers[k].vy = 0.0f;
+    }
+
+    float centerX = ARENA_X + ARENA_W * 0.5f;
+    float centerY = ARENA_H * 0.5f;
+    for (int i = 0; i < count; ++i) {
+        float r = rng_float(seed, 3.4f, 5.8f);
+        if (count >= 6000) r = rng_float(seed, 2.8f, 4.4f);
+        else if (count >= 4000) r = rng_float(seed, 3.1f, 4.9f);
+        else if (count <= 1000) r = rng_float(seed, 4.5f, 6.2f);
+        rad[i] = r;
+        float mass = r * r * 0.1f;
+        invM[i] = 1.0f / mass;
+        matId[i] = i & 3;
+
+        if (sceneId == SCENE_DAM) {
+            int cols = 48;
+            if (count >= 4000) cols = 58;
+            if (count >= 6000) cols = 70;
+            float spacing = (count >= 6000) ? 6.8f : ((count >= 4000) ? 7.6f : 9.4f);
+            int row = i / cols;
+            int col = i % cols;
+            px[i] = ARENA_X + 24.0f + (float)col * spacing + rng_float(seed, -0.4f, 0.4f);
+            py[i] = ARENA_H - 18.0f - (float)row * spacing;
+            if (py[i] < 24.0f) {
+                py[i] = rng_float(seed, 24.0f, 180.0f);
+                px[i] = rng_float(seed, ARENA_X + 24.0f, ARENA_X + 460.0f);
+            }
+            vx[i] = rng_float(seed, 40.0f, 130.0f);
+            vy[i] = rng_float(seed, -20.0f, 10.0f);
+        } else if (sceneId == SCENE_ORBITAL) {
+            float angle = rng_float(seed, 0.0f, 6.2831853f);
+            float dist = rng_float(seed, 88.0f, 345.0f);
+            float ca = (float)math::cos((double)angle);
+            float sa = (float)math::sin((double)angle);
+            px[i] = centerX + ca * dist;
+            py[i] = centerY + sa * dist;
+            float speed = (float)math::sqrt((double)(260000.0f / (dist + 30.0f)));
+            vx[i] = -sa * speed * 1.15f;
+            vy[i] = ca * speed * 1.15f;
+        } else {
+            int cols = 88;
+            if (count >= 6000) cols = 104;
+            float spacing = 10.4f;
+            if (count >= 4000) spacing = 8.6f;
+            if (count >= 6000) spacing = 7.4f;
+            int row = i / cols;
+            int col = i % cols;
+            px[i] = ARENA_X + 48.0f + (float)col * spacing + rng_float(seed, -1.2f, 1.2f);
+            py[i] = 28.0f + (float)row * spacing + rng_float(seed, -0.8f, 0.8f);
+            if (px[i] > ARENA_X + ARENA_W - 24.0f) {
+                px[i] = rng_float(seed, ARENA_X + 32.0f, ARENA_X + ARENA_W - 32.0f);
+            }
+            if (py[i] > ARENA_H - 60.0f) {
+                py[i] = rng_float(seed, 24.0f, 220.0f);
+            }
+            vx[i] = rng_float(seed, -35.0f, 35.0f);
+            vy[i] = rng_float(seed, -10.0f, 25.0f);
+        }
+    }
+}
+
+// Builds a compact counting-sort spatial grid in O(N).
+static void build_spatial_grid(
+    int count,
+    const float px[], const float py[],
+    int cellCount[], int cellOffset[], int cellCursor[],
+    int bodyCell[], int gridBodies[]
+) {
+    for (int c = 0; c < NUM_CELLS; ++c) {
+        __builtin_set_unchecked<int>(cellCount, c, 0);
+    }
+    for (int i = 0; i < count; ++i) {
+        float lx = __builtin_get_unchecked<float>(px, i) - ARENA_X;
+        float ly = __builtin_get_unchecked<float>(py, i) - ARENA_Y;
+        int gx = clampi((int)(lx / CELL_SIZE), 0, GRID_W - 1);
+        int gy = clampi((int)(ly / CELL_SIZE), 0, GRID_H - 1);
+        int c = gy * GRID_W + gx;
+        __builtin_set_unchecked<int>(bodyCell, i, c);
+        __builtin_set_unchecked<int>(cellCount, c, __builtin_get_unchecked<int>(cellCount, c) + 1);
+    }
+    int running = 0;
+    for (int c = 0; c < NUM_CELLS; ++c) {
+        __builtin_set_unchecked<int>(cellOffset, c, running);
+        __builtin_set_unchecked<int>(cellCursor, c, running);
+        running = running + __builtin_get_unchecked<int>(cellCount, c);
+    }
+    for (int i = 0; i < count; ++i) {
+        int c = __builtin_get_unchecked<int>(bodyCell, i);
+        int dst = __builtin_get_unchecked<int>(cellCursor, c);
+        __builtin_set_unchecked<int>(gridBodies, dst, i);
+        __builtin_set_unchecked<int>(cellCursor, c, dst + 1);
+    }
+}
+
+// Double-buffered Jacobi step: every iteration i writes only to index i in *Out
+// arrays, allowing Tamarin to prove the parallel loop data-race free at compile time.
+static void solve_substep_parallel(
+    int count,
+    float dt,
+    int sceneId,
+    bool gravityOn,
+    int grabIdx,
+    float grabX, float grabY,
+    float blastX, float blastY, float blastStrength,
+    const Bumper bumpers[],
+    const Spinner spinners[],
+    const float pxIn[], const float pyIn[],
+    const float vxIn[], const float vyIn[],
+    const float rad[], const float invM[],
+    const int cellCount[], const int cellOffset[],
+    const int gridBodies[],
+    float pxOut[], float pyOut[],
+    float vxOut[], float vyOut[],
+    int cValid[], float cX[], float cY[], float cNX[], float cNY[],
+    int cContacts[], int cChecks[]
+) {
+    float gravY = gravityOn ? GRAVITY_Y : 0.0f;
+    float centerX = ARENA_X + ARENA_W * 0.5f;
+    float centerY = ARENA_H * 0.5f;
+    float b0x = bumpers[0].x; float b0y = bumpers[0].y; float b0r = bumpers[0].r;
+    float b0vx = bumpers[0].vx; float b0vy = bumpers[0].vy;
+    float b1x = bumpers[1].x; float b1y = bumpers[1].y; float b1r = bumpers[1].r;
+    float b1vx = bumpers[1].vx; float b1vy = bumpers[1].vy;
+    float b2x = bumpers[2].x; float b2y = bumpers[2].y; float b2r = bumpers[2].r;
+    float b2vx = bumpers[2].vx; float b2vy = bumpers[2].vy;
+
+    float s0x = spinners[0].cx; float s0y = spinners[0].cy;
+    float s0hl = spinners[0].halfLen; float s0ht = spinners[0].halfThick;
+    float s0c = (float)math::cos((double)spinners[0].angle);
+    float s0s = (float)math::sin((double)spinners[0].angle);
+    float s0w = spinners[0].angVel;
+
+    float s1x = spinners[1].cx; float s1y = spinners[1].cy;
+    float s1hl = spinners[1].halfLen; float s1ht = spinners[1].halfThick;
+    float s1c = (float)math::cos((double)spinners[1].angle);
+    float s1s = (float)math::sin((double)spinners[1].angle);
+    float s1w = spinners[1].angVel;
+
+    float s2x = spinners[2].cx; float s2y = spinners[2].cy;
+    float s2hl = spinners[2].halfLen; float s2ht = spinners[2].halfThick;
+    float s2c = (float)math::cos((double)spinners[2].angle);
+    float s2s = (float)math::sin((double)spinners[2].angle);
+    float s2w = spinners[2].angVel;
+
+    parallel for (int i = 0; i < count; ++i) {
+        float x = pxIn[i];
+        float y = pyIn[i];
+        float vx = vxIn[i];
+        float vy = vyIn[i];
+        float r = rad[i];
+        float im = invM[i];
+
+        // External forces: gravity, orbital well, mouse spring tether, radial blast.
+        vy = vy + gravY * dt;
+        if (sceneId == SCENE_ORBITAL) {
+            float odx = centerX - x;
+            float ody = centerY - y;
+            float d2 = odx * odx + ody * ody + 1200.0f;
+            float invD = 1.0f / (float)math::sqrt((double)d2);
+            float accel = 260000.0f / d2;
+            vx = vx + odx * invD * accel * dt;
+            vy = vy + ody * invD * accel * dt;
+        }
+        if (i == grabIdx) {
+            float dx = grabX - x;
+            float dy = grabY - y;
+            vx = vx + (dx * 42.0f - vx * 6.5f) * dt;
+            vy = vy + (dy * 42.0f - vy * 6.5f) * dt;
+        }
+        if (blastStrength != 0.0f) {
+            float bdx = x - blastX;
+            float bdy = y - blastY;
+            float bd2 = bdx * bdx + bdy * bdy;
+            if (bd2 < 220.0f * 220.0f && bd2 > 4.0f) {
+                float bd = (float)math::sqrt((double)bd2);
+                float falloff = 1.0f - bd / 220.0f;
+                float kick = blastStrength * falloff * dt;
+                vx = vx + (bdx / bd) * kick;
+                vy = vy + (bdy / bd) * kick;
+            }
+        }
+
+        // Mild air damping keeps stacks calm without killing liveliness.
+        vx = vx * 0.9992f;
+        vy = vy * 0.9992f;
+
+        // Neighbor body-body collision queries across the 3x3 spatial cells.
+        int gx = clampi((int)((x - ARENA_X) / CELL_SIZE), 0, GRID_W - 1);
+        int gy = clampi((int)((y - ARENA_Y) / CELL_SIZE), 0, GRID_H - 1);
+        int gx0 = (gx > 0) ? gx - 1 : 0;
+        int gx1 = (gx < GRID_W - 1) ? gx + 1 : GRID_W - 1;
+        int gy0 = (gy > 0) ? gy - 1 : 0;
+        int gy1 = (gy < GRID_H - 1) ? gy + 1 : GRID_H - 1;
+
+        float dvxAcc = 0.0f;
+        float dvyAcc = 0.0f;
+        float dpxAcc = 0.0f;
+        float dpyAcc = 0.0f;
+        int hitCount = 0;
+        int checks = 0;
+        int bestValid = 0;
+        float bestCx = 0.0f;
+        float bestCy = 0.0f;
+        float bestNx = 0.0f;
+        float bestNy = 0.0f;
+
+        for (int cy = gy0; cy <= gy1; ++cy) {
+            int rowOff = cy * GRID_W;
+            for (int cx = gx0; cx <= gx1; ++cx) {
+                int cell = rowOff + cx;
+                int start = cellOffset[cell];
+                int end = start + cellCount[cell];
+                for (int k = start; k < end; ++k) {
+                    int j = gridBodies[k];
+                    if (j == i) { continue; }
+                    checks = checks + 1;
+                    float dx = x - pxIn[j];
+                    float dy = y - pyIn[j];
+                    float rSum = r + rad[j];
+                    float d2 = dx * dx + dy * dy;
+                    if (d2 < rSum * rSum && d2 > 0.000001f) {
+                        float d = (float)math::sqrt((double)d2);
+                        float nx = dx / d;
+                        float ny = dy / d;
+                        float pen = rSum - d;
+
+                        float imj = invM[j];
+                        float wSelf = im / (im + imj);
+                        dpxAcc = dpxAcc + nx * pen * wSelf * POS_CORRECTION;
+                        dpyAcc = dpyAcc + ny * pen * wSelf * POS_CORRECTION;
+
+                        float rvx = vx - vxIn[j];
+                        float rvy = vy - vyIn[j];
+                        float vn = rvx * nx + rvy * ny;
+                        if (vn < 0.0f) {
+                            float jImp = -(1.0f + RESTITUTION) * vn / (im + imj);
+                            dvxAcc = dvxAcc + nx * jImp * im;
+                            dvyAcc = dvyAcc + ny * jImp * im;
+                            // Tangential friction impulse
+                            float tx = -ny;
+                            float ty = nx;
+                            float vt = rvx * tx + rvy * ty;
+                            float jt = -vt * 0.08f / (im + imj);
+                            dvxAcc = dvxAcc + tx * jt * im;
+                            dvyAcc = dvyAcc + ty * jt * im;
+                        }
+                        if (bestValid == 0) {
+                            bestValid = 1;
+                            bestCx = x - nx * r;
+                            bestCy = y - ny * r;
+                            bestNx = nx;
+                            bestNy = ny;
+                        }
+                        hitCount = hitCount + 1;
+                    }
+                }
+            }
+        }
+
+        // Apply accumulated neighbor response (clamped for Jacobi stability in deep piles).
+        vx = vx + clampf(dvxAcc, -420.0f, 420.0f);
+        vy = vy + clampf(dvyAcc, -420.0f, 420.0f);
+        x = x + clampf(dpxAcc, -8.0f, 8.0f);
+        y = y + clampf(dpyAcc, -8.0f, 8.0f);
+
+        // Advance position.
+        x = x + vx * dt;
+        y = y + vy * dt;
+
+        // Draggable heavy bumper spheres (3 unrolled for speed).
+        float bdx0 = x - b0x; float bdy0 = y - b0y;
+        float br0 = r + b0r;
+        float bd2_0 = bdx0 * bdx0 + bdy0 * bdy0;
+        if (bd2_0 < br0 * br0 && bd2_0 > 0.0001f) {
+            float bd = (float)math::sqrt((double)bd2_0);
+            float nx = bdx0 / bd; float ny = bdy0 / bd;
+            x = b0x + nx * br0; y = b0y + ny * br0;
+            float vn = (vx - b0vx) * nx + (vy - b0vy) * ny;
+            if (vn < 0.0f) {
+                vx = vx - (1.0f + 0.55f) * vn * nx;
+                vy = vy - (1.0f + 0.55f) * vn * ny;
+            }
+            if (bestValid == 0) {
+                bestValid = 1; bestCx = b0x + nx * b0r; bestCy = b0y + ny * b0r; bestNx = nx; bestNy = ny;
+            }
+            hitCount = hitCount + 1;
+        }
+        float bdx1 = x - b1x; float bdy1 = y - b1y;
+        float br1 = r + b1r;
+        float bd2_1 = bdx1 * bdx1 + bdy1 * bdy1;
+        if (bd2_1 < br1 * br1 && bd2_1 > 0.0001f) {
+            float bd = (float)math::sqrt((double)bd2_1);
+            float nx = bdx1 / bd; float ny = bdy1 / bd;
+            x = b1x + nx * br1; y = b1y + ny * br1;
+            float vn = (vx - b1vx) * nx + (vy - b1vy) * ny;
+            if (vn < 0.0f) {
+                vx = vx - (1.0f + 0.55f) * vn * nx;
+                vy = vy - (1.0f + 0.55f) * vn * ny;
+            }
+            if (bestValid == 0) {
+                bestValid = 1; bestCx = b1x + nx * b1r; bestCy = b1y + ny * b1r; bestNx = nx; bestNy = ny;
+            }
+            hitCount = hitCount + 1;
+        }
+        float bdx2 = x - b2x; float bdy2 = y - b2y;
+        float br2 = r + b2r;
+        float bd2_2 = bdx2 * bdx2 + bdy2 * bdy2;
+        if (bd2_2 < br2 * br2 && bd2_2 > 0.0001f) {
+            float bd = (float)math::sqrt((double)bd2_2);
+            float nx = bdx2 / bd; float ny = bdy2 / bd;
+            x = b2x + nx * br2; y = b2y + ny * br2;
+            float vn = (vx - b2vx) * nx + (vy - b2vy) * ny;
+            if (vn < 0.0f) {
+                vx = vx - (1.0f + 0.55f) * vn * nx;
+                vy = vy - (1.0f + 0.55f) * vn * ny;
+            }
+            if (bestValid == 0) {
+                bestValid = 1; bestCx = b2x + nx * b2r; bestCy = b2y + ny * b2r; bestNx = nx; bestNy = ny;
+            }
+            hitCount = hitCount + 1;
+        }
+
+        // Rotating OBB spinner paddles (local-space closest-point test).
+        if (s0hl > 0.0f) {
+            float rx = x - s0x; float ry = y - s0y;
+            float lx = rx * s0c + ry * s0s;
+            float ly = -rx * s0s + ry * s0c;
+            float cx = clampf(lx, -s0hl, s0hl);
+            float cy = clampf(ly, -s0ht, s0ht);
+            float dx = lx - cx; float dy = ly - cy;
+            float d2 = dx * dx + dy * dy;
+            if (d2 < r * r && d2 > 0.0001f) {
+                float d = (float)math::sqrt((double)d2);
+                float lnx = dx / d; float lny = dy / d;
+                float wnx = lnx * s0c - lny * s0s;
+                float wny = lnx * s0s + lny * s0c;
+                float pen = r - d;
+                x = x + wnx * pen; y = y + wny * pen;
+                float prx = cx * s0c - cy * s0s;
+                float pry = cx * s0s + cy * s0c;
+                float pvx = -s0w * pry;
+                float pvy = s0w * prx;
+                float vn = (vx - pvx) * wnx + (vy - pvy) * wny;
+                if (vn < 0.0f) {
+                    vx = vx - 1.55f * vn * wnx;
+                    vy = vy - 1.55f * vn * wny;
+                }
+                hitCount = hitCount + 1;
+            }
+        }
+        if (s1hl > 0.0f) {
+            float rx = x - s1x; float ry = y - s1y;
+            float lx = rx * s1c + ry * s1s;
+            float ly = -rx * s1s + ry * s1c;
+            float cx = clampf(lx, -s1hl, s1hl);
+            float cy = clampf(ly, -s1ht, s1ht);
+            float dx = lx - cx; float dy = ly - cy;
+            float d2 = dx * dx + dy * dy;
+            if (d2 < r * r && d2 > 0.0001f) {
+                float d = (float)math::sqrt((double)d2);
+                float lnx = dx / d; float lny = dy / d;
+                float wnx = lnx * s1c - lny * s1s;
+                float wny = lnx * s1s + lny * s1c;
+                float pen = r - d;
+                x = x + wnx * pen; y = y + wny * pen;
+                float prx = cx * s1c - cy * s1s;
+                float pry = cx * s1s + cy * s1c;
+                float pvx = -s1w * pry;
+                float pvy = s1w * prx;
+                float vn = (vx - pvx) * wnx + (vy - pvy) * wny;
+                if (vn < 0.0f) {
+                    vx = vx - 1.55f * vn * wnx;
+                    vy = vy - 1.55f * vn * wny;
+                }
+                hitCount = hitCount + 1;
+            }
+        }
+        if (s2hl > 0.0f) {
+            float rx = x - s2x; float ry = y - s2y;
+            float lx = rx * s2c + ry * s2s;
+            float ly = -rx * s2s + ry * s2c;
+            float cx = clampf(lx, -s2hl, s2hl);
+            float cy = clampf(ly, -s2ht, s2ht);
+            float dx = lx - cx; float dy = ly - cy;
+            float d2 = dx * dx + dy * dy;
+            if (d2 < r * r && d2 > 0.0001f) {
+                float d = (float)math::sqrt((double)d2);
+                float lnx = dx / d; float lny = dy / d;
+                float wnx = lnx * s2c - lny * s2s;
+                float wny = lnx * s2s + lny * s2c;
+                float pen = r - d;
+                x = x + wnx * pen; y = y + wny * pen;
+                float prx = cx * s2c - cy * s2s;
+                float pry = cx * s2s + cy * s2c;
+                float pvx = -s2w * pry;
+                float pvy = s2w * prx;
+                float vn = (vx - pvx) * wnx + (vy - pvy) * wny;
+                if (vn < 0.0f) {
+                    vx = vx - 1.55f * vn * wnx;
+                    vy = vy - 1.55f * vn * wny;
+                }
+                hitCount = hitCount + 1;
+            }
+        }
+
+        // Arena wall constraints
+        float minX = ARENA_X + r;
+        float maxX = ARENA_X + ARENA_W - r;
+        float minY = ARENA_Y + r;
+        float maxY = ARENA_Y + ARENA_H - r;
+        if (x < minX) {
+            x = minX;
+            if (vx < 0.0f) vx = -vx * WALL_RESTITUTION;
+        } else if (x > maxX) {
+            x = maxX;
+            if (vx > 0.0f) vx = -vx * WALL_RESTITUTION;
+        }
+        if (y < minY) {
+            y = minY;
+            if (vy < 0.0f) vy = -vy * WALL_RESTITUTION;
+        } else if (y > maxY) {
+            y = maxY;
+            if (vy > 0.0f) vy = -vy * WALL_RESTITUTION;
+            vx = vx * 0.992f;
+        }
+
+        // Speed cap guards against numerical tunneling in extreme bursts.
+        float v2 = vx * vx + vy * vy;
+        if (v2 > 1400.0f * 1400.0f) {
+            float s = 1400.0f / (float)math::sqrt((double)v2);
+            vx = vx * s;
+            vy = vy * s;
+        }
+
+        pxOut[i] = x;
+        pyOut[i] = y;
+        vxOut[i] = vx;
+        vyOut[i] = vy;
+        cValid[i] = bestValid;
+        cX[i] = bestCx;
+        cY[i] = bestCy;
+        cNX[i] = bestNx;
+        cNY[i] = bestNy;
+        cContacts[i] = hitCount;
+        cChecks[i] = checks;
+    }
+}
+
+static bool str_eq_prefix(const u8 buf[], int len, int b0, int b1, int b2, int b3) {
+    if (len < 4) return false;
+    return (int)buf[0] == b0 && (int)buf[1] == b1 && (int)buf[2] == b2 && (int)buf[3] == b3;
+}
+
+static int parse_int_arg(const u8 buf[], int len, int fallback) {
+    if (len <= 0) return fallback;
+    int val = 0;
+    bool any = false;
+    for (int i = 0; i < len; ++i) {
+        int ch = (int)buf[i];
+        if (ch >= 48 && ch <= 57) {
+            val = val * 10 + (ch - 48);
+            any = true;
+        } else {
+            break;
+        }
+    }
+    return any ? val : fallback;
+}
+
+int main() {
+    // CLI modes:
+    //   --headless [frames] [bodies]   hidden Raylib render verification
+    //   --sim-only [steps] [bodies] [threads]  console-only physics/scaling check
+    bool headless = false;
+    bool simOnly = false;
+    int maxFrames = 0;
+    int bodyCount = 2000;
+    int maxThreads = tamarin_concurrency_get_max_threads();
+    int activeThreads = maxThreads;
+
+    if (env::argc() >= 2) {
+        u8 a1[64];
+        int n1 = env::arg(1, a1);
+        // "--he" (45,45,104,101)
+        if (str_eq_prefix(a1, n1, 45, 45, 104, 101)) {
+            headless = true;
+            maxFrames = 10;
+            if (env::argc() >= 3) {
+                u8 a2[64]; int n2 = env::arg(2, a2);
+                maxFrames = clampi(parse_int_arg(a2, n2, 10), 1, 600);
+            }
+            if (env::argc() >= 4) {
+                u8 a3[64]; int n3 = env::arg(3, a3);
+                bodyCount = clampi(parse_int_arg(a3, n3, 2000), 100, MAX_BODIES);
+            }
+        }
+        // "--si" (45,45,115,105)
+        if (str_eq_prefix(a1, n1, 45, 45, 115, 105)) {
+            simOnly = true;
+            maxFrames = 60;
+            if (env::argc() >= 3) {
+                u8 a2[64]; int n2 = env::arg(2, a2);
+                maxFrames = clampi(parse_int_arg(a2, n2, 60), 1, 2000);
+            }
+            if (env::argc() >= 4) {
+                u8 a3[64]; int n3 = env::arg(3, a3);
+                bodyCount = clampi(parse_int_arg(a3, n3, 4000), 100, MAX_BODIES);
+            }
+            if (env::argc() >= 5) {
+                u8 a4[64]; int n4 = env::arg(4, a4);
+                activeThreads = clampi(parse_int_arg(a4, n4, maxThreads), 1, maxThreads);
+                tamarin_concurrency_set_num_threads(activeThreads);
+            }
+        }
+    }
+
+    // Single pre-allocated SoA arena (~740 KB at 8,192 capacity; zero per-frame mallocs).
+    float pxA[] = __builtin_alloc<float>(MAX_BODIES);
+    float pyA[] = __builtin_alloc<float>(MAX_BODIES);
+    float vxA[] = __builtin_alloc<float>(MAX_BODIES);
+    float vyA[] = __builtin_alloc<float>(MAX_BODIES);
+    float pxB[] = __builtin_alloc<float>(MAX_BODIES);
+    float pyB[] = __builtin_alloc<float>(MAX_BODIES);
+    float vxB[] = __builtin_alloc<float>(MAX_BODIES);
+    float vyB[] = __builtin_alloc<float>(MAX_BODIES);
+    float rad[] = __builtin_alloc<float>(MAX_BODIES);
+    float invM[] = __builtin_alloc<float>(MAX_BODIES);
+    int matId[] = __builtin_alloc<int>(MAX_BODIES);
+
+    int cValid[] = __builtin_alloc<int>(MAX_BODIES);
+    float cX[] = __builtin_alloc<float>(MAX_BODIES);
+    float cY[] = __builtin_alloc<float>(MAX_BODIES);
+    float cNX[] = __builtin_alloc<float>(MAX_BODIES);
+    float cNY[] = __builtin_alloc<float>(MAX_BODIES);
+    int cContacts[] = __builtin_alloc<int>(MAX_BODIES);
+    int cChecks[] = __builtin_alloc<int>(MAX_BODIES);
+
+    int bodyCell[] = __builtin_alloc<int>(MAX_BODIES);
+    int gridBodies[] = __builtin_alloc<int>(MAX_BODIES);
+    int cellCount[] = __builtin_alloc<int>(NUM_CELLS);
+    int cellOffset[] = __builtin_alloc<int>(NUM_CELLS);
+    int cellCursor[] = __builtin_alloc<int>(NUM_CELLS);
+
+    float frameHist[120];
+    for (int i = 0; i < HIST_LEN; ++i) frameHist[i] = 16.0f;
+    int histIdx = 0;
+
+    Bumper bumpers[3];
+    Spinner spinners[3];
+    int seed = 133742;
+    int sceneId = SCENE_CASCADE;
+    int colorMode = COLOR_SPEED;
+    bool paused = false;
+    bool gravityOn = true;
+    bool showContacts = true;
+    bool showGrid = false;
+    bool showVel = false;
+    bool bufFlip = false;
+
+    int grabIdx = -1;
+    int grabBumper = -1;
+    float prevGrabBx = 0.0f;
+    float prevGrabBy = 0.0f;
+
+    float lastGridMs = 0.0f;
+    float lastSolveMs = 0.0f;
+    float lastRenderMs = 0.0f;
+    float lastFrameMs = 16.6f;
+    int lastContacts = 0;
+    long lastChecks = 0L;
+    float bench1Ms = 0.0f;
+    float benchNMs = 0.0f;
+    int benchNThreads = activeThreads;
+    int poolMemKB = (MAX_BODIES * 20 * 4 + NUM_CELLS * 3 * 4) / 1024;
+
+    init_scene(sceneId, bodyCount, seed, pxA, pyA, vxA, vyA, rad, invM, matId, bumpers, spinners);
+
+    if (simOnly) {
+        long t0 = tm::now_ns();
+        double gridAcc = 0.0;
+        double solveAcc = 0.0;
+        for (int f = 0; f < maxFrames; ++f) {
+            float dtSub = (1.0f / 60.0f) / (float)SUBSTEPS;
+            for (int st = 0; st < SUBSTEPS; ++st) {
+                for (int s = 0; s < 3; ++s) {
+                    spinners[s].angle = spinners[s].angle + spinners[s].angVel * dtSub;
+                }
+                long tg0 = tm::now_ns();
+                if (!bufFlip) {
+                    build_spatial_grid(bodyCount, pxA, pyA, cellCount, cellOffset, cellCursor, bodyCell, gridBodies);
+                } else {
+                    build_spatial_grid(bodyCount, pxB, pyB, cellCount, cellOffset, cellCursor, bodyCell, gridBodies);
+                }
+                long tg1 = tm::now_ns();
+                if (!bufFlip) {
+                    solve_substep_parallel(
+                        bodyCount, dtSub, sceneId, gravityOn, -1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                        bumpers, spinners, pxA, pyA, vxA, vyA, rad, invM,
+                        cellCount, cellOffset, gridBodies,
+                        pxB, pyB, vxB, vyB, cValid, cX, cY, cNX, cNY, cContacts, cChecks
+                    );
+                } else {
+                    solve_substep_parallel(
+                        bodyCount, dtSub, sceneId, gravityOn, -1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                        bumpers, spinners, pxB, pyB, vxB, vyB, rad, invM,
+                        cellCount, cellOffset, gridBodies,
+                        pxA, pyA, vxA, vyA, cValid, cX, cY, cNX, cNY, cContacts, cChecks
+                    );
+                }
+                long tg2 = tm::now_ns();
+                gridAcc = gridAcc + (double)(tg1 - tg0) / 1000000.0;
+                solveAcc = solveAcc + (double)(tg2 - tg1) / 1000000.0;
+                bufFlip = !bufFlip;
+            }
+        }
+        long t1 = tm::now_ns();
+        int contacts = 0;
+        long checks = 0L;
+        int finiteOk = 1;
+        for (int i = 0; i < bodyCount; ++i) {
+            float x = bufFlip ? pxB[i] : pxA[i];
+            float y = bufFlip ? pyB[i] : pyA[i];
+            if (x != x || y != y || x < ARENA_X - 1.0f || x > ARENA_X + ARENA_W + 1.0f || y < -1.0f || y > ARENA_H + 1.0f) {
+                finiteOk = 0;
+            }
+            contacts = contacts + cContacts[i];
+            checks = checks + (long)cChecks[i];
+        }
+        double totMs = (double)(t1 - t0) / 1000000.0;
+        io::print("mode=sim-only bodies="); io::printInt(bodyCount);
+        io::print(" steps="); io::printInt(maxFrames);
+        io::print(" threads="); io::printInt(activeThreads);
+        io::print(" contacts="); io::printInt(contacts / 2);
+        io::print(" checks="); io::print_i64(checks);
+        io::print(" grid_ms="); io::print_f64(gridAcc / (double)maxFrames, 3);
+        io::print(" solve_ms="); io::print_f64(solveAcc / (double)maxFrames, 3);
+        io::print(" total_ms="); io::print_f64(totMs, 2);
+        io::print(" mem_kb="); io::printInt(poolMemKB);
+        io::print(" finite_ok="); io::printInt(finiteOk);
+        io::printNewline();
+
+        __builtin_free(pxA); __builtin_free(pyA); __builtin_free(vxA); __builtin_free(vyA);
+        __builtin_free(pxB); __builtin_free(pyB); __builtin_free(vxB); __builtin_free(vyB);
+        __builtin_free(rad); __builtin_free(invM); __builtin_free(matId);
+        __builtin_free(cValid); __builtin_free(cX); __builtin_free(cY); __builtin_free(cNX); __builtin_free(cNY);
+        __builtin_free(cContacts); __builtin_free(cChecks);
+        __builtin_free(bodyCell); __builtin_free(gridBodies);
+        __builtin_free(cellCount); __builtin_free(cellOffset); __builtin_free(cellCursor);
+        return finiteOk == 1 ? 0 : 1;
+    }
+
+    if (headless) {
+        rl::SetConfigFlags(rl::FLAG_WINDOW_HIDDEN);
+    } else {
+        rl::SetConfigFlags(rl::FLAG_MSAA_4X_HINT);
+    }
+    rl::InitWindow(WIN_W, WIN_H, "Tamarin 2D Physics Sandbox");
+    if (!rl::IsWindowReady()) {
+        io::print("Error: Raylib window failed to initialize\n");
+        return 1;
+    }
+    rl::SetTargetFPS(60);
+
+    rl::Color colBg = rgb(14, 17, 24);
+    rl::Color colArena = rgb(18, 22, 31);
+    rl::Color colPanel = rgb(22, 26, 36);
+    rl::Color colDivider = rgb(44, 52, 68);
+    rl::Color colText = rgb(232, 237, 247);
+    rl::Color colMuted = rgb(138, 148, 170);
+    rl::Color colAccent = rgb(72, 202, 228);
+    rl::Color colGreen = rgb(88, 214, 141);
+    rl::Color colAmber = rgb(245, 190, 66);
+    rl::Color colCoral = rgb(240, 108, 118);
+
+    int frameNum = 0;
+    while (!rl::WindowShouldClose()) {
+        if (headless && frameNum >= maxFrames) { break; }
+        long tf0 = tm::now_ns();
+
+        rl::Vector2 mouse = rl::GetMousePosition();
+        bool lPressed = rl::IsMouseButtonPressed(rl::MOUSE_LEFT_BUTTON);
+        bool lDown = rl::IsMouseButtonDown(rl::MOUSE_LEFT_BUTTON);
+        bool rDown = rl::IsMouseButtonDown(rl::MOUSE_RIGHT_BUTTON);
+        bool mDown = rl::IsMouseButtonDown(rl::MOUSE_MIDDLE_BUTTON);
+        bool inArena = mouse.x >= ARENA_X;
+
+        // Keyboard shortcuts
+        if (rl::IsKeyPressed(rl::KEY_SPACE) || rl::IsKeyPressed(rl::KEY_P)) { paused = !paused; }
+        if (rl::IsKeyPressed(rl::KEY_C)) { showContacts = !showContacts; }
+        if (rl::IsKeyPressed(rl::KEY_G)) { showGrid = !showGrid; }
+        if (rl::IsKeyPressed(rl::KEY_V)) { showVel = !showVel; }
+        if (rl::IsKeyPressed(rl::KEY_M)) { colorMode = (colorMode + 1) % 3; }
+        if (rl::IsKeyPressed(rl::KEY_W)) { gravityOn = !gravityOn; }
+        if (rl::IsKeyPressed(rl::KEY_R)) {
+            bufFlip = false;
+            grabIdx = -1; grabBumper = -1;
+            init_scene(sceneId, bodyCount, seed, pxA, pyA, vxA, vyA, rad, invM, matId, bumpers, spinners);
+        }
+        if (rl::IsKeyPressed(rl::KEY_S)) {
+            sceneId = (sceneId + 1) % 3;
+            gravityOn = (sceneId != SCENE_ORBITAL);
+            bufFlip = false;
+            grabIdx = -1; grabBumper = -1;
+            init_scene(sceneId, bodyCount, seed, pxA, pyA, vxA, vyA, rad, invM, matId, bumpers, spinners);
+        }
+        if (rl::IsKeyPressed(rl::KEY_ONE)) {
+            bodyCount = 1000; bufFlip = false; grabIdx = -1;
+            init_scene(sceneId, bodyCount, seed, pxA, pyA, vxA, vyA, rad, invM, matId, bumpers, spinners);
+        }
+        if (rl::IsKeyPressed(rl::KEY_TWO)) {
+            bodyCount = 2000; bufFlip = false; grabIdx = -1;
+            init_scene(sceneId, bodyCount, seed, pxA, pyA, vxA, vyA, rad, invM, matId, bumpers, spinners);
+        }
+        if (rl::IsKeyPressed(rl::KEY_THREE)) {
+            bodyCount = 4000; bufFlip = false; grabIdx = -1;
+            init_scene(sceneId, bodyCount, seed, pxA, pyA, vxA, vyA, rad, invM, matId, bumpers, spinners);
+        }
+        if (rl::IsKeyPressed(rl::KEY_FOUR)) {
+            bodyCount = 8000; bufFlip = false; grabIdx = -1;
+            init_scene(sceneId, bodyCount, seed, pxA, pyA, vxA, vyA, rad, invM, matId, bumpers, spinners);
+        }
+        if (rl::IsKeyPressed(rl::KEY_MINUS) || rl::IsKeyPressed(91)) { // '-' or '['
+            activeThreads = clampi(activeThreads - 1, 1, maxThreads);
+            tamarin_concurrency_set_num_threads(activeThreads);
+        }
+        if (rl::IsKeyPressed(rl::KEY_EQUAL) || rl::IsKeyPressed(93)) { // '=' or ']'
+            activeThreads = clampi(activeThreads + 1, 1, maxThreads);
+            tamarin_concurrency_set_num_threads(activeThreads);
+        }
+
+        // Mouse grabbing in arena (heavy bumpers first, then nearest dynamic body).
+        if (lPressed && inArena) {
+            grabBumper = -1;
+            grabIdx = -1;
+            for (int k = 0; k < MAX_BUMPERS; ++k) {
+                float dx = mouse.x - bumpers[k].x;
+                float dy = mouse.y - bumpers[k].y;
+                if (dx * dx + dy * dy <= (bumpers[k].r + 6.0f) * (bumpers[k].r + 6.0f)) {
+                    grabBumper = k;
+                    prevGrabBx = bumpers[k].x;
+                    prevGrabBy = bumpers[k].y;
+                    break;
+                }
+            }
+            if (grabBumper < 0) {
+                float bestD2 = 34.0f * 34.0f;
+                for (int i = 0; i < bodyCount; ++i) {
+                    float bx = bufFlip ? pxB[i] : pxA[i];
+                    float by = bufFlip ? pyB[i] : pyA[i];
+                    float dx = mouse.x - bx;
+                    float dy = mouse.y - by;
+                    float d2 = dx * dx + dy * dy;
+                    if (d2 < bestD2) {
+                        bestD2 = d2;
+                        grabIdx = i;
+                    }
+                }
+            }
+        }
+        if (!lDown) {
+            grabIdx = -1;
+            grabBumper = -1;
+        }
+        if (grabBumper >= 0) {
+            float nx = clampf(mouse.x, ARENA_X + bumpers[grabBumper].r, ARENA_X + ARENA_W - bumpers[grabBumper].r);
+            float ny = clampf(mouse.y, ARENA_Y + bumpers[grabBumper].r, ARENA_Y + ARENA_H - bumpers[grabBumper].r);
+            bumpers[grabBumper].vx = (nx - prevGrabBx) * 60.0f;
+            bumpers[grabBumper].vy = (ny - prevGrabBy) * 60.0f;
+            bumpers[grabBumper].x = nx;
+            bumpers[grabBumper].y = ny;
+            prevGrabBx = nx;
+            prevGrabBy = ny;
+        } else {
+            for (int k = 0; k < MAX_BUMPERS; ++k) {
+                bumpers[k].vx = 0.0f;
+                bumpers[k].vy = 0.0f;
+            }
+        }
+
+        // Right-click spawns a stream of bodies up to MAX_BODIES.
+        if (rDown && inArena && bodyCount < MAX_BODIES) {
+            int spawnN = (bodyCount + 8 <= MAX_BODIES) ? 8 : (MAX_BODIES - bodyCount);
+            for (int s = 0; s < spawnN; ++s) {
+                int idx = bodyCount;
+                float r = rng_float(seed, 3.2f, 5.2f);
+                float sx = clampf(mouse.x + rng_float(seed, -12.0f, 12.0f), ARENA_X + r, ARENA_X + ARENA_W - r);
+                float sy = clampf(mouse.y + rng_float(seed, -12.0f, 12.0f), ARENA_Y + r, ARENA_Y + ARENA_H - r);
+                float svx = rng_float(seed, -120.0f, 120.0f);
+                float svy = rng_float(seed, -160.0f, -20.0f);
+                if (!bufFlip) {
+                    pxA[idx] = sx; pyA[idx] = sy; vxA[idx] = svx; vyA[idx] = svy;
+                } else {
+                    pxB[idx] = sx; pyB[idx] = sy; vxB[idx] = svx; vyB[idx] = svy;
+                }
+                rad[idx] = r;
+                invM[idx] = 1.0f / (r * r * 0.1f);
+                matId[idx] = idx & 3;
+                cValid[idx] = 0;
+                cContacts[idx] = 0;
+                cChecks[idx] = 0;
+                bodyCount = bodyCount + 1;
+            }
+        }
+
+        float blastX = mouse.x;
+        float blastY = mouse.y;
+        float blastStrength = 0.0f;
+        if (inArena && (mDown || rl::IsKeyDown(rl::KEY_E))) {
+            blastStrength = 2600.0f;
+        }
+        bool triggerBench = rl::IsKeyPressed(rl::KEY_B);
+
+        // Physics update (fixed 1/60s dt split across SUBSTEPS).
+        if (!paused) {
+            float dtSub = (1.0f / 60.0f) / (float)SUBSTEPS;
+            double gridMs = 0.0;
+            double solveMs = 0.0;
+            for (int st = 0; st < SUBSTEPS; ++st) {
+                for (int s = 0; s < 3; ++s) {
+                    spinners[s].angle = spinners[s].angle + spinners[s].angVel * dtSub;
+                }
+                long tg0 = tm::now_ns();
+                if (!bufFlip) {
+                    build_spatial_grid(bodyCount, pxA, pyA, cellCount, cellOffset, cellCursor, bodyCell, gridBodies);
+                } else {
+                    build_spatial_grid(bodyCount, pxB, pyB, cellCount, cellOffset, cellCursor, bodyCell, gridBodies);
+                }
+                long tg1 = tm::now_ns();
+                if (!bufFlip) {
+                    solve_substep_parallel(
+                        bodyCount, dtSub, sceneId, gravityOn,
+                        grabIdx, mouse.x, mouse.y, blastX, blastY, blastStrength,
+                        bumpers, spinners, pxA, pyA, vxA, vyA, rad, invM,
+                        cellCount, cellOffset, gridBodies,
+                        pxB, pyB, vxB, vyB, cValid, cX, cY, cNX, cNY, cContacts, cChecks
+                    );
+                } else {
+                    solve_substep_parallel(
+                        bodyCount, dtSub, sceneId, gravityOn,
+                        grabIdx, mouse.x, mouse.y, blastX, blastY, blastStrength,
+                        bumpers, spinners, pxB, pyB, vxB, vyB, rad, invM,
+                        cellCount, cellOffset, gridBodies,
+                        pxA, pyA, vxA, vyA, cValid, cX, cY, cNX, cNY, cContacts, cChecks
+                    );
+                }
+                long tg2 = tm::now_ns();
+                gridMs = gridMs + (double)(tg1 - tg0) / 1000000.0;
+                solveMs = solveMs + (double)(tg2 - tg1) / 1000000.0;
+                bufFlip = !bufFlip;
+            }
+            lastGridMs = (float)gridMs;
+            lastSolveMs = (float)solveMs;
+
+            int contacts = 0;
+            long checks = 0L;
+            for (int i = 0; i < bodyCount; ++i) {
+                contacts = contacts + cContacts[i];
+                checks = checks + (long)cChecks[i];
+            }
+            lastContacts = contacts / 2;
+            lastChecks = checks;
+        }
+
+        // Render frame
+        long tr0 = tm::now_ns();
+        rl::BeginDrawing();
+        rl::ClearBackground(colBg);
+
+        // Arena backdrop and optional spatial-hash cell heatmap.
+        rl::DrawRectangle((int)ARENA_X, 0, (int)ARENA_W, (int)ARENA_H, colArena);
+        if (showGrid) {
+            for (int cy = 0; cy < GRID_H; ++cy) {
+                int rowOff = cy * GRID_W;
+                float py0 = ARENA_Y + (float)cy * CELL_SIZE;
+                for (int cx = 0; cx < GRID_W; ++cx) {
+                    int cnt = cellCount[rowOff + cx];
+                    float px0 = ARENA_X + (float)cx * CELL_SIZE;
+                    if (cnt > 0) {
+                        int intensity = clampi(cnt * 24, 18, 150);
+                        rl::Color hc = (cnt >= 5) ? rgba(245, 130, 66, intensity) : rgba(48, 165, 220, intensity);
+                        rl::DrawRectangle((int)px0, (int)py0, (int)CELL_SIZE, (int)CELL_SIZE, hc);
+                    }
+                    rl::DrawRectangleLines((int)px0, (int)py0, (int)CELL_SIZE, (int)CELL_SIZE, rgba(70, 90, 120, 42));
+                }
+            }
+        } else {
+            // Subtle architectural guide lines inside the arena.
+            for (int gx = 0; gx <= 8; ++gx) {
+                int lx = (int)ARENA_X + gx * 128;
+                rl::DrawLine(lx, 0, lx, WIN_H, rgba(255, 255, 255, 10));
+            }
+            for (int gy = 0; gy <= 6; ++gy) {
+                int ly = gy * 128;
+                rl::DrawLine((int)ARENA_X, ly, WIN_W, ly, rgba(255, 255, 255, 10));
+            }
+        }
+
+        // Orbital attractor visual hint
+        if (sceneId == SCENE_ORBITAL) {
+            rl::DrawCircleLines((int)(ARENA_X + ARENA_W * 0.5f), (int)(ARENA_H * 0.5f), 140.0f, rgba(72, 202, 228, 36));
+            rl::DrawCircleLines((int)(ARENA_X + ARENA_W * 0.5f), (int)(ARENA_H * 0.5f), 260.0f, rgba(72, 202, 228, 22));
+        }
+
+        // Draw rotating spinner bars
+        for (int s = 0; s < 3; ++s) {
+            if (spinners[s].halfLen <= 0.0f) { continue; }
+            rl::Rectangle sr = {
+                spinners[s].cx, spinners[s].cy,
+                spinners[s].halfLen * 2.0f, spinners[s].halfThick * 2.0f
+            };
+            rl::Vector2 orig = { spinners[s].halfLen, spinners[s].halfThick };
+            float deg = spinners[s].angle * 57.2957795f;
+            rl::DrawRectanglePro(sr, orig, deg, rgb(66, 82, 110));
+            rl::DrawCircle((int)spinners[s].cx, (int)spinners[s].cy, 5.0f, colAccent);
+        }
+
+        // Draw draggable heavy bumper spheres
+        for (int k = 0; k < MAX_BUMPERS; ++k) {
+            rl::Vector2 bp = { bumpers[k].x, bumpers[k].y };
+            rl::Color ring = (grabBumper == k) ? colAmber : rgb(92, 112, 146);
+            rl::DrawCircleV(bp, bumpers[k].r, rgb(32, 40, 56));
+            rl::DrawCircleLinesV(bp, bumpers[k].r, ring);
+            rl::DrawCircleLinesV(bp, bumpers[k].r - 4.0f, rgba(255, 255, 255, 28));
+            rl::DrawCircleV(bp, 4.0f, ring);
+        }
+
+        // Draw dynamic bodies (10-gon via DrawPoly is 3.6x fewer vertices than DrawCircleV).
+        int polySides = (bodyCount >= 4000) ? 8 : 10;
+        for (int i = 0; i < bodyCount; ++i) {
+            float bx = bufFlip ? pxB[i] : pxA[i];
+            float by = bufFlip ? pyB[i] : pyA[i];
+            float bvx = bufFlip ? vxB[i] : vxA[i];
+            float bvy = bufFlip ? vyB[i] : vyA[i];
+            rl::Color bc = colAccent;
+            if (colorMode == COLOR_SPEED) {
+                float sp = (float)math::sqrt((double)(bvx * bvx + bvy * bvy));
+                bc = speed_color(sp);
+            } else if (colorMode == COLOR_THREAD) {
+                int tid = (i * activeThreads) / bodyCount;
+                bc = thread_color(tid);
+            } else {
+                bc = material_color(matId[i]);
+            }
+            if (i == grabIdx) { bc = rgb(255, 240, 120); }
+            rl::Vector2 pos = { bx, by };
+            rl::DrawPoly(pos, polySides, rad[i], 0.0f, bc);
+
+            if (showVel && (i & 3) == 0) {
+                rl::Vector2 tip = { bx + bvx * 0.045f, by + bvy * 0.045f };
+                rl::DrawLineV(pos, tip, rgba(255, 255, 255, 110));
+            }
+        }
+
+        // Collision contact points and normal vectors (capped stride keeps dense piles legible).
+        if (showContacts) {
+            int stride = (bodyCount >= 6000) ? 4 : ((bodyCount >= 3000) ? 2 : 1);
+            for (int i = 0; i < bodyCount; i = i + stride) {
+                if (cValid[i] != 0) {
+                    rl::Vector2 cp = { cX[i], cY[i] };
+                    rl::Vector2 np = { cX[i] + cNX[i] * 11.0f, cY[i] + cNY[i] * 11.0f };
+                    rl::DrawLineV(cp, np, rgba(255, 120, 100, 185));
+                    rl::DrawRectangle((int)cX[i] - 1, (int)cY[i] - 1, 3, 3, rgba(255, 230, 140, 220));
+                }
+            }
+        }
+
+        // Active mouse spring tether or blast ring
+        if (grabIdx >= 0) {
+            float gx = bufFlip ? pxB[grabIdx] : pxA[grabIdx];
+            float gy = bufFlip ? pyB[grabIdx] : pyA[grabIdx];
+            rl::Vector2 p0 = { gx, gy };
+            rl::DrawLineEx(p0, mouse, 2.5f, colAmber);
+            rl::DrawCircleLinesV(mouse, 8.0f, colAmber);
+        }
+        if (blastStrength != 0.0f) {
+            rl::DrawCircleLinesV(mouse, 220.0f, rgba(255, 110, 95, 150));
+            rl::DrawCircleLinesV(mouse, 110.0f, rgba(255, 190, 95, 120));
+        }
+
+        // Arena border
+        rl::DrawLine((int)ARENA_X, 0, (int)ARENA_X, WIN_H, colDivider);
+
+        // Left Telemetry & Control Panel
+        rl::DrawRectangle(0, 0, PANEL_W, WIN_H, colPanel);
+        rl::DrawText("TAMARIN PHYSICS", 16, 14, 18, colText);
+        rl::DrawText("Zero-unsafe SoA + parallel for", 16, 36, 11, colMuted);
+        rl::DrawLine(16, 54, PANEL_W - 16, 54, colDivider);
+
+        // Live stats block
+        u8 line[96];
+        int p = 0;
+        int fps = rl::GetFPS();
+        rl::Color fpsCol = (fps >= 55) ? colGreen : ((fps >= 30) ? colAmber : colCoral);
+        p = 0; p = buf_int(line, p, fps);
+        p = buf_char(line, p, 32u8); p = buf_char(line, p, 70u8); p = buf_char(line, p, 80u8); p = buf_char(line, p, 83u8);
+        rl::DrawText(&line[0], 16, 64, 22, fpsCol);
+
+        p = 0; p = buf_fixed2(line, p, lastFrameMs);
+        p = buf_char(line, p, 32u8); p = buf_char(line, p, 109u8); p = buf_char(line, p, 115u8);
+        rl::DrawText(&line[0], 136, 70, 15, colText);
+
+        // Rolling 120-frame timing sparkline (33.3 ms ceiling, 16.6 ms target line).
+        float gX = 16.0f; float gY = 96.0f; float gW = 224.0f; float gH = 44.0f;
+        rl::DrawRectangle((int)gX, (int)gY, (int)gW, (int)gH, rgb(14, 17, 24));
+        rl::DrawRectangleLines((int)gX, (int)gY, (int)gW, (int)gH, colDivider);
+        int targetY = (int)(gY + gH - (16.6f / 33.3f) * gH);
+        rl::DrawLine((int)gX, targetY, (int)(gX + gW), targetY, rgba(88, 214, 141, 70));
+        for (int s = 0; s < HIST_LEN; ++s) {
+            int idx = (histIdx + s) % HIST_LEN;
+            float ms = clampf(frameHist[idx], 0.0f, 33.3f);
+            float bh = (ms / 33.3f) * (gH - 2.0f);
+            int bx = (int)(gX + 2.0f + (float)s * ((gW - 4.0f) / (float)HIST_LEN));
+            rl::Color hc = (ms <= 17.0f) ? colGreen : ((ms <= 26.0f) ? colAmber : colCoral);
+            rl::DrawLine(bx, (int)(gY + gH - 1.0f), bx, (int)(gY + gH - 1.0f - bh), hc);
+        }
+
+        // Breakdown metrics
+        rl::DrawText("Grid:", 16, 150, 12, colMuted);
+        p = 0; p = buf_fixed2(line, p, lastGridMs); p = buf_char(line, p, 32u8); p = buf_char(line, p, 109u8); p = buf_char(line, p, 115u8);
+        rl::DrawText(&line[0], 122, 150, 12, colText);
+
+        rl::DrawText("Solve (par):", 16, 166, 12, colMuted);
+        p = 0; p = buf_fixed2(line, p, lastSolveMs); p = buf_char(line, p, 32u8); p = buf_char(line, p, 109u8); p = buf_char(line, p, 115u8);
+        rl::DrawText(&line[0], 122, 166, 12, colAccent);
+
+        rl::DrawText("Render:", 16, 182, 12, colMuted);
+        p = 0; p = buf_fixed2(line, p, lastRenderMs); p = buf_char(line, p, 32u8); p = buf_char(line, p, 109u8); p = buf_char(line, p, 115u8);
+        rl::DrawText(&line[0], 122, 182, 12, colText);
+
+        rl::DrawText("Bodies:", 16, 198, 12, colMuted);
+        p = 0; p = buf_int(line, p, bodyCount); p = buf_char(line, p, 47u8); p = buf_int(line, p, MAX_BODIES);
+        rl::DrawText(&line[0], 122, 198, 12, colText);
+
+        rl::DrawText("Contacts:", 16, 214, 12, colMuted);
+        p = 0; p = buf_int(line, p, lastContacts);
+        rl::DrawText(&line[0], 122, 214, 12, colText);
+
+        rl::DrawText("Checks:", 16, 230, 12, colMuted);
+        p = 0; p = buf_int(line, p, (int)(lastChecks / 1000L)); p = buf_char(line, p, 107u8);
+        rl::DrawText(&line[0], 122, 230, 12, colText);
+
+        rl::DrawText("Pool Arena:", 16, 246, 12, colMuted);
+        p = 0; p = buf_int(line, p, poolMemKB); p = buf_char(line, p, 32u8); p = buf_char(line, p, 75u8); p = buf_char(line, p, 66u8);
+        rl::DrawText(&line[0], 122, 246, 12, colGreen);
+
+        rl::DrawLine(16, 268, PANEL_W - 16, 268, colDivider);
+
+        // Threads control
+        rl::DrawText("THREADS", 16, 278, 11, colMuted);
+        p = 0; p = buf_int(line, p, activeThreads); p = buf_char(line, p, 32u8); p = buf_char(line, p, 47u8); p = buf_char(line, p, 32u8); p = buf_int(line, p, maxThreads);
+        rl::DrawText(&line[0], 176, 277, 12, colAccent);
+
+        if (draw_button(mouse, lPressed, 16.0f, 296.0f, 40.0f, 26.0f, "1", activeThreads == 1, colAccent)) {
+            activeThreads = 1; tamarin_concurrency_set_num_threads(1);
+        }
+        if (draw_button(mouse, lPressed, 62.0f, 296.0f, 40.0f, 26.0f, "2", activeThreads == 2, colAccent)) {
+            activeThreads = clampi(2, 1, maxThreads); tamarin_concurrency_set_num_threads(activeThreads);
+        }
+        if (draw_button(mouse, lPressed, 108.0f, 296.0f, 40.0f, 26.0f, "4", activeThreads == 4, colAccent)) {
+            activeThreads = clampi(4, 1, maxThreads); tamarin_concurrency_set_num_threads(activeThreads);
+        }
+        if (draw_button(mouse, lPressed, 154.0f, 296.0f, 40.0f, 26.0f, "8", activeThreads == 8, colAccent)) {
+            activeThreads = clampi(8, 1, maxThreads); tamarin_concurrency_set_num_threads(activeThreads);
+        }
+        if (draw_button(mouse, lPressed, 200.0f, 296.0f, 40.0f, 26.0f, "MAX", activeThreads == maxThreads, colAccent)) {
+            activeThreads = maxThreads; tamarin_concurrency_set_num_threads(activeThreads);
+        }
+        if (draw_button(mouse, lPressed, 16.0f, 328.0f, 40.0f, 24.0f, "-", false, colAccent)) {
+            activeThreads = clampi(activeThreads - 1, 1, maxThreads); tamarin_concurrency_set_num_threads(activeThreads);
+        }
+        if (draw_button(mouse, lPressed, 62.0f, 328.0f, 40.0f, 24.0f, "+", false, colAccent)) {
+            activeThreads = clampi(activeThreads + 1, 1, maxThreads); tamarin_concurrency_set_num_threads(activeThreads);
+        }
+        if (draw_button(mouse, lPressed, 108.0f, 328.0f, 132.0f, 24.0f, "Bench 1T vs NT [B]", false, colAmber) || triggerBench) {
+            float dtSub = (1.0f / 60.0f) / (float)SUBSTEPS;
+            int savedT = activeThreads;
+            tamarin_concurrency_set_num_threads(1);
+            long b0 = tm::now_ns();
+            for (int r = 0; r < 6; ++r) {
+                if (!bufFlip) {
+                    build_spatial_grid(bodyCount, pxA, pyA, cellCount, cellOffset, cellCursor, bodyCell, gridBodies);
+                    solve_substep_parallel(bodyCount, dtSub, sceneId, gravityOn, -1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, bumpers, spinners, pxA, pyA, vxA, vyA, rad, invM, cellCount, cellOffset, gridBodies, pxB, pyB, vxB, vyB, cValid, cX, cY, cNX, cNY, cContacts, cChecks);
+                } else {
+                    build_spatial_grid(bodyCount, pxB, pyB, cellCount, cellOffset, cellCursor, bodyCell, gridBodies);
+                    solve_substep_parallel(bodyCount, dtSub, sceneId, gravityOn, -1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, bumpers, spinners, pxB, pyB, vxB, vyB, rad, invM, cellCount, cellOffset, gridBodies, pxA, pyA, vxA, vyA, cValid, cX, cY, cNX, cNY, cContacts, cChecks);
+                }
+                bufFlip = !bufFlip;
+            }
+            long b1 = tm::now_ns();
+            tamarin_concurrency_set_num_threads(savedT);
+            long b2 = tm::now_ns();
+            for (int r = 0; r < 6; ++r) {
+                if (!bufFlip) {
+                    build_spatial_grid(bodyCount, pxA, pyA, cellCount, cellOffset, cellCursor, bodyCell, gridBodies);
+                    solve_substep_parallel(bodyCount, dtSub, sceneId, gravityOn, -1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, bumpers, spinners, pxA, pyA, vxA, vyA, rad, invM, cellCount, cellOffset, gridBodies, pxB, pyB, vxB, vyB, cValid, cX, cY, cNX, cNY, cContacts, cChecks);
+                } else {
+                    build_spatial_grid(bodyCount, pxB, pyB, cellCount, cellOffset, cellCursor, bodyCell, gridBodies);
+                    solve_substep_parallel(bodyCount, dtSub, sceneId, gravityOn, -1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, bumpers, spinners, pxB, pyB, vxB, vyB, rad, invM, cellCount, cellOffset, gridBodies, pxA, pyA, vxA, vyA, cValid, cX, cY, cNX, cNY, cContacts, cChecks);
+                }
+                bufFlip = !bufFlip;
+            }
+            long b3 = tm::now_ns();
+            bench1Ms = (float)((double)(b1 - b0) / 6000000.0);
+            benchNMs = (float)((double)(b3 - b2) / 6000000.0);
+            benchNThreads = savedT;
+        }
+        if (bench1Ms > 0.0f && benchNMs > 0.0f) {
+            p = 0;
+            p = buf_fixed2(line, p, bench1Ms);
+            p = buf_char(line, p, 32u8); p = buf_char(line, p, 45u8); p = buf_char(line, p, 62u8); p = buf_char(line, p, 32u8);
+            p = buf_fixed2(line, p, benchNMs);
+            p = buf_char(line, p, 32u8); p = buf_char(line, p, 109u8); p = buf_char(line, p, 115u8);
+            p = buf_char(line, p, 32u8); p = buf_char(line, p, 40u8);
+            p = buf_fixed1(line, p, bench1Ms / benchNMs);
+            p = buf_char(line, p, 120u8); p = buf_char(line, p, 32u8); p = buf_int(line, p, benchNThreads); p = buf_char(line, p, 84u8); p = buf_char(line, p, 41u8);
+            rl::DrawText(&line[0], 16, 358, 11, colGreen);
+        }
+
+        rl::DrawLine(16, 378, PANEL_W - 16, 378, colDivider);
+
+        // Body count presets
+        rl::DrawText("BODY COUNT", 16, 388, 11, colMuted);
+        if (draw_button(mouse, lPressed, 16.0f, 406.0f, 52.0f, 26.0f, "1K", bodyCount == 1000, colGreen)) {
+            bodyCount = 1000; bufFlip = false; grabIdx = -1;
+            init_scene(sceneId, bodyCount, seed, pxA, pyA, vxA, vyA, rad, invM, matId, bumpers, spinners);
+        }
+        if (draw_button(mouse, lPressed, 73.0f, 406.0f, 52.0f, 26.0f, "2K", bodyCount == 2000, colGreen)) {
+            bodyCount = 2000; bufFlip = false; grabIdx = -1;
+            init_scene(sceneId, bodyCount, seed, pxA, pyA, vxA, vyA, rad, invM, matId, bumpers, spinners);
+        }
+        if (draw_button(mouse, lPressed, 130.0f, 406.0f, 52.0f, 26.0f, "4K", bodyCount == 4000, colGreen)) {
+            bodyCount = 4000; bufFlip = false; grabIdx = -1;
+            init_scene(sceneId, bodyCount, seed, pxA, pyA, vxA, vyA, rad, invM, matId, bumpers, spinners);
+        }
+        if (draw_button(mouse, lPressed, 187.0f, 406.0f, 53.0f, 26.0f, "8K", bodyCount == 8000, colGreen)) {
+            bodyCount = 8000; bufFlip = false; grabIdx = -1;
+            init_scene(sceneId, bodyCount, seed, pxA, pyA, vxA, vyA, rad, invM, matId, bumpers, spinners);
+        }
+
+        // Scenes
+        rl::DrawText("SCENE [S]", 16, 444, 11, colMuted);
+        if (draw_button(mouse, lPressed, 16.0f, 462.0f, 71.0f, 26.0f, "Cascade", sceneId == SCENE_CASCADE, colAmber)) {
+            sceneId = SCENE_CASCADE; gravityOn = true; bufFlip = false; grabIdx = -1;
+            init_scene(sceneId, bodyCount, seed, pxA, pyA, vxA, vyA, rad, invM, matId, bumpers, spinners);
+        }
+        if (draw_button(mouse, lPressed, 92.0f, 462.0f, 71.0f, 26.0f, "Dam", sceneId == SCENE_DAM, colAmber)) {
+            sceneId = SCENE_DAM; gravityOn = true; bufFlip = false; grabIdx = -1;
+            init_scene(sceneId, bodyCount, seed, pxA, pyA, vxA, vyA, rad, invM, matId, bumpers, spinners);
+        }
+        if (draw_button(mouse, lPressed, 168.0f, 462.0f, 72.0f, 26.0f, "Orbital", sceneId == SCENE_ORBITAL, colAmber)) {
+            sceneId = SCENE_ORBITAL; gravityOn = false; bufFlip = false; grabIdx = -1;
+            init_scene(sceneId, bodyCount, seed, pxA, pyA, vxA, vyA, rad, invM, matId, bumpers, spinners);
+        }
+
+        // Visualization toggles
+        rl::DrawText("VISUALIZATION", 16, 500, 11, colMuted);
+        if (draw_button(mouse, lPressed, 16.0f, 518.0f, 108.0f, 26.0f, "Contacts [C]", showContacts, colCoral)) {
+            showContacts = !showContacts;
+        }
+        if (draw_button(mouse, lPressed, 132.0f, 518.0f, 108.0f, 26.0f, "Grid [G]", showGrid, colAccent)) {
+            showGrid = !showGrid;
+        }
+        if (draw_button(mouse, lPressed, 16.0f, 550.0f, 108.0f, 26.0f, "Velocity [V]", showVel, colGreen)) {
+            showVel = !showVel;
+        }
+        if (draw_button(mouse, lPressed, 132.0f, 550.0f, 108.0f, 26.0f, "Gravity [W]", gravityOn, colAmber)) {
+            gravityOn = !gravityOn;
+        }
+
+        // Color mode selector
+        rl::DrawText("COLOR MODE [M]", 16, 588, 11, colMuted);
+        if (draw_button(mouse, lPressed, 16.0f, 606.0f, 71.0f, 26.0f, "Speed", colorMode == COLOR_SPEED, colAccent)) {
+            colorMode = COLOR_SPEED;
+        }
+        if (draw_button(mouse, lPressed, 92.0f, 606.0f, 71.0f, 26.0f, "Thread", colorMode == COLOR_THREAD, colAccent)) {
+            colorMode = COLOR_THREAD;
+        }
+        if (draw_button(mouse, lPressed, 168.0f, 606.0f, 72.0f, 26.0f, "Mat", colorMode == COLOR_MATERIAL, colAccent)) {
+            colorMode = COLOR_MATERIAL;
+        }
+
+        // Playback controls
+        if (draw_button(mouse, lPressed, 16.0f, 646.0f, 108.0f, 28.0f, paused ? "Resume [Sp]" : "Pause [Sp]", paused, colAmber)) {
+            paused = !paused;
+        }
+        if (draw_button(mouse, lPressed, 132.0f, 646.0f, 108.0f, 28.0f, "Reset [R]", false, colAccent)) {
+            bufFlip = false; grabIdx = -1; grabBumper = -1;
+            init_scene(sceneId, bodyCount, seed, pxA, pyA, vxA, vyA, rad, invM, matId, bumpers, spinners);
+        }
+
+        rl::DrawLine(16, 686, PANEL_W - 16, 686, colDivider);
+        rl::DrawText("L-Drag: Grab body / bumper", 16, 696, 11, colMuted);
+        rl::DrawText("R-Drag: Spawn stream", 16, 712, 11, colMuted);
+        rl::DrawText("M-Drag / E: Radial blast", 16, 728, 11, colMuted);
+        rl::DrawText("1-4: Bodies  [ ]: Threads", 16, 744, 11, colMuted);
+
+        rl::EndDrawing();
+        long tr1 = tm::now_ns();
+        lastRenderMs = (float)((double)(tr1 - tr0) / 1000000.0);
+        lastFrameMs = (float)((double)(tr1 - tf0) / 1000000.0);
+        frameHist[histIdx] = lastFrameMs;
+        histIdx = (histIdx + 1) % HIST_LEN;
+        frameNum = frameNum + 1;
+    }
+
+    rl::CloseWindow();
+    if (headless) {
+        io::print("mode=headless frames="); io::printInt(frameNum);
+        io::print(" bodies="); io::printInt(bodyCount);
+        io::print(" contacts="); io::printInt(lastContacts);
+        io::print(" grid_ms="); io::print_f64((double)lastGridMs, 3);
+        io::print(" solve_ms="); io::print_f64((double)lastSolveMs, 3);
+        io::print(" mem_kb="); io::printInt(poolMemKB);
+        io::printNewline();
+    }
+
+    __builtin_free(pxA); __builtin_free(pyA); __builtin_free(vxA); __builtin_free(vyA);
+    __builtin_free(pxB); __builtin_free(pyB); __builtin_free(vxB); __builtin_free(vyB);
+    __builtin_free(rad); __builtin_free(invM); __builtin_free(matId);
+    __builtin_free(cValid); __builtin_free(cX); __builtin_free(cY); __builtin_free(cNX); __builtin_free(cNY);
+    __builtin_free(cContacts); __builtin_free(cChecks);
+    __builtin_free(bodyCell); __builtin_free(gridBodies);
+    __builtin_free(cellCount); __builtin_free(cellOffset); __builtin_free(cellCursor);
+    return 0;
+}

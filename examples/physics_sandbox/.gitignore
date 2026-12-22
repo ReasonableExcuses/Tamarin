@@ -1,0 +1,6 @@
+bin/
+troop.lock
+*.exe
+*.dll
+*.pdb
+*.obj

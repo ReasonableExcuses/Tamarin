@@ -52,8 +52,15 @@ void tamarin_async_task_retain(void* task_handle);
 /// Relinquishes execution slice to another ready thread or fiber.
 void tamarin_yield(void);
 
-/// Returns the number of worker threads active in the runtime thread pool.
+/// Returns the active worker thread limit for parallel loops.
 int32_t tamarin_concurrency_get_num_threads(void);
+
+/// Sets the active worker thread limit for parallel loops (clamped to [1, max]).
+/// Values <= 0 reset to the full hardware worker pool. Does not respawn OS threads.
+void tamarin_concurrency_set_num_threads(int32_t num_threads);
+
+/// Returns the maximum number of worker threads available in the pool.
+int32_t tamarin_concurrency_get_max_threads(void);
 
 /// Explicitly shuts down the runtime thread pool and joins worker threads.
 void tamarin_concurrency_shutdown(void);

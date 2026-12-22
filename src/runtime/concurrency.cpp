@@ -292,8 +292,24 @@ public:
         return pool;
     }
 
-    size_t numWorkers() const noexcept {
+    size_t maxWorkers() const noexcept {
         return numWorkers_;
+    }
+
+    size_t numWorkers() const noexcept {
+        size_t limit = activeThreadLimit_.load(std::memory_order_relaxed);
+        return (limit == 0 || limit > numWorkers_) ? numWorkers_ : limit;
+    }
+
+    void setActiveThreads(int32_t n) noexcept {
+        if (n <= 0) {
+            activeThreadLimit_.store(0, std::memory_order_relaxed);
+            return;
+        }
+        size_t clamped = static_cast<size_t>(n);
+        if (clamped < 1) clamped = 1;
+        if (clamped > numWorkers_) clamped = numWorkers_;
+        activeThreadLimit_.store(clamped, std::memory_order_relaxed);
     }
 
     void shutdown(bool avoidJoinOnWindowsDll = false) {
@@ -390,9 +406,10 @@ public:
         if (!worker || start >= end) return;
         const uint64_t total = static_cast<uint64_t>(end) - static_cast<uint64_t>(start);
 
+        const size_t effWorkers = std::max<size_t>(1, numWorkers());
         uint64_t effGrain = 1;
         if (grainSize <= 0) {
-            const uint64_t nw = static_cast<uint64_t>(std::max<size_t>(1, numWorkers_));
+            const uint64_t nw = static_cast<uint64_t>(effWorkers);
             if (total >= nw * 4) {
                 effGrain = total / (nw * 4);
             } else {
@@ -402,8 +419,8 @@ public:
             effGrain = static_cast<uint64_t>(grainSize);
         }
 
-        // If total fits in a single grain or single thread available, run inline
-        if (total <= effGrain || numWorkers_ <= 1) {
+        // Run inline when the range fits one grain or the thread limit is 1.
+        if (total <= effGrain || effWorkers <= 1) {
             worker(start, end, ctx);
             return;
         }
@@ -419,7 +436,7 @@ public:
 
         const uint64_t numChunks = (total / effGrain) + ((total % effGrain) != 0 ? 1ULL : 0ULL);
         const size_t tasksToSpawn = static_cast<size_t>(
-            std::min<uint64_t>(numChunks, static_cast<uint64_t>(numWorkers_)));
+            std::min<uint64_t>(numChunks, static_cast<uint64_t>(effWorkers)));
         job.activeWorkers.store(static_cast<int64_t>(tasksToSpawn), std::memory_order_release);
 
         if (tasksToSpawn > 1) {
@@ -716,6 +733,7 @@ private:
     }
 
     size_t numWorkers_ = 0;
+    std::atomic<size_t> activeThreadLimit_{0};
     std::vector<std::thread> workers_;
     std::deque<ParallelJob*> parallelQueue_;
     std::deque<TaskItem> tasksQueue_;
@@ -865,6 +883,14 @@ void tamarin_yield(void) {
 
 int32_t tamarin_concurrency_get_num_threads(void) {
     return static_cast<int32_t>(tamarin::runtime::ThreadPool::instance().numWorkers());
+}
+
+void tamarin_concurrency_set_num_threads(int32_t num_threads) {
+    tamarin::runtime::ThreadPool::instance().setActiveThreads(num_threads);
+}
+
+int32_t tamarin_concurrency_get_max_threads(void) {
+    return static_cast<int32_t>(tamarin::runtime::ThreadPool::instance().maxWorkers());
 }
 
 void tamarin_concurrency_shutdown(void) {
