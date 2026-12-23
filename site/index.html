@@ -161,6 +161,18 @@ public float vec2_dot(Vec2 a, Vec2 b) {
                 <td>14.44 ms (4,537.1 M/s)</td>
               </tr>
               <tr>
+                <td><a href="https://github.com/ReasonableExcuses/Tamarin/tree/main/benchmarks/projects/tamarin_png">PNG encode</a> (5.24 MB RGBA, zlib)</td>
+                <td>6.56 ms (762.4 MB/s)</td>
+                <td>7.27 ms (688.1 MB/s)</td>
+                <td>7.49 ms (667.5 MB/s)</td>
+              </tr>
+              <tr>
+                <td><a href="https://github.com/ReasonableExcuses/Tamarin/tree/main/benchmarks/projects/tamarin_png">PNG decode</a> (5.24 MB RGBA, zlib)</td>
+                <td>9.08 ms (550.4 MB/s)</td>
+                <td>8.41 ms (594.2 MB/s)</td>
+                <td>16.99 ms (294.3 MB/s)</td>
+              </tr>
+              <tr>
                 <td><a href="https://github.com/ReasonableExcuses/Tamarin/tree/main/benchmarks/projects/tamarin_qoi">QOI decode</a> (40 MB RGBA)</td>
                 <td>39.01 ms (1,025.3 MB/s)</td>
                 <td>39.90 ms (1,002.6 MB/s)</td>
@@ -219,6 +231,12 @@ public float vec2_dot(Vec2 a, Vec2 b) {
                 <td>196.0 KB</td>
               </tr>
               <tr>
+                <td><code>tamarin_png</code></td>
+                <td>77.5 KB</td>
+                <td>171.0 KB</td>
+                <td>183.5 KB</td>
+              </tr>
+              <tr>
                 <td><code>tamarin_qoi</code></td>
                 <td>49.0 KB</td>
                 <td>148.5 KB</td>
@@ -244,14 +262,14 @@ public float vec2_dot(Vec2 a, Vec2 b) {
           parses JSON at 478.84 MB/s (vs 116.31 MB/s), and
           <a href="https://github.com/ReasonableExcuses/Tamarin/tree/main/benchmarks/projects/tamarin_kv"><code>tamarin_kv</code></a>
           sustains 66,588 ops/s over TCP loopback (vs 59,476 ops/s).
-          <code>tamarin_qoi</code> also includes a 1,006-case malformed-input and fuzz check.
+          <code>tamarin_qoi</code> and <code>tamarin_png</code> each include a 1,006-case malformed-input and fuzz check, and <code>tamarin_png</code> is cross-validated with CPython&rsquo;s C <code>zlib</code>.
         </p>
       </section>
 
       <section id="overview">
         <h2>Included</h2>
         <ul>
-          <li><strong>Safety checks:</strong> compile-time borrow and provenance checking, affine <code>move(x)</code> with stack drop flags, bounds-checked slices with BCE, enforced <code>unsafe</code> boundary around raw allocation and unchecked indexing, and affine index injectivity checks on <code>parallel for</code>.</li>
+          <li><strong>Safety checks:</strong> compile-time borrow and provenance checking, affine <code>move(x)</code> with stack drop flags, bounds-checked slices with dominator guard and symbolic loop BCE, enforced <code>unsafe</code> boundary around raw allocation and unchecked indexing, affine index injectivity checks on <code>parallel for</code>, and continuous Linux ASan/UBSan/TSan CI.</li>
           <li><strong>Language features:</strong> C-style declarations, <code>struct</code>/<code>enum</code>/<code>match</code>, generics, stack-allocated closures, <code>async</code>/<code>await</code>, <code>@layout(scan)</code> SoA, <code>float4</code>/<code>float8</code>/<code>int4</code>/<code>int8</code>/<code>int16</code>, <code>sizeof</code>, <code>typedef</code>, <code>defer</code>, <code>do-while</code>, non-fallthrough <code>switch</code>, <code>static</code> linkage, <code>region</code> arenas, and <code>@cfg(...)</code>.</li>
           <li><strong>Standard library:</strong> <code>Vec</code>, Swiss Table <code>HashMap</code> and <code>HashSet</code>, <code>Deque</code>, <code>BinaryHeap</code>/<code>MaxHeap</code>, <code>BitSet</code>, <code>BTreeMap</code>, streaming <code>std.json</code>, <code>std.fs</code> (<code>read_dir_typed</code>, metadata, <code>sync_file</code>, <code>mmap_ro</code>), <code>std.bufio</code>, <code>std.net</code> (TCP/UDP, non-blocking, <code>poll</code>), <code>std.path</code>, <code>std.time</code>, <code>std.env</code>, <code>std.process</code>, <code>std.fmt</code>, <code>std.sync</code> (<code>Atomic</code>, <code>SpinLock</code>, <code>Channel</code>), and <code>std.bits</code>.</li>
           <li><strong>Tools:</strong> <code>troop</code> package manager, <code>tamarin-lsp</code> (LSP 3.17) and VS Code extension, <code>tamarin-bindgen</code> (<code>libclang</code>), <code>tamarin fmt</code>, and <code>-g</code> debug info (DWARF on POSIX, CodeView/PDB on Windows).</li>

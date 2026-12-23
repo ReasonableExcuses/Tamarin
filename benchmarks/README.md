@@ -167,6 +167,24 @@ python benchmarks\projects\tamarin_box2d\benchmark.py
 
 ---
 
+## Flagship PNG + zlib/DEFLATE Codec: `tamarin_png` (`benchmarks/projects/tamarin_png/`)
+
+Zero-`unsafe`, spec-compliant PNG + zlib (RFC 1950) + DEFLATE (RFC 1951 BTYPE 0/1/2) encoder & decoder (512×512 RGBA × 5 reps = **5.24 MB** raw pixels, **39.2×** compression, bit-exact parity `bytes=26718 fnv1a=0cbc849715d0bac3`, **CPython `zlib.decompress` + `binascii.crc32` cross-validated**, **1,006/1,006** malformed-input + fuzz gauntlet, Windows AMD64, median of 5 runs after warmup):
+
+| Implementation | Binary Size | Compile Time | Encode | Decode | Fuzz | SLOC | `unsafe` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Tamarin (`-O3 --target-cpu native`)** | **77.5 KB** (`79,360 B`) | 1,652 ms | **6.56 ms (762.36 MB/s)** | 9.08 ms (550.44 MB/s) | **1006/1006** | 949 | **0 (safe)** |
+| **Clang C++20 (`-O3 -march=native`)** | 171.0 KB (`175,104 B`) | 1,822 ms | 7.27 ms (688.05 MB/s) | **8.41 ms (594.21 MB/s)** | — | 400 | manual |
+| **Safe Rust (`-C opt-level=3 -C target-cpu=native`)** | 183.5 KB (`187,904 B`) | **1,095 ms** | 7.49 ms (667.52 MB/s) | 16.99 ms (294.29 MB/s) | — | 428 | 0 |
+
+*Result:* **Fastest encode** (**+10.8%** vs C++20, **+14.2%** vs Rust), **1.87× faster decode** than safe Rust (within **8%** of manual/unchecked C++20), **2.21×–2.37× smaller binary**, and **genuinely 0 `unsafe` blocks** (enforced by compiler).
+
+```powershell
+python benchmarks\projects\tamarin_png\benchmark.py
+```
+
+---
+
 ## Running the Benchmarks
 
 ```powershell

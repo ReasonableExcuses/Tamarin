@@ -290,6 +290,18 @@ Evaluated on `benchmarks/projects/tamarin_box2d/` (faithful zero-`unsafe` MIT **
 
 *Result:* **1.66× faster** (1T) / **10.77× faster** (parallel) than unmodified upstream Box2D-lite; beats safe Rust (1T & **1.56× faster** parallel); **5.8% faster** parallel than tuned C++20 (within **1.4%** 1T); **2.54×–2.77× smaller binary**; and **genuinely 0 `unsafe` blocks** (enforced by compiler).
 
+### Flagship PNG + zlib/DEFLATE Codec (`tamarin_png`)
+
+Evaluated on `benchmarks/projects/tamarin_png/` (zero-`unsafe` PNG + RFC 1950 zlib + RFC 1951 DEFLATE BTYPE 0/1/2 encoder/decoder, 512×512 RGBA × 5 reps = **5.24 MB** raw pixels, **39.2×** compression, bit-exact parity `bytes=26718 fnv1a=0cbc849715d0bac3`, **CPython `zlib` cross-validated**, **1,006/1,006** malformed-input + fuzz gauntlet, Windows AMD64, median of 5 runs after warmup):
+
+| Implementation | Binary Size | Compile Time | Encode | Decode | Fuzz | SLOC | `unsafe` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Tamarin (`-O3 --target-cpu native`)** | **77.5 KB** | 1,652 ms | **6.56 ms (762.36 MB/s)** | 9.08 ms (550.44 MB/s) | **1006/1006** | 949 | **0 (safe)** |
+| **Clang C++20 (`-O3 -march=native`)** | 171.0 KB | 1,822 ms | 7.27 ms (688.05 MB/s) | **8.41 ms (594.21 MB/s)** | — | 400 | manual |
+| **Safe Rust (`-C opt-level=3 -C target-cpu=native`)** | 183.5 KB | **1,095 ms** | 7.49 ms (667.52 MB/s) | 16.99 ms (294.29 MB/s) | — | 428 | 0 |
+
+*Result:* **Fastest encode** (**+10.8%** vs C++20, **+14.2%** vs Rust), **1.87× faster decode** than safe Rust (within **8%** of manual/unchecked C++20), **2.21×–2.37× smaller binary**, and **genuinely 0 `unsafe` blocks** (enforced by compiler).
+
 ---
 
 ## Comprehensive Test Verification Scorecard
@@ -298,7 +310,7 @@ The Tamarin test suite validates syntax, type soundness, lifetime verification, 
 
 | Test Suite | Scope & Category | Tests | Status |
 | :--- | :--- | :--- | :--- |
-| **`tamarin_tests`** | Unit Tests: Lexer, Parser, Sema (incl. `switch`), IR, BCE, Codegen, Modules, Stdlib (`path`/`time`/`env`/`fs`/`process`/`fmt`/`net`/`bufio`/`collections`: `Vec`/`HashMap`/`HashSet`/`Deque`/`BinaryHeap`/`BitSet`/`BTreeMap`), Troop, `@cfg`, LSP, Fmt, MemorySafety, ConcurrencySoundness, IRLLVMSoundness, CompilerPerformance | **700 / 700** | **100% PASS** |
+| **`tamarin_tests`** | Unit Tests: Lexer, Parser, Sema (incl. `switch`, `unsafe`), IR, BCE (incl. dominator guard & symbolic loop), Codegen, Modules, Stdlib (`path`/`time`/`env`/`fs`/`process`/`fmt`/`net`/`bufio`/`collections`: `Vec`/`HashMap`/`HashSet`/`Deque`/`BinaryHeap`/`BitSet`/`BTreeMap`), Troop, `@cfg`, LSP, Fmt, MemorySafety, ConcurrencySoundness, IRLLVMSoundness, CompilerPerformance | **703 / 703** | **100% PASS** |
 | **`test_rust_soundness.ps1`** | Rust-Level Memory Soundness: Borrowing, Mutation Aliasing, Dangling Ref Rejection | **16 / 16** | **100% PASS** |
 | **`test_rust_dark_corners.ps1`** | Adversarial Borrowing: Circular References, Conditional Escaping, Field Splitting | **14 / 14** | **100% PASS** |
 | **`test_boss_corners.ps1`** | Stress Gauntlet: Pointer Provenance, Lifetime Extension, Dynamic Scopes | **6 / 6** | **100% PASS** |
@@ -311,8 +323,8 @@ The Tamarin test suite validates syntax, type soundness, lifetime verification, 
 | **`tamarin-bindgen`** | Adversarial C Header Translation: Enums, Structs, Pointers, Callbacks, Keywords | **132 / 132** | **100% PASS** |
 | **`tamarin-lsp`** | LSP 3.17 Protocol & Lifecycle: Diagnostics, Hover, Definition, References, Completion | **44 / 44** | **100% PASS** |
 | **`Graphics & Native Ecosystem`** | Raylib 5.5 2D/3D, SDL3 Platform & Multi-Backend `SDL_GPU` Pipeline E2E | **6 / 6** | **100% PASS** |
-| **`Compat & ABI Freeze`** | Version Sync Check, `@c_layout`/`@export` + Header Freeze, Core `1.x` Language Freeze, `tamarin fmt` CLI | **4 / 4** | **100% PASS** |
-| **Total Verified** | **Exhaustive Multi-Platform Verification Score (`python tests/run_all.py`)** | **972 / 972** | **100% PASS** |
+| **`Compat & ABI Freeze`** | Version Sync Check, `@c_layout`/`@export` + Header Freeze, Core `1.x` Language Freeze, `tamarin fmt` CLI, Zero-Unsafe Flagship Guard (11 files) | **5 / 5** | **100% PASS** |
+| **Total Verified** | **Exhaustive Multi-Platform Verification Score (`python tests/run_all.py`)** | **976 / 976** | **100% PASS** |
 
 ---
 
