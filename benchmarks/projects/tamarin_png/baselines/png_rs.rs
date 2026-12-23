@@ -47,8 +47,9 @@ fn write_be32(b: &mut [u8], o: usize, v: u32) {
     b[o..o + 4].copy_from_slice(&v.to_be_bytes());
 }
 fn paeth(a: i32, b: i32, c: i32) -> u8 {
-    let p = a + b - c;
-    let (pa, pb, pc) = ((p - a).abs(), (p - b).abs(), (p - c).abs());
+    let pa = (b - c).abs();
+    let pb = (a - c).abs();
+    let pc = ((b - c) + (a - c)).abs();
     if pa <= pb && pa <= pc { a as u8 } else if pb <= pc { b as u8 } else { c as u8 }
 }
 fn filter_rgba(rgba: &[u8], w: usize, h: usize, filt: &mut [u8]) {
@@ -66,10 +67,13 @@ fn filter_rgba(rgba: &[u8], w: usize, h: usize, filt: &mut [u8]) {
             }
         } else {
             let pb = sb - stride;
-            for x in 0..stride {
-                let l = if x >= 4 { rgba[sb + x - 4] as i32 } else { 0 };
+            for x in 0..4 {
+                filt[db + 1 + x] = rgba[sb + x].wrapping_sub(paeth(0, rgba[pb + x] as i32, 0));
+            }
+            for x in 4..stride {
+                let l = rgba[sb + x - 4] as i32;
                 let u = rgba[pb + x] as i32;
-                let ul = if x >= 4 { rgba[pb + x - 4] as i32 } else { 0 };
+                let ul = rgba[pb + x - 4] as i32;
                 filt[db + 1 + x] = rgba[sb + x].wrapping_sub(paeth(l, u, ul));
             }
         }
@@ -96,11 +100,35 @@ fn unfilter_rgba(filt: &[u8], w: usize, h: usize, out: &mut [u8]) -> bool {
                 let u = if y > 0 { out[db - stride + x] as i32 } else { 0 };
                 out[db + x] = filt[sb + 1 + x].wrapping_add(((l + u) >> 1) as u8);
             },
-            4 => for x in 0..stride {
-                let l = if x >= 4 { out[db + x - 4] as i32 } else { 0 };
-                let u = if y > 0 { out[db - stride + x] as i32 } else { 0 };
-                let ul = if y > 0 && x >= 4 { out[db - stride + x - 4] as i32 } else { 0 };
-                out[db + x] = filt[sb + 1 + x].wrapping_add(paeth(l, u, ul));
+            4 => {
+                if y == 0 {
+                    let (mut lr, mut lg, mut lb, mut la) = (0u8, 0u8, 0u8, 0u8);
+                    let mut x = 0usize;
+                    while x < stride {
+                        let (s, d) = (sb + 1 + x, db + x);
+                        lr = filt[s].wrapping_add(lr); lg = filt[s + 1].wrapping_add(lg);
+                        lb = filt[s + 2].wrapping_add(lb); la = filt[s + 3].wrapping_add(la);
+                        out[d] = lr; out[d + 1] = lg; out[d + 2] = lb; out[d + 3] = la;
+                        x += 4;
+                    }
+                } else {
+                    let (mut lr, mut lg, mut lb, mut la) = (0i32, 0i32, 0i32, 0i32);
+                    let (mut ulr, mut ulg, mut ulb, mut ula) = (0i32, 0i32, 0i32, 0i32);
+                    let pb = db - stride;
+                    let mut x = 0usize;
+                    while x < stride {
+                        let (s, p, d) = (sb + 1 + x, pb + x, db + x);
+                        let (ur, ug, ub, ua) = (out[p] as i32, out[p + 1] as i32, out[p + 2] as i32, out[p + 3] as i32);
+                        let nr = filt[s].wrapping_add(paeth(lr, ur, ulr));
+                        let ng = filt[s + 1].wrapping_add(paeth(lg, ug, ulg));
+                        let nb = filt[s + 2].wrapping_add(paeth(lb, ub, ulb));
+                        let na = filt[s + 3].wrapping_add(paeth(la, ua, ula));
+                        out[d] = nr; out[d + 1] = ng; out[d + 2] = nb; out[d + 3] = na;
+                        lr = nr as i32; lg = ng as i32; lb = nb as i32; la = na as i32;
+                        ulr = ur; ulg = ug; ulb = ub; ula = ua;
+                        x += 4;
+                    }
+                }
             },
             _ => return false,
         }
@@ -211,31 +239,47 @@ impl HuffTable {
     }
     fn decode(&self, br: &mut BitReader, data: &[u8]) -> Option<usize> {
         let (mut code, mut first, mut idx) = (0i32, 0i32, 0usize);
+        let (mut bbuf, mut bcnt, mut bpos, end) = (br.buf, br.cnt, br.pos, br.end);
         for l in 1..=MAX_HUFF_BITS {
-            code |= br.read(data, 1)? as i32;
+            if bcnt == 0 {
+                if bpos >= end { br.buf = bbuf; br.cnt = bcnt; br.pos = bpos; return None; }
+                bbuf = data[bpos] as u64;
+                bpos += 1;
+                bcnt = 8;
+            }
+            code |= (bbuf & 1) as i32;
+            bbuf >>= 1;
+            bcnt -= 1;
             let c = self.count[l];
-            if code - c < first { return Some(self.sym[idx + (code - first) as usize] as usize); }
+            if code - c < first {
+                br.buf = bbuf; br.cnt = bcnt; br.pos = bpos;
+                return Some(self.sym[idx + (code - first) as usize] as usize);
+            }
             idx += c as usize; first = (first + c) << 1; code <<= 1;
         }
+        br.buf = bbuf; br.cnt = bcnt; br.pos = bpos;
         None
     }
 }
-fn inflate_codes(br: &mut BitReader, data: &[u8], lt: &HuffTable, dt: &HuffTable, out: &mut [u8], op: &mut usize) -> bool {
+fn inflate_codes(br: &mut BitReader, data: &[u8], lt: &HuffTable, dt: &HuffTable, out: &mut [u8], out_pos: &mut usize) -> bool {
+    let mut op = *out_pos;
     loop {
-        let sym = match lt.decode(br, data) { Some(s) if s <= 285 => s, _ => return false };
+        let sym = match lt.decode(br, data) { Some(s) if s <= 285 => s, _ => { *out_pos = op; return false; } };
         if sym < 256 {
-            if *op >= out.len() { return false; }
-            out[*op] = sym as u8; *op += 1;
-        } else if sym == 256 { return true; }
+            if op >= out.len() { *out_pos = op; return false; }
+            out[op] = sym as u8; op += 1;
+        } else if sym == 256 { *out_pos = op; return true; }
         else {
             let li = sym - 257;
-            let ex = match br.read(data, LEN_EXTRA[li]) { Some(v) => v as usize, None => return false };
+            let ex = match br.read(data, LEN_EXTRA[li]) { Some(v) => v as usize, None => { *out_pos = op; return false; } };
             let ml = LEN_BASE[li] + ex;
-            let ds = match dt.decode(br, data) { Some(s) if s < 30 => s, _ => return false };
-            let dex = match br.read(data, DIST_EXTRA[ds]) { Some(v) => v as usize, None => return false };
+            let ds = match dt.decode(br, data) { Some(s) if s < 30 => s, _ => { *out_pos = op; return false; } };
+            let dex = match br.read(data, DIST_EXTRA[ds]) { Some(v) => v as usize, None => { *out_pos = op; return false; } };
             let dist = DIST_BASE[ds] + dex;
-            if dist == 0 || dist > *op || ml > out.len() - *op { return false; }
-            for _ in 0..ml { out[*op] = out[*op - dist]; *op += 1; }
+            if dist == 0 || dist > op || ml > out.len() - op { *out_pos = op; return false; }
+            let src_off = op - dist;
+            for k in 0..ml { out[op + k] = out[src_off + k]; }
+            op += ml;
         }
     }
 }

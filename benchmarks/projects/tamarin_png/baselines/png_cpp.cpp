@@ -52,10 +52,10 @@ static void write_be32(uint8_t* b, size_t o, uint32_t v) {
 }
 
 static uint8_t paeth_predictor(int a, int b, int c) {
-    int p = a + b - c;
-    int pa = p - a; if (pa < 0) pa = -pa;
-    int pb = p - b; if (pb < 0) pb = -pb;
-    int pc = p - c; if (pc < 0) pc = -pc;
+    int pa = b - c, pb = a - c, pc = pa + pb;
+    if (pa < 0) pa = -pa;
+    if (pb < 0) pb = -pb;
+    if (pc < 0) pc = -pc;
     if (pa <= pb && pa <= pc) return (uint8_t)a;
     if (pb <= pc) return (uint8_t)b;
     return (uint8_t)c;
@@ -71,8 +71,10 @@ static void filter_image_rgba(const uint8_t* rgba, int w, int h, uint8_t* filter
             for (size_t x = 0; x < stride; ++x)
                 filtered[db + 1 + x] = (uint8_t)(rgba[sb + x] - (x >= 4 ? rgba[sb + x - 4] : 0));
         } else {
-            for (size_t x = 0; x < stride; ++x) {
-                int l = x >= 4 ? rgba[sb + x - 4] : 0, u = rgba[pb + x], ul = x >= 4 ? rgba[pb + x - 4] : 0;
+            for (size_t x = 0; x < 4; ++x)
+                filtered[db + 1 + x] = (uint8_t)(rgba[sb + x] - paeth_predictor(0, rgba[pb + x], 0));
+            for (size_t x = 4; x < stride; ++x) {
+                int l = rgba[sb + x - 4], u = rgba[pb + x], ul = rgba[pb + x - 4];
                 filtered[db + 1 + x] = (uint8_t)(rgba[sb + x] - paeth_predictor(l, u, ul));
             }
         }
@@ -90,9 +92,28 @@ static bool unfilter_image_rgba(const uint8_t* filtered, int w, int h, uint8_t* 
         else if (ft == 3) for (size_t x = 0; x < stride; ++x) {
             int l = x >= 4 ? out[db + x - 4] : 0, u = y > 0 ? out[pb + x] : 0;
             out[db + x] = (uint8_t)(filtered[sb + 1 + x] + ((l + u) >> 1));
-        } else if (ft == 4) for (size_t x = 0; x < stride; ++x) {
-            int l = x >= 4 ? out[db + x - 4] : 0, u = y > 0 ? out[pb + x] : 0, ul = (y > 0 && x >= 4) ? out[pb + x - 4] : 0;
-            out[db + x] = (uint8_t)(filtered[sb + 1 + x] + paeth_predictor(l, u, ul));
+        } else if (ft == 4) {
+            if (y == 0) {
+                uint8_t lr = 0, lg = 0, lb = 0, la = 0;
+                for (size_t x = 0; x < stride; x += 4) {
+                    size_t s = sb + 1 + x, d = db + x;
+                    lr = (uint8_t)(filtered[s] + lr); lg = (uint8_t)(filtered[s + 1] + lg);
+                    lb = (uint8_t)(filtered[s + 2] + lb); la = (uint8_t)(filtered[s + 3] + la);
+                    out[d] = lr; out[d + 1] = lg; out[d + 2] = lb; out[d + 3] = la;
+                }
+            } else {
+                int lr = 0, lg = 0, lb = 0, la = 0, ulr = 0, ulg = 0, ulb = 0, ula = 0;
+                for (size_t x = 0; x < stride; x += 4) {
+                    size_t s = sb + 1 + x, p = pb + x, d = db + x;
+                    int ur = out[p], ug = out[p + 1], ub = out[p + 2], ua = out[p + 3];
+                    uint8_t nr = (uint8_t)(filtered[s] + paeth_predictor(lr, ur, ulr));
+                    uint8_t ng = (uint8_t)(filtered[s + 1] + paeth_predictor(lg, ug, ulg));
+                    uint8_t nb = (uint8_t)(filtered[s + 2] + paeth_predictor(lb, ub, ulb));
+                    uint8_t na = (uint8_t)(filtered[s + 3] + paeth_predictor(la, ua, ula));
+                    out[d] = nr; out[d + 1] = ng; out[d + 2] = nb; out[d + 3] = na;
+                    lr = nr; lg = ng; lb = nb; la = na; ulr = ur; ulg = ug; ulb = ub; ula = ua;
+                }
+            }
         } else return false;
     }
     return true;
@@ -201,31 +222,48 @@ static bool huff_build(HuffTable& ht, const int* lens, int n) {
 }
 static inline bool huff_decode(BitReader& br, const uint8_t* data, const HuffTable& ht, int& out) {
     int code = 0, first = 0, idx = 0;
+    uint64_t bbuf = br.buf;
+    int bcnt = br.cnt;
+    size_t bpos = br.pos, end = br.end;
     for (int l = 1; l <= MAX_HUFF_BITS; ++l) {
-        uint32_t bit = 0; if (!br_read(br, data, 1, bit)) return false;
-        code |= (int)bit;
+        if (bcnt == 0) {
+            if (bpos >= end) return false;
+            bbuf = data[bpos++];
+            bcnt = 8;
+        }
+        code |= (int)(bbuf & 1u);
+        bbuf >>= 1;
+        --bcnt;
         int c = ht.count[l];
-        if (code - c < first) { out = ht.sym[idx + (code - first)]; return true; }
+        if (code - c < first) {
+            br.buf = bbuf; br.cnt = bcnt; br.pos = bpos;
+            out = ht.sym[idx + (code - first)];
+            return true;
+        }
         idx += c; first = (first + c) << 1; code <<= 1;
     }
+    br.buf = bbuf; br.cnt = bcnt; br.pos = bpos;
     return false;
 }
 
 static bool inflate_codes(BitReader& br, const uint8_t* data, const HuffTable& lt, const HuffTable& dt,
                           uint8_t* out, size_t outCap, size_t& outPos) {
+    size_t op = outPos;
     for (;;) {
-        int sym = 0; if (!huff_decode(br, data, lt, sym) || sym < 0 || sym > 285) return false;
-        if (sym < 256) { if (outPos >= outCap) return false; out[outPos++] = (uint8_t)sym; }
-        else if (sym == 256) return true;
+        int sym = 0; if (!huff_decode(br, data, lt, sym) || sym < 0 || sym > 285) { outPos = op; return false; }
+        if (sym < 256) { if (op >= outCap) { outPos = op; return false; } out[op++] = (uint8_t)sym; }
+        else if (sym == 256) { outPos = op; return true; }
         else {
             int li = sym - 257; uint32_t ex = 0;
-            if (!br_read(br, data, kLenExtra[li], ex)) return false;
+            if (!br_read(br, data, kLenExtra[li], ex)) { outPos = op; return false; }
             size_t ml = (size_t)kLenBase[li] + ex;
-            int ds = 0; if (!huff_decode(br, data, dt, ds) || ds < 0 || ds >= 30) return false;
-            uint32_t dex = 0; if (!br_read(br, data, kDistExtra[ds], dex)) return false;
+            int ds = 0; if (!huff_decode(br, data, dt, ds) || ds < 0 || ds >= 30) { outPos = op; return false; }
+            uint32_t dex = 0; if (!br_read(br, data, kDistExtra[ds], dex)) { outPos = op; return false; }
             size_t dist = (size_t)kDistBase[ds] + dex;
-            if (dist == 0 || dist > outPos || ml > outCap - outPos) return false;
-            for (size_t k = 0; k < ml; ++k) { out[outPos] = out[outPos - dist]; ++outPos; }
+            if (dist == 0 || dist > op || ml > outCap - op) { outPos = op; return false; }
+            size_t srcOff = op - dist;
+            for (size_t k = 0; k < ml; ++k) { out[op + k] = out[srcOff + k]; }
+            op += ml;
         }
     }
 }

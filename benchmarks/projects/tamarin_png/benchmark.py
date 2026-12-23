@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Reproducible benchmark: tamarin_png vs Clang C++20 vs safe Rust (bit-exact + fuzz)."""
 
+import binascii
 import os
 import re
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -90,8 +93,66 @@ def main() -> int:
                 f"dec={med_dec_ms:6.2f} ms ({med_dec_mbs:6.2f} MB/s)  "
                 f"bytes={key[0]} fnv1a={key[1]}{fuzz_str}"
             )
-        print("\n[PASS] Bit-exact PNG/zlib/DEFLATE parity + fuzz gauntlet passed.")
+        verify_with_python_zlib(tamarin_exe, tam_src, tmp_dir, ref)
+        print("\n[PASS] Bit-exact PNG/zlib/DEFLATE parity + CPython zlib cross-validation + fuzz gauntlet passed.")
     return 0
+
+
+def verify_with_python_zlib(tamarin_exe: Path, tam_src: Path, tmp_dir: Path, ref: tuple[int, str]) -> None:
+    """Cross-validate Tamarin's emitted PNG chunks, CRCs, zlib stream, and Adler-32 using CPython's C zlib."""
+    src_text = tam_src.read_text(encoding="utf-8")
+    target = "    u64 encHash = fnv1a(png, pngLen);"
+    dump_loop = (
+        "    str::String hx;\n"
+        "    hx.init();\n"
+        "    for (u64 i = 0u64; i < pngLen; i = i + 1u64) {\n"
+        "        u32 bv = (u32)png[i];\n"
+        "        if (bv < 16u32) { hx.push_char((char)48); }\n"
+        "        hx.append_hex((u64)bv);\n"
+        "    }\n"
+        "    io::println(hx.view());\n"
+        "    hx.release();\n"
+        "    return 0;\n"
+    )
+    patched = src_text.replace(target, dump_loop + target, 1)
+    dump_src = tmp_dir / "dump_png.tmn"
+    dump_bin = tmp_dir / ("dump_png.exe" if os.name == "nt" else "dump_png")
+    dump_src.write_text(patched, encoding="utf-8")
+    subprocess.run(
+        [str(tamarin_exe), "build", "-O2", "-I", str(ROOT / "lib"), str(dump_src), "-o", str(dump_bin)],
+        cwd=ROOT, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    out = subprocess.run([str(dump_bin)], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
+    raw = bytes.fromhex(out)
+    assert len(raw) == ref[0], f"PNG byte length mismatch: {len(raw)} != {ref[0]}"
+    assert raw[:8] == b"\x89PNG\r\n\x1a\n", "Bad PNG signature"
+    pos = 8
+    idat = bytearray()
+    w = h = 0
+    seen_ihdr = seen_iend = False
+    while pos < len(raw):
+        clen = struct.unpack(">I", raw[pos:pos + 4])[0]
+        ctype = raw[pos + 4:pos + 8]
+        cdata = raw[pos + 8:pos + 8 + clen]
+        want_crc = struct.unpack(">I", raw[pos + 8 + clen:pos + 12 + clen])[0]
+        got_crc = binascii.crc32(ctype + cdata) & 0xFFFFFFFF
+        assert got_crc == want_crc, f"CRC mismatch in {ctype}: {got_crc:#x} != {want_crc:#x}"
+        if ctype == b"IHDR":
+            w, h, depth, ctype_b, comp, filt, inter = struct.unpack(">IIBBBBB", cdata)
+            assert (w, h, depth, ctype_b, comp, filt, inter) == (512, 512, 8, 6, 0, 0, 0)
+            seen_ihdr = True
+        elif ctype == b"IDAT":
+            idat.extend(cdata)
+        elif ctype == b"IEND":
+            assert clen == 0
+            seen_iend = True
+            break
+        pos += 12 + clen
+    assert seen_ihdr and seen_iend and len(idat) > 0
+    filt_bytes = zlib.decompress(bytes(idat))
+    expected_filt = (w * 4 + 1) * h
+    assert len(filt_bytes) == expected_filt, f"zlib decompress size {len(filt_bytes)} != {expected_filt}"
+    print(f"[PASS] CPython zlib cross-validation: {w}x{h} RGBA, {len(raw)} B PNG -> {len(filt_bytes)} B filtered (all CRC-32 + Adler-32 valid)")
 
 
 if __name__ == "__main__":

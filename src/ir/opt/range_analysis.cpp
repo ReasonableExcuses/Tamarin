@@ -501,6 +501,16 @@ void RangeAnalysis::collectConstantsAndAllocas(IRFunction& fn) {
                 if (unwrapCast(inst.result) != inst.result) {
                     castOrigins_[inst.result] = inst.op1;
                 }
+                // Propagate non-negative integer constants across widening casts (e.g. `0u64`/`1u64`
+                // emitted as `Cast(IConst(0/1), u64)` in canonical `u64` loops).
+                if (auto cIt = constantValues_.find(inst.op1); cIt != constantValues_.end() && cIt->second >= 0) {
+                    int sw = intBitWidth(srcTy);
+                    int dw = intBitWidth(inst.type);
+                    if (sw > 0 && dw >= sw) {
+                        constantValues_[inst.result] = cIt->second;
+                        valueIntervals_[inst.result] = Interval::constant(cIt->second);
+                    }
+                }
                 if (isPointerOrAggregateCast(srcTy, inst.type)) {
                     if (auto pIt = locationPaths_.find(inst.op1); pIt != locationPaths_.end()) {
                         locationPaths_[inst.result] = pIt->second;
@@ -705,6 +715,7 @@ void RangeAnalysis::identifyCanonicalLoops(IRFunction& fn) {
         // Determine upper bound from rhs.
         ValueId boundedArr = InvalidValue;
         int64_t constBound = -1;
+        bool hasDynamicBound = false;
 
         auto glIt = getLenArrayMap.find(rhs);
         if (glIt != getLenArrayMap.end()) {
@@ -725,10 +736,18 @@ void RangeAnalysis::identifyCanonicalLoops(IRFunction& fn) {
                 if (constBound <= 0 || constBound > allocaMax) {
                     continue;
                 }
+            } else if (rhs != InvalidValue &&
+                       (cmpInst->opcode == Opcode::ICmpULt || cmpInst->opcode == Opcode::ICmpSLt)) {
+                auto rhsTyIt = valueTypes_.find(rhs);
+                if (rhsTyIt != valueTypes_.end() && rhsTyIt->second &&
+                    rhsTyIt->second->isInteger() && allocaBits >= 32 &&
+                    intBitWidth(rhsTyIt->second) <= allocaBits) {
+                    hasDynamicBound = true;
+                }
             }
         }
 
-        if (boundedArr == InvalidValue && constBound <= 0) {
+        if (boundedArr == InvalidValue && constBound <= 0 && !hasDynamicBound) {
             continue;
         }
 
@@ -980,7 +999,7 @@ void RangeAnalysis::identifyCanonicalLoops(IRFunction& fn) {
         if (arrayModified) {
             boundedArr = InvalidValue;
         }
-        if (boundedArr == InvalidValue && constBound <= 0) {
+        if (boundedArr == InvalidValue && constBound <= 0 && !hasDynamicBound) {
             continue;
         }
         if (storeCount != 1 || !validIncrement) {

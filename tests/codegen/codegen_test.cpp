@@ -4987,6 +4987,106 @@ TAMARIN_TEST(BCE, IntraBlockDominatedAndDuplicateChecks) {
     return true;
 }
 
+TAMARIN_TEST(BCE, GuardSliceLenAndSymbolicLoop) {
+    auto countBce = [](const std::string& src, size_t& before, size_t& after, size_t& elided) -> bool {
+        SourceManager sm;
+        auto fileId = sm.addSource("test_bce_guard.tmn", src);
+        std::ostringstream errs;
+        DiagnosticEngine diag(sm, errs);
+        lexer::Lexer lex(sm, fileId, diag);
+        parser::Parser p(lex, diag);
+        auto prog = p.parseProgram();
+        sema::Sema sema(diag);
+        if (!sema.analyze(prog)) return false;
+        ir::IRBuilder irBuilder(sema.checker());
+        auto mod = irBuilder.buildModule(prog, "test_bce_guard");
+        if (!mod) return false;
+        before = 0;
+        for (auto& fn : mod->functions) {
+            for (auto& blk : fn->blocks) {
+                for (auto& inst : blk->instructions) {
+                    if (inst.opcode == ir::Opcode::BoundsCheck) before++;
+                }
+            }
+        }
+        ir::opt::BoundsCheckEliminationPass bce;
+        for (auto& fn : mod->functions) {
+            bce.runOnFunction(*fn, &sema.checker().context());
+        }
+        elided = bce.getEliminatedCount();
+        after = 0;
+        for (auto& fn : mod->functions) {
+            for (auto& blk : fn->blocks) {
+                for (auto& inst : blk->instructions) {
+                    if (inst.opcode == ir::Opcode::BoundsCheck) after++;
+                }
+            }
+        }
+        return true;
+    };
+
+    // Guarded fixed-table lookup with u8 index + || chain eliminates checks.
+    size_t b1 = 0, a1 = 0, e1 = 0;
+    EXPECT_TRUE(countBce(
+        "int lut(const int a[], const int b[], u8 x) {\n"
+        "    if (len(a) < 256u64 || len(b) < 256u64) { return 0; }\n"
+        "    return a[(int)x] + b[(int)x];\n"
+        "}\n"
+        "int main() { return 0; }\n",
+        b1, a1, e1));
+    EXPECT_EQ(b1, 2);
+    EXPECT_EQ(a1, 0);
+
+    // Soundness negative: guard smaller than u8 max (255) must keep checks.
+    size_t b2 = 0, a2 = 0, e2 = 0;
+    EXPECT_TRUE(countBce(
+        "int lut_small(const int a[], u8 x) {\n"
+        "    if (len(a) < 255u64) { return 0; }\n"
+        "    return a[(int)x];\n"
+        "}\n"
+        "int main() { return 0; }\n",
+        b2, a2, e2));
+    EXPECT_EQ(b2, 1);
+    EXPECT_EQ(a2, 1);
+
+    // Guarded symbolic copy loop `base + k` where `base <= cap - n` and `cap <= len(buf)`.
+    size_t b3 = 0, a3 = 0, e3 = 0;
+    EXPECT_TRUE(countBce(
+        "void copy_lz(u8 buf[], u64 cap, u64 op, u64 dist, u64 n) {\n"
+        "    if (cap > len(buf)) { return; }\n"
+        "    if (dist == 0u64 || dist > op || op > cap || n > cap - op) { return; }\n"
+        "    u64 src = op - dist;\n"
+        "    for (u64 k = 0u64; k < n; k = k + 1u64) {\n"
+        "        buf[op + k] = buf[src + k];\n"
+        "    }\n"
+        "}\n"
+        "int main() { return 0; }\n",
+        b3, a3, e3));
+    EXPECT_EQ(b3, 2);
+    if (a3 != 0) {
+        std::cerr << "copy_lz after=" << a3 << " elided=" << e3 << "\n";
+    }
+    EXPECT_EQ(a3, 0);
+
+    // Soundness negative: missing `op <= cap` allows `cap - op` wrap, so checks must stay!
+    size_t b4 = 0, a4 = 0, e4 = 0;
+    EXPECT_TRUE(countBce(
+        "void copy_unsafe(u8 buf[], u64 cap, u64 op, u64 dist, u64 n) {\n"
+        "    if (cap > len(buf)) { return; }\n"
+        "    if (dist == 0u64 || dist > op || n > cap - op) { return; }\n"
+        "    u64 src = op - dist;\n"
+        "    for (u64 k = 0u64; k < n; k = k + 1u64) {\n"
+        "        buf[op + k] = buf[src + k];\n"
+        "    }\n"
+        "}\n"
+        "int main() { return 0; }\n",
+        b4, a4, e4));
+    EXPECT_EQ(b4, 2);
+    EXPECT_EQ(a4, 2);
+
+    return true;
+}
+
 TAMARIN_TEST(BCE, CanonicalLoopArrayViewExecution) {
     const std::string src =
         "int sum_slice(int arr[]) {\n"
