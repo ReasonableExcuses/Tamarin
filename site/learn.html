@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Learn &amp; Migrate — Tamarin</title>
+  <meta name="description" content="Get started with Tamarin in 15 minutes and migrate from C/C++ or Rust with side-by-side concept mappings.">
+  <link rel="icon" type="image/svg+xml" href="assets/icon_black.svg" media="(prefers-color-scheme: light)">
+  <link rel="icon" type="image/svg+xml" href="assets/icon_white.svg" media="(prefers-color-scheme: dark)">
+  <link rel="stylesheet" href="styles.css">
+  <script src="site.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="brand" href="index.html">
+        <img class="logo logo-light" src="assets/icon_black.svg" alt="" width="22" height="22">
+        <img class="logo logo-dark" src="assets/icon_white.svg" alt="" width="22" height="22">
+        <span>Tamarin</span>
+        <span class="brand-version">v1.1.0</span>
+      </a>
+      <nav class="site-nav" id="site-nav" aria-label="Primary">
+        <a href="install.html">Install</a>
+        <a href="learn.html" class="active">Learn</a>
+        <a href="docs.html">Docs</a>
+        <a href="benchmarks.html">Benchmarks</a>
+        <a href="safety.html">Safety</a>
+        <a href="releases.html">Releases</a>
+        <a href="https://github.com/ReasonableExcuses/Tamarin">GitHub</a>
+      </nav>
+      <div class="header-actions">
+        <button class="icon-btn" id="theme-toggle" type="button" aria-label="Toggle theme">Dark</button>
+        <button class="icon-btn menu-btn" id="menu-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="doc-layout">
+    <aside class="doc-sidebar" aria-label="On this page">
+      <div class="sidebar-group">
+        <p class="sidebar-title">Tutorial</p>
+        <ul class="sidebar-links">
+          <li><a href="#first-project">First project</a></li>
+          <li><a href="#format-debug">Format, check &amp; debug</a></li>
+          <li><a href="#ownership">Ownership &amp; borrows</a></li>
+          <li><a href="#control-flow">Switch, defer &amp; enums</a></li>
+          <li><a href="#soa-simd">SoA, SIMD &amp; parallel</a></li>
+          <li><a href="#async">Async &amp; regions</a></li>
+        </ul>
+      </div>
+      <div class="sidebar-group">
+        <p class="sidebar-title">Migration</p>
+        <ul class="sidebar-links">
+          <li><a href="#migration">C/C++ &amp; Rust mapping</a></li>
+          <li><a href="#differences">Key differences</a></li>
+        </ul>
+      </div>
+    </aside>
+
+    <article class="doc-content">
+      <div class="page-header">
+        <p class="eyebrow">Guide</p>
+        <h1>Learn &amp; Migrate</h1>
+        <p class="lead">A practical walkthrough from your first <code>troop</code> binary through ownership, SoA/SIMD, concurrency, and side-by-side migration tables for C/C++ and Rust developers.</p>
+      </div>
+
+      <section id="first-project">
+        <h2>1. Your first project</h2>
+        <p>Scaffold a binary package with <code>troop</code> and replace <code>src/main.tmn</code> with a small CLI that inspects a file passed on the command line:</p>
+        <div class="code-block">
+          <div class="code-header">
+            <span>sh</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre><code>troop new wordstat --bin
+cd wordstat</code></pre>
+        </div>
+        <div class="code-block">
+          <div class="code-header">
+            <span>src/main.tmn</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre><code>import std.io;
+import std.env;
+import std.fs;
+import std.fmt;
+
+int main() {
+    if (env::argc() &lt; 2) {
+        println("usage: wordstat &lt;file&gt;");
+        return 1;
+    }
+
+    const u8[] path = env::arg(1);
+    if (!fs::is_file(path)) {
+        println("error: file not found");
+        return 1;
+    }
+
+    u64 size = fs::metadata_size(path);
+    fmt::println_str_int("bytes: ", (i64)size);
+    return 0;
+}</code></pre>
+        </div>
+      </section>
+
+      <section id="format-debug">
+        <h2>2. Format, check, build, and debug</h2>
+        <div class="code-block">
+          <div class="code-header">
+            <span>sh</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre><code># Format in place (deterministic, 4-space indent, comment-preserving)
+tamarin fmt -w src/main.tmn
+
+# Fast semantic, borrow, move, and race check without linking
+troop check
+
+# Build and run with -O3 native optimizations
+troop run --release -- README.md
+
+# Standalone debug build (DWARF on Linux/macOS, CodeView/PDB on Windows)
+tamarin build -g -O0 -I path/to/lib src/main.tmn -o wordstat</code></pre>
+        </div>
+        <p>Open the <code>-g</code> executable in GDB, LLDB, WinDbg, or VS Code to step directly through <code>.tmn</code> source lines.</p>
+      </section>
+
+      <section id="ownership">
+        <h2>3. Ownership, borrows, and slices</h2>
+        <p>Tamarin infers pointer provenance and borrow lifetimes automatically — you write C-like signatures with no lifetime syntax (<code>'a</code>).</p>
+        <ul>
+          <li><strong>Borrows:</strong> <code>T&amp;</code> is an exclusive mutable borrow; <code>const T&amp;</code> is a shared immutable borrow. Returning a reference or pointer to a local stack variable is a compile error.</li>
+          <li><strong>Affine moves:</strong> Owning containers (<code>Vec&lt;T&gt;</code>, <code>String</code>, <code>HashMap&lt;K, V&gt;</code>, <code>BTreeMap&lt;K, V&gt;</code>, <code>File</code>) require explicit <code>move(x)</code> when transferred by value and are dropped deterministically via stack drop flags.</li>
+          <li><strong>Safe slices:</strong> <code>T[]</code> and <code>const T[]</code> carry length metadata and expose <code>.len</code> / <code>.length</code> / <code>.ptr</code>. Write clear outer length checks (e.g. <code>if (len(buf) &lt; 256u64) return;</code>) so the BCE pass eliminates inner-loop checks automatically.</li>
+        </ul>
+        <div class="code-block">
+          <div class="code-header">
+            <span>tamarin</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre><code>Vec&lt;int&gt; make_scores() {
+    Vec&lt;int&gt; v = Vec&lt;int&gt;::init_filled(4, 0);
+    v.set(0, 10);
+    return move(v);
+}
+
+int sum_slice(const int xs[]) {
+    int total = 0;
+    for (u64 i = 0u64; i &lt; len(xs); i = i + 1u64) {
+        total = total + xs[i];
+    }
+    return total;
+}</code></pre>
+        </div>
+      </section>
+
+      <section id="control-flow">
+        <h2>4. Non-fallthrough <code>switch</code>, <code>defer</code>, and enums</h2>
+        <p><code>switch</code> cases never implicitly fall through. Duplicate constant cases are compile errors, <code>break;</code> exits the <code>switch</code>, and <code>continue;</code> targets an enclosing loop. <code>defer</code> executes cleanup in LIFO order on normal exit, early <code>return</code>, <code>break</code>, and <code>continue</code>.</p>
+        <div class="code-block">
+          <div class="code-header">
+            <span>tamarin</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre><code>enum ParseStatus {
+    Ok(int),
+    Invalid
+}
+
+int run_step(int code) {
+    defer cleanup_first();
+    defer { cleanup_second(); } // runs before cleanup_first()
+
+    switch (code) {
+        case 1: return 10;
+        case 2: return 20;
+        default: return -1;
+    }
+}
+
+int extract(ParseStatus s) {
+    match (s) {
+        ParseStatus::Ok(v) =&gt; { return v; }
+        ParseStatus::Invalid =&gt; { return 0; }
+    }
+}</code></pre>
+        </div>
+      </section>
+
+      <section id="soa-simd">
+        <h2>5. <code>@layout(scan)</code>, SIMD, and <code>parallel for</code></h2>
+        <p>Annotating a struct with <code>@layout(scan)</code> stores arrays of that struct as contiguous Structure-of-Arrays (SoA) column buffers. Built-in SIMD vectors (<code>float4</code>, <code>float8</code>, <code>int4</code>, <code>int8</code>, <code>int16</code>) lower directly to LLVM vector ops with zero <code>unsafe</code>.</p>
+        <div class="code-block">
+          <div class="code-header">
+            <span>tamarin</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre><code>@layout(scan)
+struct Body {
+    float x;
+    float y;
+    float vx;
+    float vy;
+};
+
+void step_all(Body[32768] bodies, float dt) {
+    parallel for (int i = 0; i &lt; 32768; i++) {
+        bodies[i].x += bodies[i].vx * dt;
+        bodies[i].y += bodies[i].vy * dt;
+    }
+}</code></pre>
+        </div>
+        <p>Inside <code>parallel for</code>, the compiler enforces affine index injectivity ($f(i) = c_1 i + c_2$, $c_1 \ne 0$) and rejects unsynchronized outer writes. Supported reductions: <code>reduction(+: x)</code>, <code>*</code>, <code>min</code>, <code>max</code>, <code>&amp;</code>, <code>|</code>, <code>^</code>.</p>
+      </section>
+
+      <section id="async">
+        <h2>6. <code>async</code>/<code>await</code>, closures, and <code>region</code> arenas</h2>
+        <ul>
+          <li><strong>Stack-allocated closures:</strong> 16-byte fat pointers (<code>{ fn_ptr, ctx_ptr }</code>), borrow-checked so captured stack variables cannot escape.</li>
+          <li><strong>Work-stealing coroutines:</strong> <code>async T fn(...)</code> returns a <code>Task&lt;T&gt;</code>; <code>await</code> suspends inside an <code>async</code> function. <code>Task&lt;T&gt;</code> cannot cross <code>@export</code> or <code>@c_layout</code> boundaries.</li>
+          <li><strong><code>region</code> arenas:</strong> Scoped page-backed bump allocators reclaimed in bulk at scope exit, with escape checks preventing arena pointers from outliving the block.</li>
+        </ul>
+      </section>
+
+      <section id="migration">
+        <h2>Migration guides</h2>
+        <div data-tabs>
+          <div class="tabs" role="tablist">
+            <button class="tab-btn active" type="button" data-tab="from-cpp" role="tab">From C / C++</button>
+            <button class="tab-btn" type="button" data-tab="from-rust" role="tab">From Rust</button>
+          </div>
+          <div class="tab-panel active" data-panel="from-cpp">
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>C / C++</th><th>Tamarin</th><th>Notes</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td><code>int add(int a, int b)</code></td><td><code>int add(int a, int b)</code></td><td>Identical signature syntax</td></tr>
+                  <tr><td><code>std::vector&lt;int&gt;</code></td><td><code>Vec&lt;int&gt;</code></td><td>Affine ownership; explicit <code>move(v)</code></td></tr>
+                  <tr><td><code>std::unordered_map&lt;K, V&gt;</code></td><td><code>HashMap&lt;K, V&gt;</code></td><td>Swiss Table open addressing</td></tr>
+                  <tr><td><code>std::span&lt;const uint8_t&gt;</code></td><td><code>const u8[]</code></td><td>Built-in <code>.len</code> and <code>.ptr</code></td></tr>
+                  <tr><td><code>#pragma omp parallel for</code></td><td><code>parallel for (...)</code></td><td>Data-race checked at compile time</td></tr>
+                  <tr><td><code>__m256</code> / AVX2 intrinsics</td><td><code>float8</code> / <code>int8</code></td><td>Safe first-class vector ops</td></tr>
+                  <tr><td><code>extern "C" void api(...)</code></td><td><code>@export void api(...)</code></td><td>Auto C99 header via <code>--emit-header</code></td></tr>
+                  <tr><td>Scope guard / RAII cleanup</td><td><code>defer { ... }</code></td><td>LIFO on exit, <code>return</code>, <code>break</code>, <code>continue</code></td></tr>
+                  <tr><td><code>sizeof(T)</code> / <code>typedef</code> / <code>static</code></td><td>Same</td><td>Direct C equivalents</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div class="tab-panel" data-panel="from-rust">
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>Rust</th><th>Tamarin</th><th>Notes</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td><code>fn add(a: i32, b: i32) -&gt; i32</code></td><td><code>int add(int a, int b)</code></td><td>C-style signatures</td></tr>
+                  <tr><td><code>let mut x = 1;</code></td><td><code>int x = 1;</code></td><td>Mutable by default; <code>const</code> for immutable</td></tr>
+                  <tr><td><code>move</code> (implicit on non-Copy)</td><td><code>move(x)</code> (explicit)</td><td>Explicit ownership transfer</td></tr>
+                  <tr><td><code>&amp;[u8]</code></td><td><code>const u8[]</code></td><td>Built-in <code>.len</code> and <code>.ptr</code></td></tr>
+                  <tr><td><code>rayon::par_iter()</code></td><td><code>parallel for (...)</code></td><td>Built-in work-stealing <code>ThreadTaskPool</code></td></tr>
+                  <tr><td><code>std::arch::*::__m256</code> (<code>unsafe</code>)</td><td><code>float8</code> (safe)</td><td>Zero <code>unsafe</code> blocks required</td></tr>
+                  <tr><td><code>#[repr(C)]</code> + <code>extern "C"</code></td><td><code>@c_layout</code> + <code>@export</code></td><td>Built-in <code>--emit-header</code></td></tr>
+                  <tr><td><code>cargo</code> / <code>Cargo.toml</code></td><td><code>troop</code> / <code>troop.toml</code></td><td>SemVer + lockfile + native DLL deploy</td></tr>
+                  <tr><td><code>rustfmt</code></td><td><code>tamarin fmt</code></td><td><code>-w</code>, <code>--check</code>, <code>--indent &lt;n&gt;</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="differences">
+        <h2>Key mental-model notes</h2>
+        <ul>
+          <li><strong>No lifetime annotations (<code>'a</code>):</strong> Tamarin infers provenance and scoped borrows automatically.</li>
+          <li><strong>Contextual keywords:</strong> <code>tag</code>, <code>span</code>, <code>min</code>, and <code>max</code> can be used as normal variable, field, or function names.</li>
+          <li><strong>Calling C libraries:</strong> Generate bindings with <code>tamarin bindgen header.h -o bindings.tmn</code>. Use <code>unsafe extern "C"</code> when you want strict <code>unsafe</code> gating at call sites.</li>
+          <li><strong>Binary footprint:</strong> No unwinding/formatting runtime bloat — Tamarin binaries are typically 2&times;&ndash;4&times; smaller than equivalent Rust release builds.</li>
+        </ul>
+      </section>
+    </article>
+  </div>
+
+  <footer class="site-footer">
+    <div class="footer-bottom" style="margin-top:0;border-top:0;padding-top:0;">
+      <span><a href="install.html">&larr; Install</a></span>
+      <span><a href="docs.html">Next: Docs Reference &rarr;</a></span>
+    </div>
+  </footer>
+</body>
+</html>

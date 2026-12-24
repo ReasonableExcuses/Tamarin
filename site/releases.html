@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Releases &amp; Roadmap — Tamarin</title>
+  <meta name="description" content="Tamarin release history (v1.1.0, v1.0.0, v0.18.5), 1.x compatibility guarantees, and post-1.1.0 roadmap.">
+  <link rel="icon" type="image/svg+xml" href="assets/icon_black.svg" media="(prefers-color-scheme: light)">
+  <link rel="icon" type="image/svg+xml" href="assets/icon_white.svg" media="(prefers-color-scheme: dark)">
+  <link rel="stylesheet" href="styles.css">
+  <script src="site.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="brand" href="index.html">
+        <img class="logo logo-light" src="assets/icon_black.svg" alt="" width="22" height="22">
+        <img class="logo logo-dark" src="assets/icon_white.svg" alt="" width="22" height="22">
+        <span>Tamarin</span>
+        <span class="brand-version">v1.1.0</span>
+      </a>
+      <nav class="site-nav" id="site-nav" aria-label="Primary">
+        <a href="install.html">Install</a>
+        <a href="learn.html">Learn</a>
+        <a href="docs.html">Docs</a>
+        <a href="benchmarks.html">Benchmarks</a>
+        <a href="safety.html">Safety</a>
+        <a href="releases.html" class="active">Releases</a>
+        <a href="https://github.com/ReasonableExcuses/Tamarin">GitHub</a>
+      </nav>
+      <div class="header-actions">
+        <button class="icon-btn" id="theme-toggle" type="button" aria-label="Toggle theme">Dark</button>
+        <button class="icon-btn menu-btn" id="menu-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="doc-layout">
+    <aside class="doc-sidebar" aria-label="On this page">
+      <div class="sidebar-group">
+        <p class="sidebar-title">Releases</p>
+        <ul class="sidebar-links">
+          <li><a href="#v1-1-0">v1.1.0 (latest)</a></li>
+          <li><a href="#v1-0-0">v1.0.0</a></li>
+          <li><a href="#v0-18-5">v0.18.5</a></li>
+        </ul>
+      </div>
+      <div class="sidebar-group">
+        <p class="sidebar-title">Policy &amp; Plans</p>
+        <ul class="sidebar-links">
+          <li><a href="#compat">1.x compatibility</a></li>
+          <li><a href="#roadmap">Post-1.1.0 roadmap</a></li>
+        </ul>
+      </div>
+    </aside>
+
+    <article class="doc-content">
+      <div class="page-header">
+        <p class="eyebrow">History</p>
+        <h1>Releases &amp; Roadmap</h1>
+        <p class="lead">Tamarin follows Semantic Versioning. Full commit-level details are in <a href="https://github.com/ReasonableExcuses/Tamarin/blob/main/CHANGELOG.md">CHANGELOG.md</a> and prebuilt archives are on <a href="https://github.com/ReasonableExcuses/Tamarin/releases">GitHub Releases</a>.</p>
+      </div>
+
+      <section id="v1-1-0" class="release-entry">
+        <div class="release-head">
+          <h2>v1.1.0</h2>
+          <span class="badge badge-ok">Latest</span>
+          <span class="meta">2026-12-24 &middot; <a href="https://github.com/ReasonableExcuses/Tamarin/releases/tag/v1.1.0">Download</a></span>
+        </div>
+        <p>Safety hardening, compiler bounds-check elimination, sanitizer CI, and a zero-<code>unsafe</code> PNG/zlib/DEFLATE codec.</p>
+        <ul>
+          <li><strong>Enforced <code>unsafe</code> boundary &amp; <code>unsafe extern "C"</code>:</strong> Raw alloc/free and unchecked indexing built-ins require <code>unsafe</code>; opt-in <code>unsafe extern "C"</code> gates calls and fn-pointer references while preserving <code>1.x</code> compatibility for plain <code>extern "C"</code>.</li>
+          <li><strong>Zero-<code>unsafe</code> flagship conversions:</strong> Added safe zero-initialized <code>Vec::init_filled</code> / <code>Vec::resize</code> and converted <code>tamarin_qoi</code>, <code>tamarin_grep</code>, <code>tamarin_box2d</code>, <code>examples/physics_sandbox</code>, and <code>sort_tamarin.tmn</code> to 0 <code>unsafe</code>, enforced by <code>scripts/check_zero_unsafe.py</code>.</li>
+          <li><strong>Dominator guard &amp; symbolic loop BCE:</strong> Added exact CFG dominator early-return slice guards (incl. De Morgan <code>||</code>/<code>&amp;&amp;</code>), multi-store slot interval unions, non-negative constant widening for <code>0u64</code>/<code>1u64</code>, dynamic-bound canonical loops, and wrap-free symbolic <code>base + k &lt; len(arr)</code> elimination.</li>
+          <li><strong>Flagship <code>tamarin_png</code>:</strong> Spec-compliant PNG + zlib + DEFLATE (BTYPE 0/1/2), 1,006/1,006 fuzz, CPython <code>zlib</code> cross-validation, <strong>6.56 ms</strong> encode (#1 vs Clang C++20 and safe Rust), <strong>9.08 ms</strong> decode (1.87&times; faster than safe Rust), 77.5 KB binary.</li>
+          <li><strong>Box2D-lite &amp; interactive sandbox:</strong> Zero-<code>unsafe</code> <code>tamarin_box2d</code> (22.22 ms parallel, #1) and Raylib 5.5 <code>examples/physics_sandbox</code> (up to 8,192 bodies, live thread scaling).</li>
+          <li><strong>Sanitizers &amp; stdlib audit:</strong> Continuous Linux ASan/UBSan/TSan CI workflow, fuzz smoke harness, audited all <code>lib/std/*</code> <code>unsafe</code> blocks (fixing 6 overflow/uninit bugs and an ASan stack-buffer-overflow test bug), and 19 new edge-case tests.</li>
+          <li><strong>Scorecard:</strong> <strong>976 / 976</strong> tests passing across 14 suites.</li>
+        </ul>
+      </section>
+
+      <section id="v1-0-0" class="release-entry">
+        <div class="release-head">
+          <h2>v1.0.0</h2>
+          <span class="meta">2026-12-22 &middot; <a href="https://github.com/ReasonableExcuses/Tamarin/releases/tag/v1.0.0">Download</a></span>
+        </div>
+        <p>First stable release locking core syntax, C ABI compatibility, tooling, and expanded standard library.</p>
+        <ul>
+          <li>Source-level debug info (<code>-g</code>: DWARF on Linux/macOS, CodeView/PDB on Windows).</li>
+          <li>Deterministic, comment-preserving formatter (<code>tamarin fmt</code>).</li>
+          <li>C-family language completions: <code>sizeof</code>, <code>defer</code>, <code>typedef</code>, <code>do-while</code>, <code>static</code> linkage, safe non-fallthrough <code>switch</code>, and contextual keywords (<code>tag</code>, <code>span</code>, <code>min</code>, <code>max</code>).</li>
+          <li>Standard library wave 1 &amp; 2: <code>path</code>, <code>time</code>, <code>env</code>, <code>fs</code> (incl. <code>read_dir_typed</code>, <code>mmap_ro</code>), <code>process</code>, <code>fmt</code>, <code>bufio</code>, non-blocking <code>net</code>, <code>HashSet</code>, <code>Deque</code>, <code>BinaryHeap</code>/<code>MaxHeap</code>, <code>BitSet</code>, <code>BTreeMap</code>.</li>
+          <li>Flagship proof projects: <code>tamarinjq</code>, <code>tamarin_kv</code>, <code>tamarin_grep</code>, <code>tamarin_ecs_physics</code>, and <code>tamarin_qoi</code>.</li>
+          <li>GitHub Release archives + SHA-256 checksums and one-command installers (<code>install.sh</code>, <code>install.ps1</code>).</li>
+        </ul>
+      </section>
+
+      <section id="v0-18-5" class="release-entry">
+        <div class="release-head">
+          <h2>v0.18.5</h2>
+          <span class="meta">2026-11-21</span>
+        </div>
+        <p>Pre-1.0 milestone completing multi-platform verification, Raylib 5.5 &amp; SDL3/<code>SDL_GPU</code> graphics ecosystem, <code>tamarin-lsp</code>, <code>tamarin-bindgen</code>, and <code>troop</code> package management.</p>
+      </section>
+
+      <section id="compat">
+        <h2>1.x compatibility policy</h2>
+        <p>Suite 14 of <code>tests/run_all.py</code> locks both the C ABI surface (<code>@c_layout</code>, <code>@export</code>, <code>--emit-header</code>) and core <code>1.x</code> language syntax (<code>tests/compat/c_abi_freeze.tmn</code>, <code>tests/compat/lang_freeze.tmn</code>). Minor releases (<code>1.x.0</code>) stay backward-compatible; <code>2.0.0</code> is reserved strictly for deliberate breaking changes.</p>
+      </section>
+
+      <section id="roadmap">
+        <h2>Post-1.1.0 roadmap</h2>
+        <ul>
+          <li><strong><code>troop</code> package registry:</strong> Git-backed static package index with SHA-256 integrity verification.</li>
+          <li><strong>Linux &amp; Windows arm64 packaging:</strong> Extend CI and release archive matrices beyond macOS arm64.</li>
+          <li><strong>Continued BCE &amp; LSP polish:</strong> Further reduce remaining bounds checks in serial row loops (e.g., PNG <code>unfilter</code>) and expand incremental <code>tamarin-lsp</code> features.</li>
+          <li><strong>Self-hosting (deferred):</strong> Long-term exploration once the <code>1.x</code> compiler and ecosystem are mature.</li>
+        </ul>
+      </section>
+    </article>
+  </div>
+
+  <footer class="site-footer">
+    <div class="footer-bottom" style="margin-top:0;border-top:0;padding-top:0;">
+      <span><a href="safety.html">&larr; Safety &amp; Verification</a></span>
+      <span><a href="https://github.com/ReasonableExcuses/Tamarin/blob/main/CHANGELOG.md">Full CHANGELOG.md &rarr;</a></span>
+    </div>
+  </footer>
+</body>
+</html>

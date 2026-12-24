@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Language &amp; Stdlib Reference — Tamarin</title>
+  <meta name="description" content="Complete Tamarin v1.1.0 reference: syntax, types, SIMD, C ABI, attributes, control flow, standard library modules, builtins, and CLI commands.">
+  <link rel="icon" type="image/svg+xml" href="assets/icon_black.svg" media="(prefers-color-scheme: light)">
+  <link rel="icon" type="image/svg+xml" href="assets/icon_white.svg" media="(prefers-color-scheme: dark)">
+  <link rel="stylesheet" href="styles.css">
+  <script src="site.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="brand" href="index.html">
+        <img class="logo logo-light" src="assets/icon_black.svg" alt="" width="22" height="22">
+        <img class="logo logo-dark" src="assets/icon_white.svg" alt="" width="22" height="22">
+        <span>Tamarin</span>
+        <span class="brand-version">v1.1.0</span>
+      </a>
+      <nav class="site-nav" id="site-nav" aria-label="Primary">
+        <a href="install.html">Install</a>
+        <a href="learn.html">Learn</a>
+        <a href="docs.html" class="active">Docs</a>
+        <a href="benchmarks.html">Benchmarks</a>
+        <a href="safety.html">Safety</a>
+        <a href="releases.html">Releases</a>
+        <a href="https://github.com/ReasonableExcuses/Tamarin">GitHub</a>
+      </nav>
+      <div class="header-actions">
+        <button class="icon-btn" id="theme-toggle" type="button" aria-label="Toggle theme">Dark</button>
+        <button class="icon-btn menu-btn" id="menu-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="doc-layout">
+    <aside class="doc-sidebar" aria-label="Reference sections">
+      <div class="sidebar-group">
+        <p class="sidebar-title">Language</p>
+        <ul class="sidebar-links">
+          <li><a href="#syntax">Lexical &amp; visibility</a></li>
+          <li><a href="#types">Primitive types</a></li>
+          <li><a href="#arrays">Arrays, slices &amp; pointers</a></li>
+          <li><a href="#simd">SIMD vectors</a></li>
+          <li><a href="#control">Control flow &amp; defer</a></li>
+          <li><a href="#layouts">Structs, layouts &amp; C ABI</a></li>
+          <li><a href="#enums">Enums, closures &amp; async</a></li>
+          <li><a href="#cfg">Conditional compilation</a></li>
+        </ul>
+      </div>
+      <div class="sidebar-group">
+        <p class="sidebar-title">Library &amp; Tools</p>
+        <ul class="sidebar-links">
+          <li><a href="#builtins">Builtins &amp; unsafe</a></li>
+          <li><a href="#stdlib">Standard library</a></li>
+          <li><a href="#cli">Compiler CLI</a></li>
+          <li><a href="#troop">troop package manager</a></li>
+          <li><a href="#more-docs">Source docs on GitHub</a></li>
+        </ul>
+      </div>
+    </aside>
+
+    <article class="doc-content">
+      <div class="page-header">
+        <p class="eyebrow">Reference &middot; v1.1.0</p>
+        <h1>Language &amp; Stdlib Reference</h1>
+        <p class="lead">Concise specification of Tamarin syntax, types, attributes, standard library modules, builtins, and CLI tools. Full markdown specs are also maintained in <code>docs/</code>.</p>
+      </div>
+
+      <section id="syntax">
+        <h2>Lexical rules &amp; visibility</h2>
+        <ul>
+          <li><strong>Files:</strong> UTF-8 encoded with <code>.tmn</code> (or <code>.tam</code>) extension. Comments use <code>//</code> and <code>/* ... */</code>. Statements end with <code>;</code>.</li>
+          <li><strong>Contextual keywords:</strong> <code>tag</code>, <code>span</code>, <code>min</code>, and <code>max</code> can be used as ordinary identifiers while preserving <code>reduction(min: x)</code> / <code>reduction(max: x)</code>.</li>
+          <li><strong><code>public</code>:</strong> Exports a symbol to importing modules and dependent packages.</li>
+          <li><strong><code>static</code>:</strong> Gives top-level functions and globals internal translation-unit linkage (<code>internal</code> in LLVM IR). Cannot be combined with <code>@export</code> or <code>extern</code>.</li>
+          <li><strong><code>extern "C"</code> / <code>unsafe extern "C"</code>:</strong> Declares external C symbols. Prefixing with <code>unsafe</code> enforces <code>unsafe { ... }</code> gating at all call sites and function-pointer references.</li>
+          <li><strong><code>@export</code>:</strong> Disables name mangling for C ABI consumers; use <code>--emit-header</code> to emit matching C99 declarations.</li>
+        </ul>
+      </section>
+
+      <section id="types">
+        <h2>Primitive types</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Type</th><th>Width</th><th>Description</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>i8</code>, <code>u8</code>, <code>char</code>, <code>byte</code></td><td>8-bit</td><td>Signed / unsigned byte integers</td></tr>
+              <tr><td><code>i16</code>, <code>u16</code>, <code>short</code></td><td>16-bit</td><td>Signed / unsigned 16-bit integers</td></tr>
+              <tr><td><code>int</code>, <code>i32</code>, <code>u32</code></td><td>32-bit</td><td>Standard 32-bit integers</td></tr>
+              <tr><td><code>i64</code>, <code>u64</code>, <code>long</code></td><td>64-bit</td><td>64-bit integers</td></tr>
+              <tr><td><code>i128</code>, <code>u128</code></td><td>128-bit</td><td>128-bit integer types (limited sema support)</td></tr>
+              <tr><td><code>isize</code>, <code>usize</code>, <code>size_t</code>, <code>ptrdiff_t</code></td><td>64-bit</td><td>Pointer-sized integers</td></tr>
+              <tr><td><code>float</code>, <code>f32</code></td><td>32-bit</td><td>IEEE-754 single precision (<code>1.0f</code>)</td></tr>
+              <tr><td><code>double</code>, <code>f64</code></td><td>64-bit</td><td>IEEE-754 double precision (<code>1.0</code>)</td></tr>
+              <tr><td><code>bool</code></td><td>8-bit (<code>i1</code> IR)</td><td><code>true</code> or <code>false</code></td></tr>
+              <tr><td><code>void</code></td><td>0</td><td>No return value</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p><strong>Type aliases (<code>typedef</code>):</strong> Supported at top level and inside blocks (e.g., <code>typedef u32 Color32;</code>). <strong>Compile-time <code>sizeof</code>:</strong> <code>sizeof(Type)</code> and <code>sizeof(expr)</code> fold to ABI-exact <code>u64</code> constants usable in array dimensions.</p>
+      </section>
+
+      <section id="arrays">
+        <h2>Arrays, slices, references &amp; pointers</h2>
+        <ul>
+          <li><strong>Fixed arrays:</strong> <code>T[N]</code> or <code>T name[N]</code>. Bounds-checked by default with compile-time BCE.</li>
+          <li><strong>Slices / views:</strong> <code>T[]</code> and <code>const T[]</code> fat pointers (<code>{ ptr, i64 len }</code>). Expose <code>.len</code>, <code>.length</code>, <code>.ptr</code>, and <code>len(slice)</code>.</li>
+          <li><strong>Safe references:</strong> <code>T&amp;</code> (exclusive mutable borrow) and <code>const T&amp;</code> (shared immutable borrow).</li>
+          <li><strong>Raw pointers (FFI):</strong> <code>*T</code> and <code>*const T</code>. Safe stack buffers may pass to verified non-escaping libc/runtime shims; arbitrary unknown externals reject escaping safe stack pointers, references, and arrays.</li>
+        </ul>
+      </section>
+
+      <section id="simd">
+        <h2>First-class safe SIMD vectors</h2>
+        <p>Built-in vector types lower directly to LLVM vector instructions with zero <code>unsafe</code> blocks:</p>
+        <ul>
+          <li>Floating-point: <code>float4</code> (<code>&lt;4 x float&gt;</code>), <code>float8</code> (<code>&lt;8 x float&gt;</code>)</li>
+          <li>Integer: <code>int4</code> (<code>&lt;4 x i32&gt;</code>), <code>int8</code> (<code>&lt;8 x i32&gt;</code>), <code>int16</code> (<code>&lt;16 x i32&gt;</code>)</li>
+        </ul>
+        <div class="code-block">
+          <pre><code>float8 a = float8(1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f);
+float8 b = float8(2.0f);
+float8 c = a * b + float8(0.5f);
+float lane0 = c[0];</code></pre>
+        </div>
+      </section>
+
+      <section id="control">
+        <h2>Control flow &amp; <code>defer</code></h2>
+        <ul>
+          <li><strong>Loops:</strong> C-style <code>for</code>, <code>while</code>, and post-test <code>do { ... } while (cond);</code> (where <code>continue</code> jumps to condition evaluation).</li>
+          <li><strong><code>parallel for</code>:</strong> Dispatches across the lock-free <code>ThreadTaskPool</code> with compile-time affine injectivity checking ($f(i) = c_1 i + c_2$, $c_1 \ne 0$). Supports <code>reduction(+ | * | min | max | &amp; | | | ^ : var)</code>.</li>
+          <li><strong>Non-fallthrough <code>switch</code>:</strong> Cases never implicitly fall through. Duplicate constant cases and mismatched types are compile errors. <code>break;</code> exits <code>switch</code>; <code>continue;</code> targets an enclosing loop.</li>
+          <li><strong><code>defer</code>:</strong> <code>defer stmt;</code> and <code>defer { ... }</code> run in strict LIFO order on normal exit, <code>return</code>, <code>break</code>, and <code>continue</code>.</li>
+        </ul>
+      </section>
+
+      <section id="layouts">
+        <h2>Structs, data layouts &amp; C ABI</h2>
+        <ul>
+          <li><strong><code>@layout(scan)</code>:</strong> Automatically lowers arrays of structs into contiguous Structure-of-Arrays (SoA) column buffers for cache efficiency and auto-vectorization.</li>
+          <li><strong><code>@c_layout</code>:</strong> Enforces exact C99 struct field ordering, alignment, and padding (including AArch64 HFA and x86-64 System V / Win64 lowering).</li>
+          <li><strong>Attributes:</strong> <code>@inline</code> / <code>@always_inline</code>, <code>@noinline</code>, <code>@export</code>, <code>@c_layout</code>, <code>@layout(point | scan | grouped)</code>.</li>
+        </ul>
+      </section>
+
+      <section id="enums">
+        <h2>Enums, generics, closures, async &amp; regions</h2>
+        <ul>
+          <li><strong>Tagged enums &amp; <code>match</code>:</strong> Generic algebraic data types (e.g., <code>Result&lt;T, E&gt;</code>) with exhaustive <code>match</code> expressions.</li>
+          <li><strong>Closures:</strong> 16-byte stack fat pointers (<code>{ fn_ptr, ctx_ptr }</code>), borrow-checked against escaping local captures. Cannot inherit an enclosing <code>unsafe</code> scope.</li>
+          <li><strong><code>async</code> / <code>await</code>:</strong> <code>async T fn(...)</code> returns <code>Task&lt;T&gt;</code> scheduled on <code>ThreadTaskPool</code>. Rejected on <code>@export</code> and <code>@c_layout</code> boundaries.</li>
+          <li><strong><code>region</code> arenas:</strong> <code>region Name { ... }</code> creates a page-backed monotonic bump allocator reclaimed in bulk on scope exit.</li>
+        </ul>
+      </section>
+
+      <section id="cfg">
+        <h2>Conditional compilation (<code>@cfg</code>)</h2>
+        <p>Evaluated prior to semantic analysis. Supports <code>target_os</code> (<code>"windows"</code>, <code>"linux"</code>, <code>"macos"</code>, <code>"darwin"</code>), <code>target_arch</code> (<code>"x86_64"</code>, <code>"aarch64"</code>), and boolean combinators <code>all(...)</code>, <code>any(...)</code>, <code>not(...)</code>.</p>
+      </section>
+
+      <section id="builtins">
+        <h2>Built-in intrinsics &amp; <code>unsafe</code></h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Intrinsic / wrapper</th><th>Context</th><th>Behavior</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>__builtin_alloc&lt;T&gt;(n)</code>, <code>realloc</code>, <code>free</code></td><td><span class="badge badge-warn">unsafe</span></td><td>Manual uninitialized heap allocation and free (wrapped by <code>std.mem</code>)</td></tr>
+              <tr><td><code>__builtin_get_unchecked</code> / <code>set_unchecked</code></td><td><span class="badge badge-warn">unsafe</span></td><td>Skips slice bounds check (wrapped by <code>Vec::*_unchecked</code>, <code>String::*_unchecked</code>)</td></tr>
+              <tr><td><code>__builtin_memcpy</code>, <code>memmove</code>, <code>memset</code></td><td><span class="badge badge-ok">safe</span></td><td>Overflow-safe runtime bounds-checked; reject resource-owning types</td></tr>
+              <tr><td><code>popcnt</code>, <code>clz</code>, <code>ctz</code>, <code>bitrev</code>, <code>bswap</code></td><td><span class="badge badge-ok">safe</span></td><td>Hardware bit intrinsics (also via <code>std.bits</code>)</td></tr>
+              <tr><td><code>__builtin_hash(x)</code>, <code>len(slice)</code></td><td><span class="badge badge-ok">safe</span></td><td>Compile-time/inline helpers</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="stdlib">
+        <h2>Standard library (<code>lib/std/</code>)</h2>
+        <div class="filter-bar">
+          <input class="search-input" type="search" placeholder="Filter modules or types (e.g. json, heap, net)..." data-search-target="#stdlib-table tbody tr" aria-label="Filter standard library modules">
+        </div>
+        <div class="table-wrap">
+          <table id="stdlib-table">
+            <thead>
+              <tr><th>Module</th><th>Contents</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>std.collections.vec</code></td><td>Growable contiguous <code>Vec&lt;T&gt;</code> with affine moves, safe <code>init_filled</code> and <code>resize</code></td></tr>
+              <tr><td><code>std.collections.hash_map</code></td><td>Abseil-style Swiss Table <code>HashMap&lt;K, V&gt;</code></td></tr>
+              <tr><td><code>std.collections.hash_set</code></td><td>Swiss Table <code>HashSet&lt;T&gt;</code></td></tr>
+              <tr><td><code>std.collections.deque</code></td><td>Power-of-two ring-buffer <code>Deque&lt;T&gt;</code></td></tr>
+              <tr><td><code>std.collections.binary_heap</code></td><td><code>BinaryHeap&lt;T&gt;</code> (min-heap) and <code>MaxHeap&lt;T&gt;</code> (max-heap)</td></tr>
+              <tr><td><code>std.collections.bit_set</code></td><td>Dense growable 64-bit word <code>BitSet</code> (<code>set</code>, <code>test</code>, <code>count</code>, <code>first_set</code>, bitwise ops)</td></tr>
+              <tr><td><code>std.collections.btree_map</code></td><td>Columnar order-8 <code>BTreeMap&lt;K, V&gt;</code> (<code>lower_bound</code>, <code>min_key</code>, <code>max_key</code>, <code>keys_sorted</code>)</td></tr>
+              <tr><td><code>std.json</code></td><td>Zero-allocation streaming tape-AST JSON parser</td></tr>
+              <tr><td><code>std.fs</code></td><td>Cross-platform <code>is_dir</code>, <code>is_file</code>, <code>metadata_size</code>, <code>read_dir_typed</code>, <code>sync_file</code>, <code>mmap_ro</code></td></tr>
+              <tr><td><code>std.file</code></td><td>Buffered/binary <code>File</code> handle operations</td></tr>
+              <tr><td><code>std.bufio</code></td><td>4,096-byte <code>BufReader</code> and <code>BufWriter</code> wrapping <code>std.file::File</code></td></tr>
+              <tr><td><code>std.net</code></td><td>Cross-platform TCP/UDP sockets, non-blocking mode, <code>poll_read</code> / <code>poll_write</code></td></tr>
+              <tr><td><code>std.path</code></td><td>Cross-platform path joining and inspection</td></tr>
+              <tr><td><code>std.env</code></td><td><code>argc</code>, <code>arg</code>, <code>cwd</code>, <code>set_cwd</code></td></tr>
+              <tr><td><code>std.process</code></td><td>Cross-platform <code>run</code> and stdout <code>capture</code></td></tr>
+              <tr><td><code>std.time</code></td><td>Monotonic nanosecond clock (<code>now_ns</code>, <code>elapsed_ms</code>)</td></tr>
+              <tr><td><code>std.fmt</code></td><td>Lightweight formatting helpers built on <code>std.string</code></td></tr>
+              <tr><td><code>std.string</code></td><td>Growable UTF-8 <code>String</code> and non-owning views</td></tr>
+              <tr><td><code>std.io</code></td><td>Console I/O (<code>print</code>, <code>println</code>, <code>printFloat</code>, <code>print_i64</code>)</td></tr>
+              <tr><td><code>std.sync</code></td><td><code>Atomic&lt;T&gt;</code>, <code>SpinLock</code>, bounded lock-free MPMC <code>Channel&lt;T&gt;</code></td></tr>
+              <tr><td><code>std.bits</code> / <code>math</code> / <code>mem</code> / <code>algorithms</code></td><td>Bit intrinsics, math, memory wrappers, sorting/algorithms</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="cli">
+        <h2>Compiler CLI</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Command</th><th>Purpose</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>tamarin check &lt;file&gt;</code></td><td>Syntax, type, borrow, move, and data-race check without codegen</td></tr>
+              <tr><td><code>tamarin build [-O0..-O3] [-g] [--target &lt;triple&gt;] [--target-cpu &lt;cpu&gt;] [--emit-header[=&lt;path&gt;]] &lt;file&gt;</code></td><td>Compile native binary, shared/static library, or object file</td></tr>
+              <tr><td><code>tamarin run &lt;file&gt;</code></td><td>Compile and run</td></tr>
+              <tr><td><code>tamarin fmt [--check | -w|--write] [--indent &lt;n&gt;] &lt;paths...&gt;</code></td><td>Deterministic, comment-preserving source formatter</td></tr>
+              <tr><td><code>tamarin bindgen &lt;header.h&gt; -o &lt;out.tmn&gt;</code></td><td><code>libclang</code>-powered C header binding generator</td></tr>
+              <tr><td><code>tamarin lsp</code></td><td>Launch LSP 3.17 language server over stdio</td></tr>
+              <tr><td><code>tamarin troop &lt;args&gt;</code></td><td>Alias for the <code>troop</code> package manager</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="troop">
+        <h2><code>troop</code> package manager</h2>
+        <div class="code-block">
+          <div class="code-header">
+            <span>sh</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre><code>troop new &lt;name&gt; --bin|--lib [-t raylib-game|sdl3-app]
+troop add &lt;dep&gt; / troop remove &lt;dep&gt;
+troop check
+troop build [--release]
+troop run [--release] [-- &lt;args&gt;]
+troop test
+troop tree
+troop clean</code></pre>
+        </div>
+        <p>Uses SemVer 2.0.0 resolution, DAG build scheduling, reproducible <code>troop.lock</code> files, and automatic native <code>.dll</code> deployment on Windows.</p>
+      </section>
+
+      <section id="more-docs">
+        <h2>Deep-dive documents in the repository</h2>
+        <ul>
+          <li><a href="https://github.com/ReasonableExcuses/Tamarin/blob/main/docs/language-reference.md">docs/language-reference.md</a></li>
+          <li><a href="https://github.com/ReasonableExcuses/Tamarin/blob/main/docs/memory-and-concurrency.md">docs/memory-and-concurrency.md</a></li>
+          <li><a href="https://github.com/ReasonableExcuses/Tamarin/blob/main/docs/compiler-architecture.md">docs/compiler-architecture.md</a></li>
+          <li><a href="https://github.com/ReasonableExcuses/Tamarin/blob/main/docs/c-abi-interop.md">docs/c-abi-interop.md</a></li>
+          <li><a href="https://github.com/ReasonableExcuses/Tamarin/blob/main/docs/graphics.md">docs/graphics.md</a> (Raylib 5.5, SDL3, <code>SDL_GPU</code>, interactive 2D sandbox)</li>
+          <li><a href="https://github.com/ReasonableExcuses/Tamarin/blob/main/docs/lsp.md">docs/lsp.md</a></li>
+        </ul>
+      </section>
+    </article>
+  </div>
+
+  <footer class="site-footer">
+    <div class="footer-bottom" style="margin-top:0;border-top:0;padding-top:0;">
+      <span><a href="learn.html">&larr; Learn &amp; Migrate</a></span>
+      <span><a href="benchmarks.html">Next: Benchmarks &rarr;</a></span>
+    </div>
+  </footer>
+</body>
+</html>

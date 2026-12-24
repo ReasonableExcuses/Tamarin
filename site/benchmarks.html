@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Benchmarks — Tamarin</title>
+  <meta name="description" content="Reproducible apples-to-apples benchmarks comparing zero-unsafe Tamarin against Clang C++20, safe Rust, and CPython across codecs, physics, CLI search, JSON, TCP KV, and graphics.">
+  <link rel="icon" type="image/svg+xml" href="assets/icon_black.svg" media="(prefers-color-scheme: light)">
+  <link rel="icon" type="image/svg+xml" href="assets/icon_white.svg" media="(prefers-color-scheme: dark)">
+  <link rel="stylesheet" href="styles.css">
+  <script src="site.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="brand" href="index.html">
+        <img class="logo logo-light" src="assets/icon_black.svg" alt="" width="22" height="22">
+        <img class="logo logo-dark" src="assets/icon_white.svg" alt="" width="22" height="22">
+        <span>Tamarin</span>
+        <span class="brand-version">v1.1.0</span>
+      </a>
+      <nav class="site-nav" id="site-nav" aria-label="Primary">
+        <a href="install.html">Install</a>
+        <a href="learn.html">Learn</a>
+        <a href="docs.html">Docs</a>
+        <a href="benchmarks.html" class="active">Benchmarks</a>
+        <a href="safety.html">Safety</a>
+        <a href="releases.html">Releases</a>
+        <a href="https://github.com/ReasonableExcuses/Tamarin">GitHub</a>
+      </nav>
+      <div class="header-actions">
+        <button class="icon-btn" id="theme-toggle" type="button" aria-label="Toggle theme">Dark</button>
+        <button class="icon-btn menu-btn" id="menu-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <div class="container">
+      <div class="page-header">
+        <p class="eyebrow">Performance &middot; Reproducible</p>
+        <h1>Benchmarks</h1>
+        <p class="lead">Apples-to-apples comparisons against Clang C++20, safe Rust, and CPython 3.13. Same algorithms, exact output checksum parity, strict IEEE-754 (no <code>--fast-math</code>), and zero <code>unsafe</code> blocks in Tamarin flagship apps.</p>
+      </div>
+
+      <div class="note">
+        <p><strong>Test machine &amp; methodology:</strong> Windows 11 Pro x64, AMD Ryzen 7 7840HS (8C/16T), 16 GB DDR5. All comparisons compile with <code>-O3 --target-cpu native</code> (Tamarin), <code>-O3 -march=native</code> (Clang C++20), and <code>-C opt-level=3 -C target-cpu=native</code> (Rust). Medians are reported after warmup. Source scripts live in <a href="https://github.com/ReasonableExcuses/Tamarin/tree/main/benchmarks">benchmarks/</a>.</p>
+      </div>
+
+      <div class="filter-bar" data-filter-group=".bench-card" role="group" aria-label="Filter benchmark category">
+        <button class="filter-btn active" type="button" data-filter="all">All</button>
+        <button class="filter-btn" type="button" data-filter="codecs">Codecs</button>
+        <button class="filter-btn" type="button" data-filter="physics">Physics</button>
+        <button class="filter-btn" type="button" data-filter="cli">CLI &amp; Data</button>
+        <button class="filter-btn" type="button" data-filter="graphics">Graphics</button>
+      </div>
+
+      <section id="png" class="bench-card" data-category="codecs" style="margin-top:28px;">
+        <h2><code>tamarin_png</code> &mdash; PNG + zlib/DEFLATE Codec</h2>
+        <p class="meta">512&times;512 RGBA &times; 5 reps (5.24 MB raw, 39.2&times; compression) &middot; RFC 1950 zlib + RFC 1951 BTYPE 0/1/2 &middot; Parity: <code>bytes=26718 fnv1a=0cbc849715d0bac3</code> &middot; CPython <code>zlib</code> cross-validated &middot; 1,006/1,006 fuzz checks</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Implementation</th><th class="num">Encode</th><th class="num">Decode</th><th class="num">Binary</th><th class="num">Build</th><th class="num">SLOC</th><th><code>unsafe</code></th></tr>
+            </thead>
+            <tbody>
+              <tr class="best"><td><strong>Tamarin</strong></td><td class="num num-best">6.56 ms (762.36 MB/s)</td><td class="num">9.08 ms (550.44 MB/s)</td><td class="num num-best">77.5 KB</td><td class="num">1,652 ms</td><td class="num">949</td><td>0 (safe)</td></tr>
+              <tr><td>Clang C++20</td><td class="num">7.27 ms (688.05 MB/s)</td><td class="num">8.41 ms (594.21 MB/s)</td><td class="num">171.0 KB</td><td class="num">1,822 ms</td><td class="num">400</td><td>manual</td></tr>
+              <tr><td>Safe Rust</td><td class="num">7.49 ms (667.52 MB/s)</td><td class="num">16.99 ms (294.29 MB/s)</td><td class="num">183.5 KB</td><td class="num">1,095 ms</td><td class="num">428</td><td>0</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="code-block">
+          <div class="code-header"><span>Reproduce</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code>python benchmarks/projects/tamarin_png/benchmark.py</code></pre>
+        </div>
+      </section>
+
+      <section id="qoi" class="bench-card" data-category="codecs" style="margin-top:32px;">
+        <h2><code>tamarin_qoi</code> &mdash; QOI Lossless Image Codec</h2>
+        <p class="meta">1024&times;1024 RGBA &times; 10 reps (40 MB raw) &middot; Parity: <code>bytes=2212597 fnv1a=a79b4118563e639b</code> &middot; 1,006/1,006 fuzz checks</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Implementation</th><th class="num">Encode</th><th class="num">Decode</th><th class="num">Binary</th><th class="num">Build</th><th class="num">SLOC</th><th><code>unsafe</code></th></tr>
+            </thead>
+            <tbody>
+              <tr class="best"><td><strong>Tamarin</strong></td><td class="num num-best">40.00 ms (1,000.10 MB/s)</td><td class="num">39.01 ms (1,025.25 MB/s)</td><td class="num num-best">49.0 KB</td><td class="num">835 ms</td><td class="num">340</td><td>0 (safe)</td></tr>
+              <tr><td>Clang C++20</td><td class="num">44.14 ms (906.25 MB/s)</td><td class="num">39.90 ms (1,002.59 MB/s)</td><td class="num">148.5 KB</td><td class="num">1,312 ms</td><td class="num">164</td><td>manual</td></tr>
+              <tr><td>Safe Rust</td><td class="num">49.61 ms (806.34 MB/s)</td><td class="num">36.07 ms (1,109.04 MB/s)</td><td class="num">160.5 KB</td><td class="num">781 ms</td><td class="num">192</td><td>0</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="code-block">
+          <div class="code-header"><span>Reproduce</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code>python benchmarks/projects/tamarin_qoi/benchmark.py</code></pre>
+        </div>
+      </section>
+
+      <section id="box2d" class="bench-card" data-category="physics" style="margin-top:32px;">
+        <h2><code>tamarin_box2d</code> &mdash; Rigid-Body Physics Engine (Box2D-lite)</h2>
+        <p class="meta">16 &times; 10-row pyramids = 896 rigid bodies &times; 180 steps &middot; Exact contact parity: <code>403,648</code> contacts &middot; OBB SAT + Sutherland-Hodgman clipping + warm-started Sequential Impulse solver</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Implementation</th><th class="num">Single-Threaded</th><th class="num">Parallel (16 islands)</th><th class="num">Binary</th><th class="num">Build</th><th><code>unsafe</code></th></tr>
+            </thead>
+            <tbody>
+              <tr class="best"><td><strong>Tamarin</strong></td><td class="num">143.98 ms</td><td class="num num-best">22.22 ms</td><td class="num num-best">77.0 KB</td><td class="num">893 ms</td><td>0 (safe)</td></tr>
+              <tr><td>Clang C++20 (tuned)</td><td class="num">141.91 ms</td><td class="num">23.52 ms</td><td class="num">195.5 KB</td><td class="num">1,595 ms</td><td>manual</td></tr>
+              <tr><td>Safe Rust (tuned)</td><td class="num">146.53 ms</td><td class="num">34.63 ms</td><td class="num">213.5 KB</td><td class="num">799 ms</td><td>0</td></tr>
+              <tr><td>Upstream <code>erincatto/box2d-lite</code></td><td class="num">239.30 ms</td><td class="num">&mdash; (1T only)</td><td class="num">196.0 KB</td><td class="num">2,380 ms</td><td>manual</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="code-block">
+          <div class="code-header"><span>Reproduce</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code>python benchmarks/projects/tamarin_box2d/benchmark.py</code></pre>
+        </div>
+      </section>
+
+      <section id="ecs" class="bench-card" data-category="physics" style="margin-top:32px;">
+        <h2><code>tamarin_ecs_physics</code> &mdash; SIMD + Parallel ECS</h2>
+        <p class="meta">32,768 bodies &times; 2,000 steps (65.5M body-steps) &middot; C++20 and Rust use pre-warmed persistent barrier thread pools</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Implementation</th><th class="num">Elapsed</th><th class="num">Throughput</th><th class="num">Binary</th><th class="num">Build</th><th class="num">SLOC</th><th><code>unsafe</code></th></tr>
+            </thead>
+            <tbody>
+              <tr class="best"><td><strong>Tamarin (<code>float8</code> + <code>parallel for</code>)</strong></td><td class="num num-best">6.31 ms</td><td class="num num-best">10,392.50 M/s</td><td class="num num-best">46.5 KB</td><td class="num num-best">339 ms</td><td class="num">79</td><td>0 (safe)</td></tr>
+              <tr><td>Safe Rust (<code>Barrier</code> pool)</td><td class="num">14.44 ms</td><td class="num">4,537.06 M/s</td><td class="num">196.0 KB</td><td class="num">421 ms</td><td class="num">106</td><td>0</td></tr>
+              <tr><td>Clang C++20 (<code>std::barrier</code> pool)</td><td class="num">17.44 ms</td><td class="num">3,757.20 M/s</td><td class="num">176.5 KB</td><td class="num">938 ms</td><td class="num">85</td><td>manual</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="meta">Also see the interactive <a href="https://github.com/ReasonableExcuses/Tamarin/tree/main/examples/physics_sandbox">2D Physics Sandbox</a> (Raylib 5.5, up to 8,192 bodies in a single 676 KB SoA arena, deterministic across 1&ndash;16 threads, 0.431 ms/frame solve at 8K/16T).</p>
+      </section>
+
+      <section id="grep" class="bench-card" data-category="cli" style="margin-top:32px;">
+        <h2><code>tamarin_grep</code> &mdash; Recursive Literal Search</h2>
+        <p class="meta">Boyer-Moore-Horspool literal matcher with cached <code>read_dir_typed</code> metadata, branchless <code>-i</code> table, and order-independent parity</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Implementation</th><th class="num"><code>src</code> (<code>isReference</code>)</th><th class="num"><code>src</code> (<code>-i provenance</code>)</th><th class="num">531-file repo</th><th class="num">Binary</th><th class="num">Build</th><th><code>unsafe</code></th></tr>
+            </thead>
+            <tbody>
+              <tr class="best"><td><strong>Tamarin</strong></td><td class="num num-best">46.43 ms (380.9 MB/s)</td><td class="num">23.92 ms (369.7 MB/s)</td><td class="num num-best">398.35 ms (109.7 MB/s)</td><td class="num num-best">82.5 KB</td><td class="num">1,405 ms</td><td>0 (safe)</td></tr>
+              <tr><td>Clang C++20</td><td class="num">47.35 ms (373.5 MB/s)</td><td class="num">23.76 ms (372.2 MB/s)</td><td class="num">409.14 ms (106.8 MB/s)</td><td class="num">316.0 KB</td><td class="num">2,321 ms</td><td>manual</td></tr>
+              <tr><td>Safe Rust</td><td class="num">58.01 ms (304.8 MB/s)</td><td class="num">30.21 ms (292.7 MB/s)</td><td class="num">521.51 ms (83.8 MB/s)</td><td class="num">196.0 KB</td><td class="num">818 ms</td><td>0</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="code-block">
+          <div class="code-header"><span>Reproduce</span><button class="copy-btn" type="button">Copy</button></div>
+          <pre><code>python benchmarks/projects/tamarin_grep/benchmark.py</code></pre>
+        </div>
+      </section>
+
+      <section id="data" class="bench-card" data-category="cli" style="margin-top:32px;">
+        <h2><code>tamarinjq</code> &amp; <code>tamarin_kv</code> vs CPython 3.13</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Workload</th><th class="num">Tamarin</th><th class="num">CPython 3.13.5</th><th class="num">Speedup</th><th class="num">Binary</th><th>Checksum</th></tr>
+            </thead>
+            <tbody>
+              <tr class="best"><td><code>tamarinjq</code> (500-record JSON &times; 200)</td><td class="num num-best">11.26 ms (478.84 MB/s)</td><td class="num">46.36 ms (116.31 MB/s)</td><td class="num num-best">4.12&times;</td><td class="num">67.5 KB</td><td><code>24503800</code></td></tr>
+              <tr class="best"><td><code>tamarin_kv</code> (15,000 TCP loopback cmds)</td><td class="num num-best">225.27 ms (66,588 ops/s)</td><td class="num">252.20 ms (59,476 ops/s)</td><td class="num">1.12&times;</td><td class="num">240.0 KB</td><td><code>24657500</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="graphics" class="bench-card" data-category="graphics" style="margin-top:32px;">
+        <h2>Graphics: CPU Raytracer (SDL3) &amp; GUI Calculator (Raylib 5.5)</h2>
+        <p class="meta"><code>raytracer_sdl3</code>: 1280&times;720, 16 SPP, max bounce depth 8, 124 spheres, bit-exact checksum <code>0x2BA9B398A1D21CEF</code></p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Implementation</th><th class="num">Frame Time</th><th class="num">Throughput</th><th class="num">Binary</th><th class="num">Build</th><th><code>unsafe</code></th></tr>
+            </thead>
+            <tbody>
+              <tr class="best"><td><strong>Tamarin (SIMD 8-wide)</strong></td><td class="num num-best">231.01 ms</td><td class="num num-best">63.83 Mrays/s</td><td class="num num-best">96.5 KB</td><td class="num num-best">1.13 s</td><td>0</td></tr>
+              <tr><td>Rust (SIMD 8-wide)</td><td class="num">244.61 ms</td><td class="num">60.28 Mrays/s</td><td class="num">276.5 KB</td><td class="num">4.67 s</td><td>3</td></tr>
+              <tr><td>Clang C++20 (SIMD 8-wide)</td><td class="num">247.52 ms</td><td class="num">59.57 Mrays/s</td><td class="num">209.5 KB</td><td class="num">1.49 s</td><td>manual</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="meta"><code>gui_test</code> (Raylib 5.5 Calculator, 360&times;560, 300 frames at 50 FPS): Tamarin <strong>502.5 KB</strong> / <strong>0.73 s</strong> build / <strong>92.59 MB</strong> RSS vs C++20 489.0 KB / 0.28 s and Rust 641.5 KB / 1.03 s.</p>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-bottom" style="margin-top:0;border-top:0;padding-top:0;">
+      <span><a href="docs.html">&larr; Language Reference</a></span>
+      <span><a href="safety.html">Next: Safety &amp; Verification &rarr;</a></span>
+    </div>
+  </footer>
+</body>
+</html>

@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Install &amp; Setup — Tamarin</title>
+  <meta name="description" content="Install Tamarin v1.1.0 on Windows, Linux, or macOS arm64, build from source, and configure tamarin-lsp in your editor.">
+  <link rel="icon" type="image/svg+xml" href="assets/icon_black.svg" media="(prefers-color-scheme: light)">
+  <link rel="icon" type="image/svg+xml" href="assets/icon_white.svg" media="(prefers-color-scheme: dark)">
+  <link rel="stylesheet" href="styles.css">
+  <script src="site.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="brand" href="index.html">
+        <img class="logo logo-light" src="assets/icon_black.svg" alt="" width="22" height="22">
+        <img class="logo logo-dark" src="assets/icon_white.svg" alt="" width="22" height="22">
+        <span>Tamarin</span>
+        <span class="brand-version">v1.1.0</span>
+      </a>
+      <nav class="site-nav" id="site-nav" aria-label="Primary">
+        <a href="install.html" class="active">Install</a>
+        <a href="learn.html">Learn</a>
+        <a href="docs.html">Docs</a>
+        <a href="benchmarks.html">Benchmarks</a>
+        <a href="safety.html">Safety</a>
+        <a href="releases.html">Releases</a>
+        <a href="https://github.com/ReasonableExcuses/Tamarin">GitHub</a>
+      </nav>
+      <div class="header-actions">
+        <button class="icon-btn" id="theme-toggle" type="button" aria-label="Toggle theme">Dark</button>
+        <button class="icon-btn menu-btn" id="menu-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="doc-layout">
+    <aside class="doc-sidebar" aria-label="On this page">
+      <div class="sidebar-group">
+        <p class="sidebar-title">Installation</p>
+        <ul class="sidebar-links">
+          <li><a href="#prerequisites">Prerequisites</a></li>
+          <li><a href="#prebuilt">Prebuilt releases</a></li>
+          <li><a href="#source">Build from source</a></li>
+          <li><a href="#verify">Verify install</a></li>
+          <li><a href="#platforms">Platform matrix</a></li>
+        </ul>
+      </div>
+      <div class="sidebar-group">
+        <p class="sidebar-title">Editor Setup</p>
+        <ul class="sidebar-links">
+          <li><a href="#editors">tamarin-lsp overview</a></li>
+          <li><a href="#vscode">VS Code</a></li>
+          <li><a href="#neovim">Neovim</a></li>
+          <li><a href="#helix">Helix</a></li>
+          <li><a href="#sublime">Sublime Text</a></li>
+        </ul>
+      </div>
+    </aside>
+
+    <article class="doc-content">
+      <div class="page-header">
+        <p class="eyebrow">Setup</p>
+        <h1>Install &amp; Setup</h1>
+        <p class="lead">Install Tamarin v1.1.0 prebuilt binaries, build from source with CMake, and wire up <code>tamarin-lsp</code> and <code>tamarin fmt</code>.</p>
+      </div>
+
+      <section id="prerequisites">
+        <h2>Prerequisites</h2>
+        <ul>
+          <li><strong>Clang / LLVM:</strong> Tamarin lowers TIR to LLVM IR and invokes <code>clang</code> on <code>PATH</code> for backend optimization and linking. LLVM 19+ is recommended.</li>
+          <li><strong>Windows:</strong> Visual Studio Build Tools or MSVC linker (used by <code>clang</code> when targeting <code>x86_64-pc-windows-msvc</code>).</li>
+          <li><strong>Optional (<code>tamarin-bindgen</code>):</strong> <code>libclang</code> headers and library if building from source with C header binding generation.</li>
+        </ul>
+      </section>
+
+      <section id="prebuilt">
+        <h2>Prebuilt releases</h2>
+        <p>Prebuilt archives for Linux x86_64, macOS arm64, and Windows x86_64 are published on <a href="https://github.com/ReasonableExcuses/Tamarin/releases/tag/v1.1.0">GitHub Releases</a> with SHA-256 checksums. Each archive includes <code>tamarin</code>, <code>troop</code>, <code>tamarin-lsp</code>, <code>tamarin-bindgen</code>, and <code>lib/</code>.</p>
+
+        <h3>Linux x86_64 / macOS arm64</h3>
+        <div class="code-block">
+          <div class="code-header">
+            <span>sh</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre><code>curl -fsSL https://raw.githubusercontent.com/ReasonableExcuses/Tamarin/main/scripts/install.sh | sh
+export PATH="$HOME/.tamarin/bin:$PATH"</code></pre>
+        </div>
+
+        <h3>Windows (PowerShell)</h3>
+        <div class="code-block">
+          <div class="code-header">
+            <span>powershell</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre><code>irm https://raw.githubusercontent.com/ReasonableExcuses/Tamarin/main/scripts/install.ps1 | iex</code></pre>
+        </div>
+      </section>
+
+      <section id="source">
+        <h2>Build from source</h2>
+        <p>Requires CMake 3.20+ and a C++23 compiler (MSVC 19.38+, Clang 17+, or GCC 13+).</p>
+        <div class="code-block">
+          <div class="code-header">
+            <span>sh</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre><code>git clone https://github.com/ReasonableExcuses/Tamarin.git
+cd Tamarin
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release --parallel</code></pre>
+        </div>
+        <p>Run the verification suite (requires Python 3):</p>
+        <div class="code-block">
+          <div class="code-header">
+            <span>sh</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre><code>python tests/run_all.py</code></pre>
+        </div>
+      </section>
+
+      <section id="verify">
+        <h2>Verify install</h2>
+        <div class="code-block">
+          <div class="code-header">
+            <span>sh</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre><code>tamarin --version
+troop --version
+
+troop new hello --bin
+cd hello
+troop run --release</code></pre>
+        </div>
+        <p>Both <code>tamarin --version</code> and <code>troop --version</code> should report <code>1.1.0</code>.</p>
+      </section>
+
+      <section id="platforms">
+        <h2>Platform support matrix</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Target</th>
+                <th>Triple</th>
+                <th>Status</th>
+                <th>Verification</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Windows x86_64</td>
+                <td><code>x86_64-pc-windows-msvc</code></td>
+                <td><span class="badge badge-ok">Tier 1</span></td>
+                <td>CI + Release archives</td>
+              </tr>
+              <tr>
+                <td>Linux x86_64</td>
+                <td><code>x86_64-unknown-linux-gnu</code></td>
+                <td><span class="badge badge-ok">Tier 1</span></td>
+                <td>CI + ASan/UBSan/TSan + Release archives</td>
+              </tr>
+              <tr>
+                <td>macOS arm64 (Apple Silicon)</td>
+                <td><code>aarch64-apple-darwin</code></td>
+                <td><span class="badge badge-ok">Tier 1</span></td>
+                <td>CI + Release archives</td>
+              </tr>
+              <tr>
+                <td>Linux / Windows arm64</td>
+                <td><code>aarch64-*-*</code></td>
+                <td><span class="badge badge-warn">Deferred</span></td>
+                <td>AArch64 LLVM lowering exists; packaging not yet CI-tested</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="editors">
+        <h2>Editor setup (<code>tamarin-lsp</code>)</h2>
+        <p><code>tamarin-lsp</code> implements LSP 3.17 directly on top of <code>tamarin_lib</code>, providing live diagnostics, hover tooltips, go-to-definition, find references, document symbols, completion (including struct dot-completion), and signature help. Pair with <code>tamarin fmt -w</code> for deterministic 4-space formatting.</p>
+
+        <h3 id="vscode">Visual Studio Code</h3>
+        <div class="code-block">
+          <div class="code-header">
+            <span>sh</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre><code>cd editors/vscode
+npm install
+npx @vscode/vsce package
+code --install-extension tamarin-vscode-1.1.0.vsix</code></pre>
+        </div>
+        <p>Custom binary path in <code>settings.json</code>:</p>
+        <div class="code-block">
+          <div class="code-header">
+            <span>json</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre><code>{
+  "tamarin.lsp.path": "/usr/local/bin/tamarin-lsp"
+}</code></pre>
+        </div>
+
+        <h3 id="neovim">Neovim (<code>nvim-lspconfig</code>)</h3>
+        <div class="code-block">
+          <div class="code-header">
+            <span>lua</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre><code>local lspconfig = require('lspconfig')
+local configs = require('lspconfig.configs')
+
+if not configs.tamarin_lsp then
+  configs.tamarin_lsp = {
+    default_config = {
+      cmd = { 'tamarin-lsp', '--stdio' },
+      filetypes = { 'tamarin' },
+      root_dir = lspconfig.util.root_pattern('troop.toml', '.git'),
+      settings = {},
+    },
+  }
+end
+
+lspconfig.tamarin_lsp.setup({
+  on_attach = function(_, bufnr)
+    local opts = { noremap = true, silent = true, buffer = bufnr }
+    vim.keymap.set('n', 'gd', vim.lsp.buf.definition, opts)
+    vim.keymap.set('n', 'K', vim.lsp.buf.hover, opts)
+    vim.keymap.set('n', 'gr', vim.lsp.buf.references, opts)
+    vim.keymap.set('i', '&lt;C-k&gt;', vim.lsp.buf.signature_help, opts)
+  end
+})
+
+vim.filetype.add({ extension = { tam = 'tamarin', tmn = 'tamarin' } })</code></pre>
+        </div>
+
+        <h3 id="helix">Helix</h3>
+        <div class="code-block">
+          <div class="code-header">
+            <span>toml</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre><code>[[language]]
+name = "tamarin"
+scope = "source.tamarin"
+file-types = ["tam", "tmn"]
+roots = ["troop.toml", ".git"]
+language-servers = ["tamarin-lsp"]
+
+[language-server.tamarin-lsp]
+command = "tamarin-lsp"
+args = ["--stdio"]</code></pre>
+        </div>
+
+        <h3 id="sublime">Sublime Text (<code>LSP</code>)</h3>
+        <div class="code-block">
+          <div class="code-header">
+            <span>json</span>
+            <button class="copy-btn" type="button">Copy</button>
+          </div>
+          <pre><code>{
+  "clients": {
+    "tamarin-lsp": {
+      "enabled": true,
+      "command": ["tamarin-lsp", "--stdio"],
+      "selector": "source.tamarin"
+    }
+  }
+}</code></pre>
+        </div>
+      </section>
+    </article>
+  </div>
+
+  <footer class="site-footer">
+    <div class="footer-bottom" style="margin-top:0;border-top:0;padding-top:0;">
+      <span>Tamarin v1.1.0 &middot; MIT License</span>
+      <span><a href="learn.html">Next: Learn &amp; Migrate &rarr;</a></span>
+    </div>
+  </footer>
+</body>
+</html>
