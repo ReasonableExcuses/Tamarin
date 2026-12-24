@@ -182,11 +182,12 @@ All benchmarks were compiled with maximum optimization flags and executed on ded
 - **Memory**: 16 GB DDR5 RAM
 - **Storage**: NVMe SSD
 - **OS**: Microsoft Windows 11 Pro x64 (Build 22631)
-- **Compilers**: Tamarin v0.18.5 (LLVM 21.1.5 backend), Clang C++20 (LLVM 21.1.5 `-O3 -march=native`), MSVC 19.44 (`/O2 /arch:AVX2`), Rustc 1.84 (`-C opt-level=3 -C target-cpu=native`).
+- **Compilers (historical `v0.18.5` baseline sweep)**: Tamarin v0.18.5 (LLVM backend), Clang C++20 (`-O3 -march=native`), MSVC 19.44 (`/O2 /arch:AVX2`), Rustc 1.84/1.85 (`-C opt-level=3 -C target-cpu=native`). Flagship benchmarks below (`tamarin_png`, `tamarin_qoi`, `tamarin_box2d`, `tamarin_grep`, `tamarin_ecs_physics`) were run on the current `1.x` compiler; see `benchmarks/README.md` for per-suite provenance.
+- **Strict FFI mode**: Pass `--strict-ffi` to `tamarin check` or `tamarin build` to require `unsafe` on all non-allowlisted `extern "C"` calls and function-pointer references (compile-time only, zero runtime overhead).
 
-### Benchmark Results Comparison
+### Benchmark Results Comparison (Historical `v0.18.5` Microbench Baseline)
 
-| Workload | Metric | Tamarin (v0.18.5) | Clang C++20 | MSVC C++20 | Rust (1.84) | Ratio vs C++ (Clang) |
+| Workload | Metric | Tamarin (hist.) | Clang C++20 | MSVC C++20 | Rust (1.84) | Ratio vs C++ (Clang) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **N-Body Orbit Simulation** (10k steps, AVX2) | Execution Time | **41.2 ms** | 41.5 ms | 43.8 ms | 41.9 ms | **0.99x** (Parity) |
 | **SoA Column Scan & Reduction** (10M elements) | Execution Time | **1.84 ms** | 1.85 ms | 2.12 ms | 1.91 ms | **0.99x** (Parity) |
@@ -198,18 +199,18 @@ All benchmarks were compiled with maximum optimization flags and executed on ded
 
 Evaluated on `benchmarks/projects/gui_test/` across a complete, native GUI Calculator (360x560, locked 50 FPS display pacing, 300 active render frames, identical state machine and color theme):
 
-| Metric | Tamarin (v0.18.5) | Clang C++20 | Rust (1.85) | Benchmark Analysis |
+| Metric | Tamarin (hist.) | Clang C++20 | Rust (1.85) | Benchmark Analysis |
 | :--- | :--- | :--- | :--- | :--- |
 | **Frame Pacing (50 FPS target)** | **20.01 ms** | 20.47 ms | 20.22 ms | Smooth locked 50 FPS across all three (sub-ms variance is compositor jitter) |
 | **Total 300-Frame Time** | **6.004 s** | 6.141 s | 6.065 s | Identical display-synchronized completion (~6.0 s) |
 | **Stripped Binary Size** | **502.5 KB** | **489.0 KB** | 641.5 KB | Within **2.7%** of C++; **21.7% smaller** than Rust (no unwinding/format bloat) |
 | **Release Build Time** | **0.73 s** | **0.28 s** | 1.03 s | C++ fastest (single file); Tamarin compiles **29% faster** than `cargo build --release` |
 | **Peak Working Set** | **92.59 MB** | 92.17 MB | 92.23 MB | Identical memory footprint (GPU swapchain context) |
-| **Safety Invariants** | **Safe by Default** (0 `unsafe`) | Unsafe Manual | Unsafe FFI Blocks | Tamarin requires **zero `unsafe` blocks**; Rust requires `unsafe` for every Raylib call |
+| **Safety Invariants** | **No `unsafe` keyword in app** | Unsafe Manual | Unsafe FFI Blocks | Plain `extern "C"` Raylib calls are not gated by `unsafe` by default in `1.x` (use `--strict-ffi` for Rust-equivalent FFI gating) |
 
 ### Multi-Threaded CPU Raytracer Benchmark (SDL3 Streaming Textures)
 
-Evaluated on `benchmarks/projects/raytracer_sdl3/` across a high-throughput, multi-threaded CPU path/ray tracer rendering 1280×720 frames (16 SPP, max bounce depth 8, 124 spheres: ground + 3 hero spheres + 120 procedural spheres on a 15×8 grid) live to an unthrottled **SDL3 streaming texture** (`SDL_LockTexture`, `SDL_PIXELFORMAT_RGBA32`). Symmetrically benchmarked across **Tamarin (v0.18.5+)**, **Clang C++20**, and **Rust (1.84)**:
+Evaluated on `benchmarks/projects/raytracer_sdl3/` across a high-throughput, multi-threaded CPU path/ray tracer rendering 1280×720 frames (16 SPP, max bounce depth 8, 124 spheres: ground + 3 hero spheres + 120 procedural spheres on a 15×8 grid) live to an unthrottled **SDL3 streaming texture** (`SDL_LockTexture`, `SDL_PIXELFORMAT_RGBA32`). Symmetrically benchmarked across **Tamarin (`1.x` historical run)**, **Clang C++20**, and **Rust (1.85)**:
 
 | Language & Configuration | Frame Time (ms) | Throughput (Mrays/s) | Clean Build (s) | Binary Size (KB) | Peak RSS (MB) | Unsafe Blocks | Bit-Exact Checksum |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -339,7 +340,7 @@ The Tamarin test suite validates syntax, type soundness, lifetime verification, 
 - [C ABI Interoperability](docs/c-abi-interop.md): `@c_layout`, `@export`, header generation (`--emit-header`), and `tamarin-bindgen` foreign function bindings.
 - [Graphics & Native Ecosystem](docs/graphics.md): Raylib 5.5, SDL3 platform, modern multi-backend `SDL_GPU`, Troop project templates, and the interactive [2D Physics Sandbox](examples/physics_sandbox/) (up to `8,192` bodies, collision visualization, live thread scaling).
 - [Language Server Protocol (`tamarin-lsp`)](docs/lsp.md): VS Code extension, Neovim, Helix configuration, and real-time editor intelligence.
-- [Technical Roadmap](docs/roadmap.md): Version milestones from v0.16.0 to v1.0.0 GA (and deferred v2.0 self-hosting).
+- [Technical Roadmap](docs/roadmap.md): Version milestones from v0.16.0 through v1.1.x (and deferred v2.0 self-hosting).
 
 ---
 

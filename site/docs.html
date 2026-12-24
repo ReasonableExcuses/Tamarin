@@ -72,7 +72,7 @@
       <section id="syntax">
         <h2>Lexical rules &amp; visibility</h2>
         <ul>
-          <li><strong>Files:</strong> UTF-8 encoded with <code>.tmn</code> (or <code>.tam</code>) extension. Comments use <code>//</code> and <code>/* ... */</code>. Statements end with <code>;</code>.</li>
+          <li><strong>Files:</strong> UTF-8 encoded with canonical <code>.tmn</code> extension (<code>.tam</code> also accepted for legacy files). Comments use <code>//</code> and <code>/* ... */</code>. Statements end with <code>;</code>.</li>
           <li><strong>Contextual keywords:</strong> <code>tag</code>, <code>span</code>, <code>min</code>, and <code>max</code> can be used as ordinary identifiers while preserving <code>reduction(min: x)</code> / <code>reduction(max: x)</code>.</li>
           <li><strong><code>public</code>:</strong> Exports a symbol to importing modules and dependent packages.</li>
           <li><strong><code>static</code>:</strong> Gives top-level functions and globals internal translation-unit linkage (<code>internal</code> in LLVM IR). Cannot be combined with <code>@export</code> or <code>extern</code>.</li>
@@ -153,9 +153,9 @@ float lane0 = c[0];</code></pre>
         <h2>Enums, generics, closures, async &amp; regions</h2>
         <ul>
           <li><strong>Tagged enums &amp; <code>match</code>:</strong> Generic algebraic data types (e.g., <code>Result&lt;T, E&gt;</code>) with exhaustive <code>match</code> expressions.</li>
-          <li><strong>Closures:</strong> 16-byte stack fat pointers (<code>{ fn_ptr, ctx_ptr }</code>), borrow-checked against escaping local captures. Cannot inherit an enclosing <code>unsafe</code> scope.</li>
-          <li><strong><code>async</code> / <code>await</code>:</strong> <code>async T fn(...)</code> returns <code>Task&lt;T&gt;</code> scheduled on <code>ThreadTaskPool</code>. Rejected on <code>@export</code> and <code>@c_layout</code> boundaries.</li>
-          <li><strong><code>region</code> arenas:</strong> <code>region Name { ... }</code> creates a page-backed monotonic bump allocator reclaimed in bulk on scope exit.</li>
+          <li><strong>Closures <span class="badge badge-warn">Experimental</span>:</strong> 16-byte stack fat pointers (<code>{ fn_ptr, ctx_ptr }</code>), borrow-checked against escaping local captures. Cannot inherit an enclosing <code>unsafe</code> scope.</li>
+          <li><strong><code>async</code> / <code>await</code> <span class="badge badge-warn">Experimental</span>:</strong> <code>async T fn(...)</code> returns <code>Task&lt;T&gt;</code> scheduled on <code>ThreadTaskPool</code>. Rejected on <code>@export</code> and <code>@c_layout</code> boundaries.</li>
+          <li><strong><code>region</code> arenas <span class="badge badge-warn">Experimental</span>:</strong> <code>region Name { ... }</code> creates a page-backed monotonic bump allocator reclaimed in bulk on scope exit.</li>
         </ul>
       </section>
 
@@ -204,7 +204,7 @@ float lane0 = c[0];</code></pre>
               <tr><td><code>std.fs</code></td><td>Cross-platform <code>is_dir</code>, <code>is_file</code>, <code>metadata_size</code>, <code>read_dir_typed</code>, <code>sync_file</code>, <code>mmap_ro</code></td></tr>
               <tr><td><code>std.file</code></td><td>Buffered/binary <code>File</code> handle operations</td></tr>
               <tr><td><code>std.bufio</code></td><td>4,096-byte <code>BufReader</code> and <code>BufWriter</code> wrapping <code>std.file::File</code></td></tr>
-              <tr><td><code>std.net</code></td><td>Cross-platform TCP/UDP sockets, non-blocking mode, <code>poll_read</code> / <code>poll_write</code></td></tr>
+              <tr><td><code>std.net</code></td><td><span class="badge badge-warn">Experimental</span> Minimal IPv4 TCP/UDP sockets, non-blocking mode, <code>poll_read</code> / <code>poll_write</code> (no TLS/HTTP/RAII close)</td></tr>
               <tr><td><code>std.path</code></td><td>Cross-platform path joining and inspection</td></tr>
               <tr><td><code>std.env</code></td><td><code>argc</code>, <code>arg</code>, <code>cwd</code>, <code>set_cwd</code></td></tr>
               <tr><td><code>std.process</code></td><td>Cross-platform <code>run</code> and stdout <code>capture</code></td></tr>
@@ -227,7 +227,7 @@ float lane0 = c[0];</code></pre>
               <tr><th>Command</th><th>Purpose</th></tr>
             </thead>
             <tbody>
-              <tr><td><code>tamarin check &lt;file&gt;</code></td><td>Syntax, type, borrow, move, and data-race check without codegen</td></tr>
+              <tr><td><code>tamarin check [--strict-ffi] &lt;file&gt;</code></td><td>Syntax, type, borrow, move, and data-race check without codegen (<code>--strict-ffi</code> gates non-allowlisted <code>extern "C"</code> behind <code>unsafe</code>)</td></tr>
               <tr><td><code>tamarin build [-O0..-O3] [-g] [--target &lt;triple&gt;] [--target-cpu &lt;cpu&gt;] [--emit-header[=&lt;path&gt;]] &lt;file&gt;</code></td><td>Compile native binary, shared/static library, or object file</td></tr>
               <tr><td><code>tamarin run &lt;file&gt;</code></td><td>Compile and run</td></tr>
               <tr><td><code>tamarin fmt [--check | -w|--write] [--indent &lt;n&gt;] &lt;paths...&gt;</code></td><td>Deterministic, comment-preserving source formatter</td></tr>

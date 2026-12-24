@@ -91,14 +91,20 @@ int main() {
         return 1;
     }
 
-    const u8[] path = env::arg(1);
+    u8 pathBuf[512];
+    int n = env::arg(1, pathBuf);
+    if (n &lt;= 0) {
+        println("error: invalid path");
+        return 1;
+    }
+    const char path[] = pathBuf[0..n];
     if (!fs::is_file(path)) {
         println("error: file not found");
         return 1;
     }
 
-    u64 size = fs::metadata_size(path);
-    fmt::println_str_int("bytes: ", (i64)size);
+    long size = fs::metadata_size(path);
+    fmt::println_str_int("bytes: {}", "", size);
     return 0;
 }</code></pre>
         </div>
@@ -139,8 +145,11 @@ tamarin build -g -O0 -I path/to/lib src/main.tmn -o wordstat</code></pre>
             <span>tamarin</span>
             <button class="copy-btn" type="button">Copy</button>
           </div>
-          <pre><code class="language-tamarin">Vec&lt;int&gt; make_scores() {
-    Vec&lt;int&gt; v = Vec&lt;int&gt;::init_filled(4, 0);
+          <pre><code class="language-tamarin">import std.collections.vec;
+
+Vec&lt;int&gt; make_scores() {
+    Vec&lt;int&gt; v;
+    v.init_filled(4, 0);
     v.set(0, 10);
     return move(v);
 }
@@ -167,6 +176,9 @@ int sum_slice(const int xs[]) {
     Ok(int),
     Invalid
 }
+
+void cleanup_first() {}
+void cleanup_second() {}
 
 int run_step(int code) {
     defer cleanup_first();
@@ -215,11 +227,11 @@ void step_all(Body[32768] bodies, float dt) {
       </section>
 
       <section id="async">
-        <h2>6. <code>async</code>/<code>await</code>, closures, and <code>region</code> arenas</h2>
+        <h2>6. <code>async</code>/<code>await</code>, closures, and <code>region</code> arenas <span class="badge badge-warn">Experimental</span></h2>
         <ul>
-          <li><strong>Stack-allocated closures:</strong> 16-byte fat pointers (<code>{ fn_ptr, ctx_ptr }</code>), borrow-checked so captured stack variables cannot escape.</li>
-          <li><strong>Work-stealing coroutines:</strong> <code>async T fn(...)</code> returns a <code>Task&lt;T&gt;</code>; <code>await</code> suspends inside an <code>async</code> function. <code>Task&lt;T&gt;</code> cannot cross <code>@export</code> or <code>@c_layout</code> boundaries.</li>
-          <li><strong><code>region</code> arenas:</strong> Scoped page-backed bump allocators reclaimed in bulk at scope exit, with escape checks preventing arena pointers from outliving the block.</li>
+          <li><strong>Stack-allocated closures (Experimental):</strong> 16-byte fat pointers (<code>{ fn_ptr, ctx_ptr }</code>), borrow-checked so captured stack variables cannot escape.</li>
+          <li><strong>Work-stealing coroutines (Experimental):</strong> <code>async T fn(...)</code> returns a <code>Task&lt;T&gt;</code>; <code>await</code> suspends inside an <code>async</code> function. <code>Task&lt;T&gt;</code> cannot cross <code>@export</code> or <code>@c_layout</code> boundaries.</li>
+          <li><strong><code>region</code> arenas (Experimental):</strong> Scoped page-backed bump allocators reclaimed in bulk at scope exit, with escape checks preventing arena pointers from outliving the block.</li>
         </ul>
       </section>
 

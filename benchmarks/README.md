@@ -1,4 +1,4 @@
-# TAMARIN Benchmark Suite (v0.18.5)
+# TAMARIN Benchmark Suite (v1.1.0)
 
 The TAMARIN benchmark infrastructure provides rigorous, reproducible, and defensible performance comparisons between TAMARIN-generated native code, optimized C and C++ (Clang and MSVC), and safe Rust in release mode.
 
@@ -40,8 +40,8 @@ TAMARIN benchmarks enforce strict schema conformity, bit-exact floating-point va
 
 ## Toolchains Evaluated
 
-- **TAMARIN**: `tamarin.exe` v0.18.5 (`-O0`, `-O1`, `-O2`, `-O3`, `--dynamic`, `--static`) with LLVM backend (`x86_64-pc-windows-msvc`).
-- **Clang C/C++**: LLVM Clang 23.1.5 (`-O2`, `-O3`, `-fopenmp`).
+- **TAMARIN**: `tamarin.exe` `1.x` (`-O0`, `-O1`, `-O2`, `-O3`, `--dynamic`, `--static`) with LLVM backend (`x86_64-pc-windows-msvc`). Older microbenchmark tables below retain historical baseline numbers until re-swept on `v1.1.x`.
+- **Clang C/C++**: Clang (`-O2`, `-O3`, `-march=native`).
 - **MSVC C/C++**: Microsoft Visual C++ 19.44.35211 (VS 2022 Community) (`/O2 /W3 /openmp`).
 - **Rust**: `rustc 1.85` / `cargo` (release profile: `opt-level=3`, non-LTO, `codegen-units=16`; and `release-lto`).
 
@@ -51,7 +51,7 @@ TAMARIN benchmarks enforce strict schema conformity, bit-exact floating-point va
 
 In addition to compute microbenchmarks, the Tamarin benchmark suite evaluates real-world interactive application workloads. The GUI Calculator benchmark evaluates a complete native desktop application implemented in Tamarin, C++, and Rust using Raylib 5.5 (360x560 window, 300 active frames):
 
-| Metric | Tamarin (v0.18.5) | C++ (Clang C++20) | Rust (Edition 2021) | Benchmark Analysis |
+| Metric | Tamarin (hist.) | C++ (Clang C++20) | Rust (Edition 2021) | Benchmark Analysis |
 | :--- | :--- | :--- | :--- | :--- |
 | **Frame Pacing (50 FPS target)** | **20.01 ms** | 20.47 ms | 20.22 ms | Smooth locked 50 FPS across all three (sub-ms variance is compositor jitter) |
 | **Total 300-Frame Time** | **6.004 s** | 6.141 s | 6.065 s | Identical display-synchronized completion (~6.0 s) |
@@ -59,7 +59,7 @@ In addition to compute microbenchmarks, the Tamarin benchmark suite evaluates re
 | **Release Build Time** | **0.73 s** | **0.28 s** | 1.03 s | C++ fastest (single file); Tamarin compiles **29% faster** than `cargo build --release` |
 | **Peak Working Set RAM** | **92.59 MB** | 92.17 MB | 92.23 MB | Virtually identical (within 0.4 MB, dominated by GPU swapchain) |
 | **Source Lines of Code (SLOC)**| 394 lines | 369 lines | 366 lines | Comparable code density across all three implementations |
-| **Safety Invariants** | **Safe by Default** (0 `unsafe`) | Unsafe Manual | Unsafe FFI Blocks | Tamarin requires **zero `unsafe` blocks**; Rust requires `unsafe` for every Raylib call |
+| **Safety Invariants** | **No `unsafe` keyword in app** | Unsafe Manual | Unsafe FFI Blocks | Plain `extern "C"` Raylib calls are not gated by `unsafe` by default in `1.x` (unlike Rust); use `--strict-ffi` for strict FFI gating |
 
 To run the GUI application benchmark:
 ```powershell

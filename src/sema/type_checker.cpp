@@ -195,6 +195,19 @@ static bool returnsOnAllPathsStmt(const ast::Stmt& stmt) {
             }
             return false;
         }
+        case ast::StmtKind::Switch: {
+            auto& sw = static_cast<const ast::SwitchStmt&>(stmt);
+            bool hasDefault = false;
+            for (const auto& c : sw.cases) {
+                if (!c.value) hasDefault = true;
+                bool caseReturns = false;
+                for (const auto& s : c.body) {
+                    if (s && returnsOnAllPathsStmt(*s)) { caseReturns = true; break; }
+                }
+                if (!caseReturns) return false;
+            }
+            return hasDefault;
+        }
         default:
             return false;
     }
@@ -7500,6 +7513,19 @@ static bool stmtAlwaysReturns(const ast::Stmt* stmt) {
                 if (!stmtAlwaysReturns(c.body.get())) return false;
             }
             return true;
+        }
+        case ast::StmtKind::Switch: {
+            auto& sw = static_cast<const ast::SwitchStmt&>(*stmt);
+            bool hasDefault = false;
+            for (const auto& c : sw.cases) {
+                if (!c.value) hasDefault = true;
+                bool caseReturns = false;
+                for (const auto& s : c.body) {
+                    if (stmtAlwaysReturns(s.get())) { caseReturns = true; break; }
+                }
+                if (!caseReturns) return false;
+            }
+            return hasDefault;
         }
         default:
             return false;

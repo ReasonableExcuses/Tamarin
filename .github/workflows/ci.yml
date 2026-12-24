@@ -119,3 +119,7 @@ jobs:
       - name: Run Cross-Platform Verification Suite
         run: |
           python tests/run_all.py
+
+      - name: Check Website Tamarin Snippets
+        run: |
+          python scripts/check_doc_snippets.py

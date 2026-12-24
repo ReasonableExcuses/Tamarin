@@ -111,18 +111,23 @@ public int handle_packet(int kind) {
         case 2: return 200;
         default: return -1;
     }
-}</code></pre>
+}
+
+void cleanup(u8 buf[]) {}</code></pre>
             </div>
           </div>
           <div class="tab-panel" data-panel="move">
             <div class="code-block">
-              <pre><code class="language-tamarin">enum Result&lt;T, E&gt; {
+              <pre><code class="language-tamarin">import std.collections.vec;
+
+enum Result&lt;T, E&gt; {
     Ok(T),
     Err(E)
 }
 
 Vec&lt;int&gt; make_buffer(int count) {
-    Vec&lt;int&gt; v = Vec&lt;int&gt;::init_filled(count, 0);
+    Vec&lt;int&gt; v;
+    v.init_filled(count, 0);
     return move(v);
 }
 
@@ -283,7 +288,7 @@ int unwrap_or_neg(Result&lt;int, int&gt; res) {
           </a>
           <a class="card card-link" href="releases.html">
             <span class="card-title">Releases &amp; Roadmap</span>
-            <span class="card-desc">Release history from v0.18.5 to v1.1.0, 1.x stability policy, and deferred long-term work.</span>
+            <span class="card-desc">Release history through v1.1.0, 1.x stability policy, and deferred long-term work.</span>
           </a>
         </div>
       </section>

@@ -3992,6 +3992,35 @@ TAMARIN_TEST(Sema, Audit_LayoutAutoDeclsAndControlFlow) {
         "int main() { return (int)strlen(\"ok\"); }\n",
         true, nullptr));
 
+    // Switch + default return exhaustiveness regression tests
+    EXPECT_TRUE(expectSemaOk(
+        "int classify(int k) {\n"
+        "    switch (k) {\n"
+        "        case 1: return 10;\n"
+        "        case 2: return 20;\n"
+        "        default: return -1;\n"
+        "    }\n"
+        "}\n"
+        "int main() { return classify(1); }\n"));
+    EXPECT_TRUE(expectSemaRejects(
+        "int classify(int k) {\n"
+        "    switch (k) {\n"
+        "        case 1: return 10;\n"
+        "        case 2: return 20;\n"
+        "    }\n"
+        "}\n"
+        "int main() { return classify(1); }\n",
+        "control reaches end"));
+    EXPECT_TRUE(expectSemaRejects(
+        "int classify(int k) {\n"
+        "    switch (k) {\n"
+        "        case 1: break;\n"
+        "        default: return -1;\n"
+        "    }\n"
+        "}\n"
+        "int main() { return classify(1); }\n",
+        "control reaches end"));
+
     return true;
 }
 

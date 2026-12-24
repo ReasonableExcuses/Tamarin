@@ -46,6 +46,19 @@ static bool returnsOnAllPaths(const ast::Stmt& stmt) {
             }
             return true;
         }
+        case ast::StmtKind::Switch: {
+            auto& sw = static_cast<const ast::SwitchStmt&>(stmt);
+            bool hasDefault = false;
+            for (const auto& c : sw.cases) {
+                if (!c.value) hasDefault = true;
+                bool caseReturns = false;
+                for (const auto& s : c.body) {
+                    if (s && returnsOnAllPaths(*s)) { caseReturns = true; break; }
+                }
+                if (!caseReturns) return false;
+            }
+            return hasDefault;
+        }
         case ast::StmtKind::Select: {
             auto& sel = static_cast<const ast::SelectStmt&>(stmt);
             if (!sel.hasDefault) return false;

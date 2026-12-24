@@ -65,7 +65,7 @@
       <section id="guarantees">
         <h2>Compile-time checks</h2>
         <ul>
-          <li><strong>Borrow &amp; provenance checking:</strong> Tracks active mutable/shared borrows (<code>ActiveBorrow</code>) and pointer roots (<code>ProvenanceSet</code>) without requiring explicit <code>'a</code> lifetime syntax. Rejects dangling stack returns, aliasing mutable references, and inner-scope pointer escapes.</li>
+          <li><strong>Borrow &amp; provenance checking:</strong> Tracks active mutable/shared borrows (<code>ActiveBorrow</code>) and pointer roots (<code>ProvenanceSet</code>) without requiring explicit <code>'a</code> lifetime syntax. Rejects dangling stack returns, aliasing mutable references, and inner-scope pointer escapes. <em>Note:</em> borrow lifetimes are currently scoped conservatively (block-level, not full CFG NLL; fine-grained NLL is planned for <code>v1.2.0</code>).</li>
           <li><strong>Affine moves &amp; drop flags:</strong> Resource-owning types (<code>Vec&lt;T&gt;</code>, <code>String</code>, <code>HashMap&lt;K, V&gt;</code>, <code>BTreeMap&lt;K, V&gt;</code>, <code>File</code>, etc.) require explicit <code>move(x)</code> to transfer ownership, reject use-after-move, and run deterministic destructors guarded by stack drop flags.</li>
           <li><strong>Definite initialization:</strong> Rejects reading uninitialized scalars, partially initialized arrays, or variables initialized on only one branch or inside a loop that may run zero times.</li>
           <li><strong>Data-race freedom:</strong> <code>parallel for</code> proves write indices are affine-injective ($c_1 i + c_2$, $c_1 \ne 0$) and rejects unsynchronized outer mutations or aliased helper writes.</li>
