@@ -3559,6 +3559,35 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
         }
 
         case ir::Opcode::Store: {
+            bool knownNonNullDst = false;
+            if (currentFn_) {
+                for (const auto& b : currentFn_->blocks) {
+                    for (const auto& bi : b->instructions) {
+                        if (bi.result == inst.op1) {
+                            if (bi.opcode == ir::Opcode::Alloca ||
+                                bi.opcode == ir::Opcode::GetFieldPtr ||
+                                bi.opcode == ir::Opcode::GetArrayElemPtr ||
+                                bi.opcode == ir::Opcode::SoAGetFieldPtr ||
+                                bi.opcode == ir::Opcode::GetVTablePtr) {
+                                knownNonNullDst = true;
+                            }
+                            break;
+                        }
+                    }
+                    if (knownNonNullDst) break;
+                }
+            }
+            if (!knownNonNullDst) {
+                uint32_t chkId = memOpId_++;
+                os << "  %null_store_" << chkId << " = icmp eq ptr %v" << inst.op1 << ", null\n";
+                os << "  br i1 %null_store_" << chkId << ", label %null_sbad_" << chkId
+                   << ", label %null_sok_" << chkId << "\n";
+                os << "null_sbad_" << chkId << ":\n";
+                os << "  call void @__tamarin_null_error()\n";
+                os << "  unreachable\n";
+                os << "null_sok_" << chkId << ":\n";
+                currentBlockEndLabel_ = "null_sok_" + std::to_string(chkId);
+            }
             auto valTy = getValueType(inst.op2);
             if (!valTy) valTy = inst.type;
             auto dstTy = getValueType(inst.op1);
