@@ -14,6 +14,12 @@ namespace {
 
 // Allowlist of libc/runtime functions verified not to retain caller stack pointers,
 // references, or views after returning, exempting them from unknown-extern errors.
+// Note: this contract covers pointer-retention/escape only, NOT semantic hazards:
+//   - snprintf/vsnprintf: caller must ensure cap <= buffer length.
+//   - printf: caller must not pass untrusted dynamic format strings.
+//   - system/popen/_popen: execute shell commands.
+//   - tamarin_fs_mmap_ro: does not protect against concurrent external file truncation.
+//   - sprintf, sscanf, fprintf were intentionally excluded in v1.1.x.
 bool isKnownNoEscapeLibcFn(std::string_view name) {
     static const std::unordered_set<std::string_view> kNoEscapeLibc = {
         "snprintf", "vsnprintf", "printf",
@@ -2041,6 +2047,18 @@ void TypeChecker::recordParallelRead(const ast::Expr* expr) {
                          "' in parallel loop; iterations read and write across iteration boundaries");
         }
     }
+    // Track slice root provenance so overlapping views (e.g. data[0..8] and data[1..9]) conflict.
+    ProvenanceSet rProv = getVarProvenance(arrName);
+    for (const auto& o : rProv.origins) {
+        if (o.isStack() && !o.detail.empty() && o.detail != arrName) {
+            parallelLoopReadArrays_.insert(o.detail);
+            if (parallelLoopWrittenArrays_.count(o.detail)) {
+                diag_.report(expr->loc, Severity::Error,
+                             "data-race safety violation: parallel loop reads slice '" + arrName +
+                             "' aliasing written base storage '" + o.detail + "'");
+            }
+        }
+    }
 }
 
 void TypeChecker::validateMutationAccess(const ast::Expr* targetExpr, const std::string& actionDesc,
@@ -2119,6 +2137,17 @@ void TypeChecker::validateMutationAccess(const ast::Expr* targetExpr, const std:
                         }
                     }
                     parallelLoopWrittenArrays_.insert(rName);
+                    ProvenanceSet wProv = getVarProvenance(rName);
+                    for (const auto& o : wProv.origins) {
+                        if (o.isStack() && !o.detail.empty() && o.detail != rName) {
+                            if (parallelLoopWrittenArrays_.count(o.detail) || parallelLoopReadArrays_.count(o.detail)) {
+                                diag_.report(loc, Severity::Error,
+                                             "data-race safety violation: parallel loop writes slice '" + rName +
+                                             "' aliasing base storage '" + o.detail + "'");
+                            }
+                            parallelLoopWrittenArrays_.insert(o.detail);
+                        }
+                    }
                     if (!isDisjoint) {
                         diag_.report(loc, Severity::Error,
                                      "data-race safety violation: array write index in parallel loop is non-disjoint and may cause concurrent writes to the same element");
@@ -2136,6 +2165,14 @@ void TypeChecker::validateMutationAccess(const ast::Expr* targetExpr, const std:
 void TypeChecker::registerBorrowsInInitializer(const std::string& borrowerBase, const Type* targetTy,
                                                const ast::Expr* initExpr, size_t scopeDepth, SourceLocation loc) {
     if (!initExpr || !targetTy) return;
+    if (initExpr->kind == ExprKind::MethodCall && (targetTy->isArrayView() || targetTy->isReference())) {
+        auto& mc = static_cast<const MethodCallExpr&>(*initExpr);
+        if (mc.object && mc.object->kind == ExprKind::Identifier) {
+            auto recvName = static_cast<const IdentifierExpr&>(*mc.object).name;
+            registerBorrow(borrowerBase, recvName, recvName, /*isMutable=*/false, scopeDepth, loc);
+        }
+        return;
+    }
     if (initExpr->kind == ExprKind::Unary && static_cast<const UnaryExpr&>(*initExpr).op == UnaryOp::AddrOf) {
         auto& un = static_cast<const UnaryExpr&>(*initExpr);
         auto [tStr, rTarget] = std::pair<std::string, std::string>{"", ""};
@@ -4230,6 +4267,13 @@ const Type* TypeChecker::checkUnary(UnaryExpr& expr) {
             return tc_.getReference(pointeeTy, isOpConst, /*isPointer=*/true);
         }
         case UnaryOp::Deref: {
+            if ((expr.operand->kind == ExprKind::Identifier &&
+                 static_cast<const IdentifierExpr&>(*expr.operand).name == "null") ||
+                (expr.operand->kind == ExprKind::IntLiteral &&
+                 static_cast<const IntLiteralExpr&>(*expr.operand).value == 0)) {
+                diag_.report(expr.loc, Severity::Error, "cannot dereference null pointer");
+                return opTy && opTy->elementType ? opTy->elementType : tc_.getI32();
+            }
             if (!opTy->isReference()) {
                 diag_.report(expr.loc, Severity::Error,
                              "cannot dereference non-pointer type '" + opTy->toString() + "'");
@@ -6321,14 +6365,14 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
         }
         bool isRawPointerParam = (i < fnTy->paramTypes.size() && fnTy->paramTypes[i] && fnTy->paramTypes[i]->isPointer());
         bool isStackArray = (argTy && argTy->isArray() && isStackArg);
-        if (isExternal && (isStackArray || (isStackArg && !isRawPointerParam))) {
+        if (isExternal && (isStackArray || (isStackArg && (unsafeScopeDepth_ == 0 || !isRawPointerParam)))) {
             diag_.report(expr.args[i]->loc, Severity::Error,
                          "cannot pass safe stack pointer, reference, or array to unknown external function '" +
                          expr.callee + "' without verified no-escape contract");
             continue;
         }
 
-        if (aProv.hasNonStaticBorrowOrRegion() && !isRawPointerParam) {
+        if (aProv.hasNonStaticBorrowOrRegion() && (unsafeScopeDepth_ == 0 || !isRawPointerParam)) {
             if (!isVerifiedNoEscapeLibc && (isExternal || (summary && summary->isParamUnknown(i)))) {
                 diag_.report(expr.args[i]->loc, Severity::Error,
                              "cannot pass borrowed parameter, reference, or view to unknown external function '" +
@@ -7164,6 +7208,19 @@ const Type* TypeChecker::checkMethodCall(MethodCallExpr& expr) {
 
     if (!m->isConst && !isThreadSafeConcurrentType(baseTy)) {
         validateMutationAccess(expr.object.get(), "call mutating method '" + expr.methodName + "' on", expr.loc);
+        if (expr.object->kind == ExprKind::Identifier) {
+            auto recvName = static_cast<const IdentifierExpr&>(*expr.object).name;
+            for (const auto& frame : activeBorrowsStack_) {
+                for (const auto& b : frame) {
+                    if (b.rootTarget == recvName || b.target == recvName) {
+                        diag_.report(expr.loc, Severity::Error,
+                                     "cannot call mutating method '" + expr.methodName + "' on '" + recvName +
+                                     "' while active borrow '" + b.borrower + "' borrows it");
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     if (!m->isConst && !activeLambdaStack_.empty() && expr.object->kind == ExprKind::Identifier) {

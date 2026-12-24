@@ -818,6 +818,7 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "@__tamarin_str_bounds_err = private unnamed_addr constant [44 x i8] c\"TAMARIN runtime error: index out of bounds\\0A\\00\"\n";
     os << "@__tamarin_str_div_err = private unnamed_addr constant [48 x i8] c\"TAMARIN runtime error: arithmetic divide error\\0A\\00\"\n";
     os << "@__tamarin_str_alloc_err = private unnamed_addr constant [42 x i8] c\"TAMARIN runtime error: allocation failed\\0A\\00\"\n";
+    os << "@__tamarin_str_null_err = private unnamed_addr constant [43 x i8] c\"TAMARIN runtime error: null pointer deref\\0A\\00\"\n";
     os << "@__tamarin_str_region_oom = private unnamed_addr constant [45 x i8] c\"TAMARIN runtime error: region out of memory\\0A\\00\"\n";
     os << "@__tamarin_str_region_stats_hdr = private unnamed_addr constant [42 x i8] c\"[TAMARIN MEMORY STATS] Region destroyed:\\0A\\00\"\n";
     os << "@__tamarin_str_region_stats_fmt = private unnamed_addr constant [507 x i8] c\"  Initial hint:      %10llu bytes\\0A  Virtual reserved:  %10llu bytes\\0A  Committed bytes / commit charge: %10llu bytes\\0A  Process working set (resident RAM): %10llu bytes\\0A  Payload handed out: %10llu bytes\\0A  Alignment padding:        %10llu bytes\\0A  Unused committed bytes:   %10llu bytes\\0A  Chunks:            %10llu\\0A  Reservation count:        %10llu\\0A  Commit operation count:   %10llu\\0A  Sidecar capacity:  %10llu bytes\\0A  Sidecar used:      %10llu bytes\\0A  Destructor records:%10llu\\0A  Allocations:       %10llu\\0A\\00\"\n";
@@ -1090,6 +1091,13 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "define private void @__tamarin_alloc_error() cold noreturn nounwind {\n";
     os << "entry:\n";
     os << "  %call = call i32 @__tamarin_raw_write(i32 2, ptr @__tamarin_str_alloc_err, i32 41)\n";
+    os << "  call void @exit(i32 1)\n";
+    os << "  unreachable\n";
+    os << "}\n\n";
+
+    os << "define private void @__tamarin_null_error() cold noreturn nounwind {\n";
+    os << "entry:\n";
+    os << "  %call = call i32 @__tamarin_raw_write(i32 2, ptr @__tamarin_str_null_err, i32 42)\n";
     os << "  call void @exit(i32 1)\n";
     os << "  unreachable\n";
     os << "}\n\n";
@@ -3514,6 +3522,35 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
         }
 
         case ir::Opcode::Load: {
+            bool knownNonNull = false;
+            if (currentFn_) {
+                for (const auto& b : currentFn_->blocks) {
+                    for (const auto& bi : b->instructions) {
+                        if (bi.result == inst.op1) {
+                            if (bi.opcode == ir::Opcode::Alloca ||
+                                bi.opcode == ir::Opcode::GetFieldPtr ||
+                                bi.opcode == ir::Opcode::GetArrayElemPtr ||
+                                bi.opcode == ir::Opcode::SoAGetFieldPtr ||
+                                bi.opcode == ir::Opcode::GetVTablePtr) {
+                                knownNonNull = true;
+                            }
+                            break;
+                        }
+                    }
+                    if (knownNonNull) break;
+                }
+            }
+            if (!knownNonNull) {
+                uint32_t chkId = memOpId_++;
+                os << "  %null_deref_" << chkId << " = icmp eq ptr %v" << inst.op1 << ", null\n";
+                os << "  br i1 %null_deref_" << chkId << ", label %null_bad_" << chkId
+                   << ", label %null_ok_" << chkId << "\n";
+                os << "null_bad_" << chkId << ":\n";
+                os << "  call void @__tamarin_null_error()\n";
+                os << "  unreachable\n";
+                os << "null_ok_" << chkId << ":\n";
+                currentBlockEndLabel_ = "null_ok_" + std::to_string(chkId);
+            }
             auto loadedTy = inst.type ? llvmType(inst.type) : "i32";
             size_t align = computeSafeAccessAlign(inst.type, inst.op1);
             os << "  %v" << inst.result << " = load " << loadedTy

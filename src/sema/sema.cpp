@@ -937,6 +937,12 @@ void Sema::checkFunctionBodies(ast::Program& prog) {
                 auto& p = fn.params[i];
                 auto paramTy = fnSym.type->paramTypes[i];
 
+                if (fn.isAsync && paramTy && (paramTy->isReference() || paramTy->isArrayView())) {
+                    diag_.report(p.loc, Severity::Error,
+                                 "async function '" + fn.name + "' cannot take reference or slice parameter '" +
+                                 p.name + "' (lifetimes across suspension points are not yet verified)");
+                }
+
                 ProvenanceSet pProv;
                 if (paramTy && (paramTy->isReference() || paramTy->isArrayView() || paramTy->canContainBorrow())) {
                     pProv = ProvenanceSet(ProvenanceKind::ParameterBorrow, i, p.name);

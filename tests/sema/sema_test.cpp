@@ -4021,6 +4021,37 @@ TAMARIN_TEST(Sema, Audit_LayoutAutoDeclsAndControlFlow) {
         "int main() { return classify(1); }\n",
         "control reaches end"));
 
+    // v1.1.1 Phase 2 soundness regressions
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    return *((int*)null);\n"
+        "}\n",
+        "cannot"));
+    EXPECT_TRUE(expectSemaRejects(
+        "extern \"C\" void sneak(*int p);\n"
+        "int main() {\n"
+        "    int x = 42;\n"
+        "    sneak(&x);\n"
+        "    return x;\n"
+        "}\n",
+        "unknown external"));
+    EXPECT_TRUE(expectSemaRejects(
+        "async int bad_ref(int& x) { x = 99; return x; }\n"
+        "int main() { return 0; }\n",
+        "cannot take reference or slice parameter"));
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    int data[16];\n"
+        "    for (int i = 0; i < 16; i++) data[i] = i;\n"
+        "    int a[] = data[0..8];\n"
+        "    int b[] = data[1..9];\n"
+        "    parallel for (int i = 0; i < 8; i++) {\n"
+        "        a[i] = b[i] + 1;\n"
+        "    }\n"
+        "    return a[0];\n"
+        "}\n",
+        "data-race"));
+
     return true;
 }
 
