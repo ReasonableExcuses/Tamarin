@@ -121,9 +121,9 @@
         <h2>Sanitizers &amp; fuzzing</h2>
         <p>Every push to <code>main</code> runs <a href="https://github.com/ReasonableExcuses/Tamarin/actions/workflows/sanitizers.yml">Tamarin Sanitizers</a> on Ubuntu 24.04 alongside the 3-OS build/test matrix:</p>
         <ul>
-          <li><strong>ASan + UBSan:</strong> Full <code>tamarin_tests</code> suite plus a 300-case deterministic compiler fuzz smoke test (<code>scripts/fuzz_smoke.py</code>).</li>
-          <li><strong>TSan:</strong> Runtime concurrency and work-stealing scheduler test suite checking for data races.</li>
-          <li><strong>Codec fuzzing:</strong> Both <code>tamarin_qoi</code> and <code>tamarin_png</code> run 1,006-case malformed-input and pseudorandom fuzz gauntlets cleanly.</li>
+          <li><strong>ASan + UBSan:</strong> Full <code>tamarin_tests</code> suite, a 300-case deterministic compiler fuzz smoke test (<code>scripts/fuzz_smoke.py</code>), and all 4 flagship apps (<code>tamarin_png</code>, <code>tamarin_qoi</code>, <code>tamarin_box2d --parallel</code>, and <code>tamarin_grep</code>) compiled through Clang ASan+UBSan against the instrumented runtime.</li>
+          <li><strong>TSan:</strong> Runtime concurrency and work-stealing scheduler tests plus <code>tamarin_box2d --parallel</code> (16 parallel rigid-body islands) checking for data races.</li>
+          <li><strong>Codec fuzzing:</strong> Both <code>tamarin_qoi</code> and <code>tamarin_png</code> run 1,006-case malformed-input and pseudorandom fuzz gauntlets cleanly under ASan+UBSan.</li>
         </ul>
       </section>
 
