@@ -49,6 +49,7 @@ public struct BitSet {
 
     void release() {
         if (this.numWords > 0) {
+            // SAFETY: numWords > 0 guarantees words is a live owned heap allocation.
             unsafe {
                 __builtin_free(this.words);
                 this.words = __builtin_alloc<u64>(0);
@@ -58,6 +59,7 @@ public struct BitSet {
     }
 
     void clear() {
+        // SAFETY: loop bounds [0, this.numWords) match allocated word count.
         unsafe {
             for (int i = 0; i < this.numWords; ++i) {
                 __builtin_set_unchecked<u64>(this.words, i, 0u64);
@@ -108,6 +110,7 @@ public struct BitSet {
         int wIdx = bit >> 6;
         int bIdx = bit & 63;
         this.ensure_word(wIdx);
+        // SAFETY: ensure_word(wIdx) guarantees 0 <= wIdx < this.numWords.
         unsafe {
             u64 cur = __builtin_get_unchecked<u64>(this.words, wIdx);
             __builtin_set_unchecked<u64>(this.words, wIdx, cur | (1u64 << (u64)bIdx));
@@ -119,6 +122,7 @@ public struct BitSet {
         int wIdx = bit >> 6;
         if (wIdx >= this.numWords) { return; }
         int bIdx = bit & 63;
+        // SAFETY: bit >= 0 and wIdx < this.numWords verified above.
         unsafe {
             u64 cur = __builtin_get_unchecked<u64>(this.words, wIdx);
             __builtin_set_unchecked<u64>(this.words, wIdx, cur & ~(1u64 << (u64)bIdx));
@@ -130,6 +134,7 @@ public struct BitSet {
         int wIdx = bit >> 6;
         int bIdx = bit & 63;
         this.ensure_word(wIdx);
+        // SAFETY: ensure_word(wIdx) guarantees 0 <= wIdx < this.numWords.
         unsafe {
             u64 cur = __builtin_get_unchecked<u64>(this.words, wIdx);
             __builtin_set_unchecked<u64>(this.words, wIdx, cur ^ (1u64 << (u64)bIdx));
@@ -141,6 +146,7 @@ public struct BitSet {
         int wIdx = bit >> 6;
         if (wIdx >= this.numWords) { return false; }
         int bIdx = bit & 63;
+        // SAFETY: bit >= 0 and wIdx < this.numWords verified above.
         unsafe {
             u64 cur = __builtin_get_unchecked<u64>(this.words, wIdx);
             return ((cur >> (u64)bIdx) & 1u64) != 0u64;
@@ -149,6 +155,7 @@ public struct BitSet {
 
     int count() const {
         int total = 0;
+        // SAFETY: loop bounds [0, this.numWords) match allocated word count.
         unsafe {
             for (int i = 0; i < this.numWords; ++i) {
                 total = total + bitset_popcount64(__builtin_get_unchecked<u64>(this.words, i));
@@ -158,6 +165,7 @@ public struct BitSet {
     }
 
     bool is_empty() const {
+        // SAFETY: loop bounds [0, this.numWords) match allocated word count.
         unsafe {
             for (int i = 0; i < this.numWords; ++i) {
                 if (__builtin_get_unchecked<u64>(this.words, i) != 0u64) {
@@ -169,6 +177,7 @@ public struct BitSet {
     }
 
     int first_set() const {
+        // SAFETY: loop bounds [0, this.numWords) match allocated word count.
         unsafe {
             for (int i = 0; i < this.numWords; ++i) {
                 u64 w = __builtin_get_unchecked<u64>(this.words, i);
@@ -184,6 +193,7 @@ public struct BitSet {
         if (other.numWords > this.numWords) {
             this.ensure_word(other.numWords - 1);
         }
+        // SAFETY: ensure_word() above ensures this.numWords >= other.numWords.
         unsafe {
             for (int i = 0; i < other.numWords; ++i) {
                 u64 a = __builtin_get_unchecked<u64>(this.words, i);
@@ -195,6 +205,7 @@ public struct BitSet {
 
     void and_with(const BitSet& other) {
         int limit = this.numWords < other.numWords ? this.numWords : other.numWords;
+        // SAFETY: limit <= min(this.numWords, other.numWords); tail loop stays < this.numWords.
         unsafe {
             for (int i = 0; i < limit; ++i) {
                 u64 a = __builtin_get_unchecked<u64>(this.words, i);
@@ -211,6 +222,7 @@ public struct BitSet {
         if (other.numWords > this.numWords) {
             this.ensure_word(other.numWords - 1);
         }
+        // SAFETY: ensure_word() above ensures this.numWords >= other.numWords.
         unsafe {
             for (int i = 0; i < other.numWords; ++i) {
                 u64 a = __builtin_get_unchecked<u64>(this.words, i);

@@ -43,6 +43,7 @@ public struct HashSet<T> {
 
     void release() {
         if (this.capacity > 0) {
+            // SAFETY: capacity > 0 guarantees both slices are live owned heap allocations.
             unsafe {
                 __builtin_free(this.ctrl);
                 __builtin_free(this.keys);

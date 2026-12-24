@@ -90,7 +90,32 @@ def main() -> int:
             print(f"  {v}")
         return 1
 
-    print(f"[PASS] All {checked} flagship/safe files contain zero unsafe blocks or unchecked built-ins.")
+    # Also enforce that every unsafe block in lib/std/ carries an adjacent // SAFETY: comment.
+    std_dir = REPO_ROOT / "lib" / "std"
+    std_blocks = 0
+    std_violations = []
+    unsafe_block_re = re.compile(r"\bunsafe\s*(?:\{|fn\b|extern\b)")
+    for path in sorted(p for p in std_dir.rglob("*") if p.is_file() and p.suffix in {".tmn", ".tam"}):
+        lines = path.read_text(encoding="utf-8").splitlines()
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        for idx, line in enumerate(lines):
+            if not unsafe_block_re.search(line):
+                continue
+            std_blocks += 1
+            window = "\n".join(lines[max(0, idx - 2):idx + 1])
+            if "SAFETY:" not in window:
+                std_violations.append(f"{rel}:{idx + 1}: unsafe block missing adjacent '// SAFETY:' invariant")
+
+    if std_violations:
+        print("[FAIL] Standard library unsafe blocks missing '// SAFETY:' comments:")
+        for v in std_violations:
+            print(f"  {v}")
+        return 1
+
+    print(
+        f"[PASS] All {checked} flagship/safe files contain zero unsafe blocks or unchecked built-ins; "
+        f"all {std_blocks} lib/std unsafe blocks document '// SAFETY:' invariants."
+    )
     return 0
 
 

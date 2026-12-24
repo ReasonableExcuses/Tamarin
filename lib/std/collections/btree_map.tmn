@@ -45,6 +45,7 @@ public struct BTreeMap<K, V> {
 
     void release() {
         if (this.nodeCap > 0) {
+            // SAFETY: nodeCap > 0 guarantees all five columnar arrays are live owned allocations.
             unsafe {
                 __builtin_free(this.keys);
                 __builtin_free(this.vals);
@@ -80,6 +81,7 @@ public struct BTreeMap<K, V> {
         this.nodeCount = 1;
         this.root = 0;
         this.length = 0;
+        // SAFETY: nodeCap > 0 guarantees root node 0 exists across all metadata arrays.
         unsafe {
             __builtin_set_unchecked<int>(this.keyCount, 0, 0);
             __builtin_set_unchecked<int>(this.isLeaf, 0, 1);
@@ -138,6 +140,7 @@ public struct BTreeMap<K, V> {
         }
         int id = this.nodeCount;
         this.nodeCount = this.nodeCount + 1;
+        // SAFETY: caller ensured old nodeCount < nodeCap, so id is in [0, nodeCap).
         unsafe {
             __builtin_set_unchecked<int>(this.keyCount, id, 0);
             __builtin_set_unchecked<int>(this.isLeaf, id, leaf);
@@ -153,6 +156,7 @@ public struct BTreeMap<K, V> {
         if (this.length <= 0 || this.root < 0) {
             return false;
         }
+        // SAFETY: tree invariants keep all node IDs in [0, nodeCount) and key/child indices in node bounds.
         unsafe {
             int cur = this.root;
             while (cur >= 0) {
@@ -189,6 +193,7 @@ public struct BTreeMap<K, V> {
         if (this.length <= 0 || this.root < 0) {
             return false;
         }
+        // SAFETY: tree invariants keep all node IDs in [0, nodeCount) and key/child indices in node bounds.
         unsafe {
             int cur = this.root;
             while (cur >= 0) {
@@ -223,6 +228,7 @@ public struct BTreeMap<K, V> {
     // Split full child y (15 keys) at parent[idx] into y (7 keys) and z (7 keys),
     // promoting median key y[7] up into parent.
     void split_child(int parent, int idx) {
+        // SAFETY: caller guarantees parent is in [0, nodeCount), idx in [0, 15], and child y is full.
         unsafe {
             int y = __builtin_get_unchecked<int>(this.children, parent * 16 + idx);
             int yLeaf = __builtin_get_unchecked<int>(this.isLeaf, y);
@@ -271,6 +277,7 @@ public struct BTreeMap<K, V> {
         if (this.nodeCap <= 0) {
             this.init();
         }
+        // SAFETY: tree invariants keep root and traversed nodes in [0, nodeCount) with capacity pre-grown.
         unsafe {
             // Check if root is full (15 keys) -> grow tree height by 1.
             if (__builtin_get_unchecked<int>(this.keyCount, this.root) == 15) {
@@ -336,6 +343,7 @@ public struct BTreeMap<K, V> {
         if (this.length <= 0 || this.root < 0) {
             return false;
         }
+        // SAFETY: non-empty tree has valid root and leftmost child indices in [0, nodeCount).
         unsafe {
             int cur = this.root;
             while (__builtin_get_unchecked<int>(this.isLeaf, cur) == 0) {
@@ -353,6 +361,7 @@ public struct BTreeMap<K, V> {
         if (this.length <= 0 || this.root < 0) {
             return false;
         }
+        // SAFETY: non-empty tree has valid root and rightmost child indices in [0, nodeCount).
         unsafe {
             int cur = this.root;
             while (__builtin_get_unchecked<int>(this.isLeaf, cur) == 0) {
@@ -373,6 +382,7 @@ public struct BTreeMap<K, V> {
         if (this.length <= 0 || this.root < 0) {
             return false;
         }
+        // SAFETY: tree invariants keep all node IDs in [0, nodeCount) and key/child indices in node bounds.
         unsafe {
             bool found = false;
             int cur = this.root;
@@ -424,6 +434,7 @@ public struct BTreeMap<K, V> {
         stackIdx[sp] = 0;
         sp = sp + 1;
 
+        // SAFETY: DFS stack only pushes valid node IDs in [0, nodeCount); out buffers guarded by written < outCap.
         unsafe {
             while (sp > 0 && written < outCap) {
                 int top = sp - 1;

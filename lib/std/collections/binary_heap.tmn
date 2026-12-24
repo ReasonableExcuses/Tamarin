@@ -19,6 +19,7 @@ public struct BinaryHeap<T> {
             cap = cap * 2;
         }
         if (cap < 8) { cap = 8; }
+        // SAFETY: cap is a power of two in [8, 2^30]; codegen traps on overflow or OOM.
         unsafe { this.buffer = __builtin_alloc<T>(cap); }
         this.length = 0;
         this.capacity = cap;
@@ -30,6 +31,7 @@ public struct BinaryHeap<T> {
 
     void release() {
         if (this.capacity > 0) {
+            // SAFETY: capacity > 0 guarantees buffer is a live owned heap allocation.
             unsafe {
                 __builtin_free(this.buffer);
                 this.buffer = __builtin_alloc<T>(0);
@@ -92,6 +94,7 @@ public struct BinaryHeap<T> {
         }
         int i = this.length;
         this.length = this.length + 1;
+        // SAFETY: grow() ensured old length < capacity, so i and all parent indices are in [0, capacity).
         unsafe {
             while (i > 0) {
                 int parent = (i - 1) / 2;
@@ -110,6 +113,7 @@ public struct BinaryHeap<T> {
         if (this.length <= 0) {
             return this.buffer[-1];
         }
+        // SAFETY: guard guarantees length > 0 <= capacity.
         unsafe { return __builtin_get_unchecked<T>(this.buffer, 0); }
     }
 
@@ -117,6 +121,7 @@ public struct BinaryHeap<T> {
         if (this.length <= 0) {
             return false;
         }
+        // SAFETY: guard guarantees length > 0 <= capacity.
         unsafe { outVal = __builtin_get_unchecked<T>(this.buffer, 0); }
         return true;
     }
@@ -126,6 +131,7 @@ public struct BinaryHeap<T> {
         if (this.length <= 0) {
             return this.buffer[-1];
         }
+        // SAFETY: guard guarantees length > 0 <= capacity; all sift-down indices stay < this.length.
         unsafe {
             T top = __builtin_get_unchecked<T>(this.buffer, 0);
             this.length = this.length - 1;
@@ -186,6 +192,7 @@ public struct MaxHeap<T> {
             cap = cap * 2;
         }
         if (cap < 8) { cap = 8; }
+        // SAFETY: cap is a power of two in [8, 2^30]; codegen traps on overflow or OOM.
         unsafe { this.buffer = __builtin_alloc<T>(cap); }
         this.length = 0;
         this.capacity = cap;
@@ -197,6 +204,7 @@ public struct MaxHeap<T> {
 
     void release() {
         if (this.capacity > 0) {
+            // SAFETY: capacity > 0 guarantees buffer is a live owned heap allocation.
             unsafe {
                 __builtin_free(this.buffer);
                 this.buffer = __builtin_alloc<T>(0);
@@ -254,6 +262,7 @@ public struct MaxHeap<T> {
         }
         int i = this.length;
         this.length = this.length + 1;
+        // SAFETY: grow() ensured old length < capacity, so i and all parent indices are in [0, capacity).
         unsafe {
             while (i > 0) {
                 int parent = (i - 1) / 2;
@@ -272,6 +281,7 @@ public struct MaxHeap<T> {
         if (this.length <= 0) {
             return this.buffer[-1];
         }
+        // SAFETY: guard guarantees length > 0 <= capacity.
         unsafe { return __builtin_get_unchecked<T>(this.buffer, 0); }
     }
 
@@ -279,6 +289,7 @@ public struct MaxHeap<T> {
         if (this.length <= 0) {
             return this.buffer[-1];
         }
+        // SAFETY: guard guarantees length > 0 <= capacity; all sift-down indices stay < this.length.
         unsafe {
             T top = __builtin_get_unchecked<T>(this.buffer, 0);
             this.length = this.length - 1;

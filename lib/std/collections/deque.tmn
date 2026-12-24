@@ -19,6 +19,7 @@ public struct Deque<T> {
         while (cap < minCap) {
             cap = cap * 2;
         }
+        // SAFETY: cap is a power of two in [8, 2^30]; old buffer freed only when capacity > 0.
         unsafe {
             if (this.capacity > 0) {
                 __builtin_free(this.buffer);
@@ -36,6 +37,7 @@ public struct Deque<T> {
 
     void release() {
         if (this.capacity > 0) {
+            // SAFETY: capacity > 0 guarantees buffer is a live owned heap allocation.
             unsafe {
                 __builtin_free(this.buffer);
                 this.buffer = __builtin_alloc<T>(0);
@@ -102,6 +104,7 @@ public struct Deque<T> {
             this.grow();
         }
         int idx = (this.head + this.length) & (this.capacity - 1);
+        // SAFETY: capacity is a power of two > length, so masked idx is in [0, capacity).
         unsafe { __builtin_set_unchecked<T>(this.buffer, idx, val); }
         this.length = this.length + 1;
     }
@@ -114,6 +117,7 @@ public struct Deque<T> {
             this.grow();
         }
         this.head = (this.head - 1 + this.capacity) & (this.capacity - 1);
+        // SAFETY: capacity is a power of two > length, so masked head is in [0, capacity).
         unsafe { __builtin_set_unchecked<T>(this.buffer, this.head, val); }
         this.length = this.length + 1;
     }
@@ -124,6 +128,7 @@ public struct Deque<T> {
         }
         this.length = this.length - 1;
         int idx = (this.head + this.length) & (this.capacity - 1);
+        // SAFETY: prior guard proved length > 0 and capacity is power of two, so idx is in [0, capacity).
         unsafe { return __builtin_get_unchecked<T>(this.buffer, idx); }
     }
 
@@ -132,6 +137,7 @@ public struct Deque<T> {
             return this.buffer[-1];
         }
         T val;
+        // SAFETY: prior guard proved length > 0 and head is maintained in [0, capacity).
         unsafe { val = __builtin_get_unchecked<T>(this.buffer, this.head); }
         this.head = (this.head + 1) & (this.capacity - 1);
         this.length = this.length - 1;
@@ -142,12 +148,14 @@ public struct Deque<T> {
         if (this.length <= 0) { return false; }
         this.length = this.length - 1;
         int idx = (this.head + this.length) & (this.capacity - 1);
+        // SAFETY: prior guard proved length > 0 and capacity is power of two, so idx is in [0, capacity).
         unsafe { out = __builtin_get_unchecked<T>(this.buffer, idx); }
         return true;
     }
 
     bool try_pop_front(T& out) {
         if (this.length <= 0) { return false; }
+        // SAFETY: guard proved length > 0 and head is maintained in [0, capacity).
         unsafe { out = __builtin_get_unchecked<T>(this.buffer, this.head); }
         this.head = (this.head + 1) & (this.capacity - 1);
         this.length = this.length - 1;
@@ -158,6 +166,7 @@ public struct Deque<T> {
         if (this.length <= 0) {
             return this.buffer[-1];
         }
+        // SAFETY: guard proved length > 0 and head is maintained in [0, capacity).
         unsafe { return __builtin_get_unchecked<T>(this.buffer, this.head); }
     }
 
@@ -166,6 +175,7 @@ public struct Deque<T> {
             return this.buffer[-1];
         }
         int idx = (this.head + this.length - 1) & (this.capacity - 1);
+        // SAFETY: guard proved length > 0 and capacity is power of two, so idx is in [0, capacity).
         unsafe { return __builtin_get_unchecked<T>(this.buffer, idx); }
     }
 
@@ -174,6 +184,7 @@ public struct Deque<T> {
             return this.buffer[-1];
         }
         int idx = (this.head + logicalIdx) & (this.capacity - 1);
+        // SAFETY: guard proved 0 <= logicalIdx < length <= capacity (power of two).
         unsafe { return __builtin_get_unchecked<T>(this.buffer, idx); }
     }
 };

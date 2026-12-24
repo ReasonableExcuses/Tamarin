@@ -50,6 +50,7 @@ public struct String {
     void init() {
         this.capacity = 16;
         this.len = 0;
+        // SAFETY: constant capacity 16 > 0; byte 0 initialized immediately below.
         unsafe {
             this.buffer = __builtin_alloc<char>(16);
         }
@@ -87,8 +88,10 @@ public struct String {
     void reserve(int newCap) {
         if (newCap > this.capacity) {
             if (this.capacity <= 0) {
+                // SAFETY: newCap > this.capacity >= 0; codegen traps on overflow or OOM.
                 unsafe { this.buffer = __builtin_alloc<char>(newCap); }
             } else {
+                // SAFETY: capacity > 0 guarantees live owned buffer; codegen traps on overflow or OOM.
                 unsafe { this.buffer = __builtin_realloc<char>(this.buffer, newCap); }
             }
             this.capacity = newCap;
@@ -575,6 +578,7 @@ public struct String {
 
     void release() {
         if (this.capacity > 0) {
+            // SAFETY: capacity > 0 guarantees buffer is a live owned heap allocation.
             unsafe {
                 __builtin_free(this.buffer);
                 this.buffer = __builtin_alloc<char>(0);

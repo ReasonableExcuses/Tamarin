@@ -183,6 +183,7 @@ public:
             long dif = seq - pos;
             if (dif == 0) {
                 if (__builtin_atomic_cmpxchg<long>(this.enqueue_pos, pos, pos + 1)) {
+                    // SAFETY: idx = pos & mask is in [0, capacity); CAS claimed exclusive write slot.
                     unsafe { __builtin_set_unchecked<T>(this.buffer, idx, val); }
                     __builtin_atomic_store<long>(this.sequence[idx], pos + 1);
                     return true;
@@ -216,6 +217,7 @@ public:
             long dif = seq - (pos + 1);
             if (dif == 0) {
                 if (__builtin_atomic_cmpxchg<long>(this.dequeue_pos, pos, pos + 1)) {
+                    // SAFETY: idx = pos & mask is in [0, capacity); CAS claimed exclusive read slot.
                     unsafe { outVal = __builtin_get_unchecked<T>(this.buffer, idx); }
                     __builtin_atomic_store<long>(this.sequence[idx], pos + this.mask + 1);
                     return true;
@@ -230,8 +232,11 @@ public:
         return false;
     }
 
-    // Spins until an item is dequeued; if closed and empty, returns buffer[0] as a dummy sentinel.
+    // Spins until an item is dequeued; traps if uninitialized/released, or returns zeroed buffer[0] if closed empty.
     T recv() {
+        if (this.capacity <= 0) {
+            return this.buffer[-1];
+        }
         while (true) {
             long pos = __builtin_atomic_load<long>(this.dequeue_pos);
             long idx = pos & this.mask;
@@ -240,16 +245,19 @@ public:
             if (dif == 0) {
                 if (__builtin_atomic_cmpxchg<long>(this.dequeue_pos, pos, pos + 1)) {
                     T item;
+                    // SAFETY: idx = pos & mask is in [0, capacity); CAS claimed exclusive read slot.
                     unsafe { item = __builtin_get_unchecked<T>(this.buffer, idx); }
                     __builtin_atomic_store<long>(this.sequence[idx], pos + this.mask + 1);
                     return item;
                 }
             } else if (dif < 0) {
                 if (__builtin_atomic_load<int>(this.closed) != 0) {
+                    // SAFETY: capacity > 0 and buffer is zero-initialized on init().
                     unsafe { return __builtin_get_unchecked<T>(this.buffer, 0); }
                 }
             }
         }
+        // SAFETY: capacity > 0 and buffer is zero-initialized on init().
         unsafe { return __builtin_get_unchecked<T>(this.buffer, 0); }
     }
 

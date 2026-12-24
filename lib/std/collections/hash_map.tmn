@@ -50,6 +50,7 @@ public struct HashMap<K, V> {
 
     void release() {
         if (this.capacity > 0) {
+            // SAFETY: capacity > 0 guarantees all three slices are live owned heap allocations.
             unsafe {
                 __builtin_free(this.ctrl);
                 __builtin_free(this.keys);

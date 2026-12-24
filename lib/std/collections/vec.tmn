@@ -10,6 +10,7 @@ public struct Vec<T> {
     void init() {
         this.capacity = 4;
         this.length = 0;
+        // SAFETY: constant capacity 4 > 0; codegen traps on overflow or OOM.
         unsafe { this.buffer = __builtin_alloc<T>(4); }
     }
 
@@ -17,6 +18,7 @@ public struct Vec<T> {
         if (initialCap < 2) { initialCap = 2; }
         this.capacity = initialCap;
         this.length = 0;
+        // SAFETY: initialCap >= 2; codegen traps on overflow or OOM.
         unsafe { this.buffer = __builtin_alloc<T>(initialCap); }
     }
 
@@ -50,6 +52,7 @@ public struct Vec<T> {
             this.reserve(newCap);
         }
         if (newLen > this.length) {
+            // SAFETY: reserve() ensured this.capacity >= newLen.
             unsafe {
                 for (int i = this.length; i < newLen; ++i) {
                     __builtin_set_unchecked<T>(this.buffer, i, fill);
@@ -66,8 +69,10 @@ public struct Vec<T> {
     void reserve(int newCap) {
         if (newCap > this.capacity) {
             if (this.capacity <= 0) {
+                // SAFETY: newCap > this.capacity >= 0; codegen traps on overflow or OOM.
                 unsafe { this.buffer = __builtin_alloc<T>(newCap); }
             } else {
+                // SAFETY: this.capacity > 0 guarantees live owned buffer; codegen traps on overflow or OOM.
                 unsafe { this.buffer = __builtin_realloc<T>(this.buffer, newCap); }
             }
             this.capacity = newCap;
@@ -90,6 +95,7 @@ public struct Vec<T> {
             }
             this.reserve(newCap);
         }
+        // SAFETY: reserve() above ensures this.length < this.capacity.
         unsafe { __builtin_set_unchecked<T>(this.buffer, this.length, val); }
         this.length = this.length + 1;
     }
@@ -104,6 +110,7 @@ public struct Vec<T> {
             return this.buffer[-1];
         }
         this.length = this.length - 1;
+        // SAFETY: prior guard proved old length > 0, so new length is in [0, capacity).
         unsafe { return __builtin_get_unchecked<T>(this.buffer, this.length); }
     }
 
@@ -112,6 +119,7 @@ public struct Vec<T> {
             return false;
         }
         this.length = this.length - 1;
+        // SAFETY: prior guard proved old length > 0, so new length is in [0, capacity).
         unsafe { out = __builtin_get_unchecked<T>(this.buffer, this.length); }
         return true;
     }
@@ -120,6 +128,7 @@ public struct Vec<T> {
         if (idx < 0 || idx >= this.length) {
             return this.buffer[-1];
         }
+        // SAFETY: guard guarantees 0 <= idx < this.length <= this.capacity.
         unsafe { return __builtin_get_unchecked<T>(this.buffer, idx); }
     }
 
@@ -128,6 +137,7 @@ public struct Vec<T> {
             this.buffer[-1] = val;
             return;
         }
+        // SAFETY: guard guarantees 0 <= idx < this.length <= this.capacity.
         unsafe { __builtin_set_unchecked<T>(this.buffer, idx, val); }
     }
 
@@ -150,6 +160,7 @@ public struct Vec<T> {
         if (this.length <= 0) {
             return this.buffer[-1];
         }
+        // SAFETY: guard guarantees 0 <= this.length - 1 < this.capacity.
         unsafe { return __builtin_get_unchecked<T>(this.buffer, this.length - 1); }
     }
 
