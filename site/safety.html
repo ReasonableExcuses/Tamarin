@@ -81,7 +81,10 @@
           <li>Calling any <code>unsafe</code> function/method or referencing an <code>unsafe</code> function pointer.</li>
         </ul>
         <p>Even inside <code>unsafe { ... }</code>, borrow checking, lifetime escape checks, definite initialization, and <code>parallel for</code> data-race checks remain enforced. Closures cannot inherit an enclosing <code>unsafe</code> scope. Safe containers in <code>lib/std/*</code> encapsulate narrow audited <code>unsafe</code> blocks with <code>// SAFETY:</code> invariants and expose safe APIs (including zero-initialized <code>Vec::init_filled</code> and <code>Vec::resize</code>).</p>
-        <p><code>scripts/check_zero_unsafe.py</code> runs as part of Suite 14 in <code>tests/run_all.py</code> and verifies that all 11 flagship/safe source files contain zero <code>unsafe</code> blocks and zero raw/unchecked built-ins, and that all 93 <code>unsafe</code> blocks in <code>lib/std/*</code> carry adjacent <code>// SAFETY:</code> invariants.</p>
+        <p><code>scripts/check_zero_unsafe.py</code> runs as part of Suite 14 in <code>tests/run_all.py</code> and verifies that all 11 flagship/safe source files contain zero <code>unsafe</code> blocks and zero raw/unchecked built-ins, and that all 147 <code>unsafe</code> blocks in <code>lib/std/*</code> carry adjacent <code>// SAFETY:</code> invariants. <code>scripts/check_doc_snippets.py</code> type-checks code snippets in <code>site/*.html</code> (covering <code>docs/*.md</code> is planned for <code>v1.2.0</code>).</p>
+        <div class="note note-warn">
+          <p><strong>Known <code>v1.1.1</code> limits (tracked for <code>v1.2.0</code>):</strong> (1) Returning <code>v.as_slice()</code> of a local <code>Vec</code> (<code>V1</code>) and passing <code>v</code> to a mutating helper <code>grow(Vec&lt;T&gt;&amp;)</code> while a slice borrows it (<code>V2</code>) are not yet rejected by the borrow checker. (2) Disjoint array element borrows, <code>swap(int&amp;, int&amp;)</code>, nested <code>Vec&lt;Vec&lt;T&gt;&gt;</code>, and full CFG NLL are also deferred to <code>v1.2.0</code>.</p>
+        </div>
       </section>
 
       <section id="ffi">

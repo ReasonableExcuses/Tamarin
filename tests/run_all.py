@@ -468,11 +468,11 @@ class TestHarness:
 
             # 1. Troop CLI --version
             v1 = subprocess.run([str(self.troop_bin), "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            self.record("Troop E2E", "Troop CLI --version reports 1.1.0", "1.1.0" in v1.stdout)
+            self.record("Troop E2E", "Troop CLI --version reports 1.1.0", "1.1.1" in v1.stdout)
 
             # 2. Tamarin CLI 'tamarin troop --version' alias
             v2 = subprocess.run([str(self.tamarin_bin), "troop", "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            self.record("Troop E2E", "Tamarin CLI 'tamarin troop --version' alias works", "1.1.0" in v2.stdout)
+            self.record("Troop E2E", "Tamarin CLI 'tamarin troop --version' alias works", "1.1.1" in v2.stdout)
 
             # 3. Scaffold core_math library
             p3 = subprocess.run([str(self.troop_bin), "new", "core_math", "--lib"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=tmp)

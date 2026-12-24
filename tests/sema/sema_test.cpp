@@ -3957,7 +3957,10 @@ TAMARIN_TEST(Sema, Audit_LayoutAutoDeclsAndControlFlow) {
         "}\n",
         "borrows it"));
 
-    // Opt-in --strict-ffi gates non-allowlisted extern "C" calls and fn pointers behind unsafe
+    return true;
+}
+
+TAMARIN_TEST(Sema, StrictFfiMode) {
     auto runStrictFfi = [](const char* src, bool expectOk, const char* expectedErr) -> bool {
         SourceManager sm;
         auto fileId = sm.addSource("strict_ffi.tam", src);
@@ -3991,8 +3994,10 @@ TAMARIN_TEST(Sema, Audit_LayoutAutoDeclsAndControlFlow) {
         "extern \"C\" u64 strlen(*const u8 s);\n"
         "int main() { return (int)strlen(\"ok\"); }\n",
         true, nullptr));
+    return true;
+}
 
-    // Switch + default return exhaustiveness regression tests
+TAMARIN_TEST(Sema, SwitchDefaultReturnExhaustiveness) {
     EXPECT_TRUE(expectSemaOk(
         "int classify(int k) {\n"
         "    switch (k) {\n"
@@ -4020,8 +4025,10 @@ TAMARIN_TEST(Sema, Audit_LayoutAutoDeclsAndControlFlow) {
         "}\n"
         "int main() { return classify(1); }\n",
         "control reaches end"));
+    return true;
+}
 
-    // v1.1.1 Phase 2 soundness regressions
+TAMARIN_TEST(Sema, V111SoundnessRegressions) {
     EXPECT_TRUE(expectSemaRejects(
         "int main() {\n"
         "    return *((int*)null);\n"
@@ -4051,7 +4058,6 @@ TAMARIN_TEST(Sema, Audit_LayoutAutoDeclsAndControlFlow) {
         "    return a[0];\n"
         "}\n",
         "data-race"));
-
     return true;
 }
 

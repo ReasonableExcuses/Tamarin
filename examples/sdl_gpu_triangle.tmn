@@ -55,7 +55,9 @@ int main() {
             *sdl::SDL_GPUTexture swapchainTex = null;
             u32 w = 0u32;
             u32 h = 0u32;
-            bool acquired = sdl::SDL_AcquireGPUSwapchainTexture(cmd, window, &swapchainTex, &w, &h);
+            // SAFETY: SDL_AcquireGPUSwapchainTexture writes out-params synchronously without retaining stack pointers.
+            bool acquired = false;
+            unsafe { acquired = sdl::SDL_AcquireGPUSwapchainTexture(cmd, window, &swapchainTex, &w, &h); }
             if (acquired && swapchainTex != null) {
                 print("Swapchain texture acquired! Setting up cornflower blue clear target...\n");
                 sdl::SDL_FColor cornflowerBlue = { 0.392f, 0.584f, 0.929f, 1.0f };
@@ -74,7 +76,9 @@ int main() {
                 colorTarget.padding1 = 0u8;
                 colorTarget.padding2 = 0u8;
 
-                *sdl::SDL_GPURenderPass pass = sdl::SDL_BeginGPURenderPass(cmd, &colorTarget, 1u32, null);
+                // SAFETY: SDL_BeginGPURenderPass copies target descriptors synchronously without retaining &colorTarget.
+                *sdl::SDL_GPURenderPass pass = null;
+                unsafe { pass = sdl::SDL_BeginGPURenderPass(cmd, &colorTarget, 1u32, null); }
                 if (pass != null) {
                     print("Executing GPU render pass...\n");
                     sdl::SDL_EndGPURenderPass(pass);

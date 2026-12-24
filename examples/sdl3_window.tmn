@@ -24,7 +24,9 @@ int main() {
     sdl::SDL_Event event;
     int polls = 0;
     while (polls < 5) {
-        bool hasEvent = sdl::SDL_PollEvent(&event);
+        // SAFETY: SDL_PollEvent writes synchronously into `event` without retaining &event.
+        bool hasEvent = false;
+        unsafe { hasEvent = sdl::SDL_PollEvent(&event); }
         if (hasEvent) {
             print("Received event during pump\n");
         }

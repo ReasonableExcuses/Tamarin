@@ -61,10 +61,24 @@
         <p class="lead">Tamarin follows Semantic Versioning. Full commit-level details are in <a href="https://github.com/ReasonableExcuses/Tamarin/blob/main/CHANGELOG.md">CHANGELOG.md</a> and prebuilt archives are on <a href="https://github.com/ReasonableExcuses/Tamarin/releases">GitHub Releases</a>.</p>
       </div>
 
+      <section id="v1-1-1" class="release-entry">
+        <div class="release-head">
+          <h2>v1.1.1</h2>
+          <span class="badge badge-ok">Latest</span>
+          <span class="meta">2026-12-24 &middot; <a href="https://github.com/ReasonableExcuses/Tamarin/releases/tag/v1.1.1">Download</a></span>
+        </div>
+        <p>Trust-recovery patch closing soundness holes, fixing broken docs snippets, and making <code>lib/std/</code> + all 8 pure-std flagship apps pass <code>--strict-ffi</code>.</p>
+        <ul>
+          <li><strong>Null-pointer traps (<code>Load</code> &amp; <code>Store</code>):</strong> Literal <code>*null</code> rejected statically; non-alloca/non-GEP <code>Load</code> and <code>Store</code> emit deterministic <code>@__tamarin_null_error()</code> traps at both <code>-O0</code> and <code>-O3</code>.</li>
+          <li><strong>Soundness fixes:</strong> Tracked <code>Vec::as_slice()</code> receiver borrows against direct mutating methods (<code>push</code>/<code>release</code>), blocked overlapping slices in <code>parallel for</code>, blocked safe stack pointers passed to unknown raw-pointer <code>extern "C"</code> outside <code>unsafe</code>, rejected reference/slice params in <code>async</code>, and added <code>--strict-ffi</code> (with trimmed <code>kNoEscapeLibc</code>).</li>
+          <li><strong><code>lib/std/</code> &amp; CI:</strong> All 147 <code>lib/std/*</code> <code>unsafe</code> blocks carry <code>// SAFETY:</code> invariants enforced by <code>check_zero_unsafe.py</code>; all 8 pure-std flagship apps pass <code>--strict-ffi</code> in CI; <code>check_doc_snippets.py</code> checks all <code>site/*.html</code> snippets in CI; flagship apps run under ASan+UBSan and TSan.</li>
+          <li><strong>Known limits (deferred to <code>v1.2.0</code>):</strong> Returning <code>v.as_slice()</code> of a local <code>Vec</code> (<code>V1</code>), passing <code>v</code> to a mutating helper while a slice borrows it (<code>V2</code>), checking <code>docs/*.md</code> snippets, <code>Vec&lt;Vec&lt;T&gt;&gt;</code>, <code>swap(int&amp;, int&amp;)</code>, full CFG NLL, and wrapping <code>lib/raylib</code>/<code>lib/sdl3</code> for <code>--strict-ffi</code>.</li>
+        </ul>
+      </section>
+
       <section id="v1-1-0" class="release-entry">
         <div class="release-head">
           <h2>v1.1.0</h2>
-          <span class="badge badge-ok">Latest</span>
           <span class="meta">2026-12-24 &middot; <a href="https://github.com/ReasonableExcuses/Tamarin/releases/tag/v1.1.0">Download</a></span>
         </div>
         <p>Safety hardening, compiler bounds-check elimination, sanitizer CI, and a zero-<code>unsafe</code> PNG/zlib/DEFLATE codec.</p>

@@ -11,6 +11,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.1.1] - 2026-12-24
+
+### Fixed
+- **Null-pointer dereference & store traps (`src/sema/type_checker.cpp`, `src/backend/llvm_codegen.cpp`)**: Rejects literal `*null` / `*(0)` statically and emits deterministic `@__tamarin_null_error()` traps before non-`Alloca`/non-GEP `Load` and `Store` instructions at both `-O0` and `-O3`.
+- **`switch` + `default: return` exhaustiveness (`src/sema/sema.cpp`, `src/sema/type_checker.cpp`)**: Fixed false `control reaches end of non-void function` errors across `returnsOnAllPaths`, `returnsOnAllPathsStmt`, and `stmtAlwaysReturns`.
+- **Soundness gaps (`src/sema/type_checker.cpp`, `src/sema/sema.cpp`)**: Blocked direct mutating methods on `Vec` while `as_slice()` borrows it, blocked overlapping slices of the same base array in `parallel for`, closed the `!isRawPointerParam` escape loophole for unknown `extern "C"` calls outside `unsafe`, rejected reference/slice parameters on `async` functions, and updated `examples/sdl3_window.tmn` and `examples/sdl_gpu_triangle.tmn` to wrap out-pointer FFI calls in `unsafe { ... }`.
+- **Broken website snippets & doc drift (`site/`, `README.md`, `benchmarks/README.md`, `docs/`)**: Fixed all failing `site/` examples, removed stale `v0.18.5` references, bumped doc stamps, qualified NLL & `gui_test` FFI claims, and marked `async`, closures, `region`, and `std.net` as Experimental.
+
+### Added
+- **Opt-in `--strict-ffi` mode & trimmed `kNoEscapeLibc`**: Excludes unused `sprintf`/`sscanf`/`fprintf`; wraps internal `extern "C"` calls across `lib/std/{time,env,net,file,fs,math,process}.tmn` in `unsafe { ... }` with `// SAFETY:` invariants (147 blocks enforced by `scripts/check_zero_unsafe.py`). All 8 pure-std flagship apps pass `--strict-ffi` in CI.
+- **CI guards**: Added `scripts/check_doc_snippets.py` (`site/*.html`), pure-std `--strict-ffi` matrix step in `ci.yml`, and flagship ASan+UBSan (`tamarin_png`, `tamarin_qoi`, `tamarin_box2d --parallel`, `tamarin_grep`) + TSan (`tamarin_box2d --parallel`) runs in `sanitizers.yml`.
+- **Named regression tests**: Split into `Sema.StrictFfiMode`, `Sema.SwitchDefaultReturnExhaustiveness`, `Sema.V111SoundnessRegressions`, and `CodeGen.NullPointerStoreAndLoadTraps`.
+
+### Known Limits (Deferred to `v1.2.0`)
+- Returning `v.as_slice()` of a local `Vec` (`V1`) and passing `v` to a mutating helper `grow(Vec<T>&)` while a slice borrows it (`V2`) are not yet rejected.
+- `scripts/check_doc_snippets.py` checks `site/*.html` only (not `docs/*.md`).
+
+---
+
 ## [1.1.0] - 2026-12-24
 
 ### Added

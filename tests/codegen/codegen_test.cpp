@@ -7759,6 +7759,36 @@ TAMARIN_TEST(CodeGen, RuntimeTestsForVecTypesAndPhiSwitchCases_BE32_BE34_P4) {
     return true;
 }
 
+TAMARIN_TEST(CodeGen, NullPointerStoreAndLoadTraps) {
+    SourceManager sm;
+    std::ostringstream errs;
+    DiagnosticEngine diag(sm, errs);
+    sema::TypeContext ctx;
+    ir::IRModule mod("null_traps");
+
+    auto* fn = mod.createFunction("deref_param", ctx.getI32());
+    auto* ptrTy = ctx.getReference(ctx.getI32(), false, /*isPointer=*/true);
+    fn->params.push_back({"p", ptrTy, 0});
+    auto* entry = fn->createBlock("entry");
+
+    ir::Instruction c42; c42.opcode = ir::Opcode::IConst; c42.result = 1; c42.intImm = 42; c42.type = ctx.getI32();
+    ir::Instruction st; st.opcode = ir::Opcode::Store; st.op1 = 0; st.op2 = 1; st.type = ctx.getI32();
+    ir::Instruction ld; ld.opcode = ir::Opcode::Load; ld.result = 2; ld.op1 = 0; ld.type = ctx.getI32();
+    ir::Instruction ret; ret.opcode = ir::Opcode::Return; ret.op1 = 2; ret.type = ctx.getI32();
+    entry->instructions = {c42, st, ld, ret};
+
+    backend::LLVMCodeGen cg(mod, diag);
+    std::ostringstream oss;
+    EXPECT_TRUE(cg.emitLLVMIR(oss));
+    std::string irText = oss.str();
+
+    EXPECT_TRUE(irText.find("define private void @__tamarin_null_error()") != std::string::npos);
+    EXPECT_TRUE(irText.find("%null_store_") != std::string::npos);
+    EXPECT_TRUE(irText.find("%null_deref_") != std::string::npos);
+    EXPECT_TRUE(backend::LLVMVerifier::instance().verifyIR(irText).ok);
+    return true;
+}
+
 
 
 
