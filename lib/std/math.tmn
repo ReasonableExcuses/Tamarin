@@ -188,18 +188,33 @@ public double sqrt(double x) {
     return __builtin_sqrt(x);
 }
 
-public float sinf(float x) { return (float)sin((double)x); }
-public float cosf(float x) { return (float)cos((double)x); }
-public float tanf(float x) { return (float)tan((double)x); }
-public float asinf(float x) { return (float)asin((double)x); }
-public float acosf(float x) { return (float)acos((double)x); }
-public float atanf(float x) { return (float)atan((double)x); }
-public float atan2f(float y, float x) { return (float)atan2((double)y, (double)x); }
-public float powf(float base, float e) { return (float)pow((double)base, (double)e); }
-public float expf(float x) { return (float)exp((double)x); }
-public float logf(float x) { return (float)log((double)x); }
-public float log10f(float x) { return (float)log10((double)x); }
-public float floorf(float x) { return (float)floor((double)x); }
-public float ceilf(float x) { return (float)ceil((double)x); }
-public float roundf(float x) { return (float)round((double)x); }
-public float truncf(float x) { return (float)trunc((double)x); }
+// SAFETY: pure scalar libm functions; no pointers or mutable global state accessed.
+public float sinf(float x) { unsafe { return (float)sin((double)x); } }
+// SAFETY: pure scalar libm function.
+public float cosf(float x) { unsafe { return (float)cos((double)x); } }
+// SAFETY: pure scalar libm function.
+public float tanf(float x) { unsafe { return (float)tan((double)x); } }
+// SAFETY: pure scalar libm function.
+public float asinf(float x) { unsafe { return (float)asin((double)x); } }
+// SAFETY: pure scalar libm function.
+public float acosf(float x) { unsafe { return (float)acos((double)x); } }
+// SAFETY: pure scalar libm function.
+public float atanf(float x) { unsafe { return (float)atan((double)x); } }
+// SAFETY: pure scalar libm function.
+public float atan2f(float y, float x) { unsafe { return (float)atan2((double)y, (double)x); } }
+// SAFETY: pure scalar libm function.
+public float powf(float base, float e) { unsafe { return (float)pow((double)base, (double)e); } }
+// SAFETY: pure scalar libm function.
+public float expf(float x) { unsafe { return (float)exp((double)x); } }
+// SAFETY: pure scalar libm function.
+public float logf(float x) { unsafe { return (float)log((double)x); } }
+// SAFETY: pure scalar libm function.
+public float log10f(float x) { unsafe { return (float)log10((double)x); } }
+// SAFETY: pure scalar libm function.
+public float floorf(float x) { unsafe { return (float)floor((double)x); } }
+// SAFETY: pure scalar libm function.
+public float ceilf(float x) { unsafe { return (float)ceil((double)x); } }
+// SAFETY: pure scalar libm function.
+public float roundf(float x) { unsafe { return (float)round((double)x); } }
+// SAFETY: pure scalar libm function.
+public float truncf(float x) { unsafe { return (float)trunc((double)x); } }

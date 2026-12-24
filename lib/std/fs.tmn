@@ -34,21 +34,29 @@ extern "C" {
 }
 
 @cfg(target_os = "windows")
-int fs_fseek(*void fp, long offset, int origin) { return _fseeki64(fp, offset, origin); }
+// SAFETY: fp is a live FILE* opened by std.fs; offset/origin are scalars.
+int fs_fseek(*void fp, long offset, int origin) { unsafe { return _fseeki64(fp, offset, origin); } }
 @cfg(target_os = "windows")
-long fs_ftell(*void fp) { return _ftelli64(fp); }
+// SAFETY: fp is a live FILE* opened by std.fs.
+long fs_ftell(*void fp) { unsafe { return _ftelli64(fp); } }
 @cfg(target_os = "windows")
-int fs_access(*const u8 path) { return _access(path, 0); }
+// SAFETY: caller provides NUL-terminated path buffer.
+int fs_access(*const u8 path) { unsafe { return _access(path, 0); } }
 @cfg(target_os = "windows")
-int fs_mkdir_raw(*const u8 path) { return _mkdir(path); }
+// SAFETY: caller provides NUL-terminated path buffer.
+int fs_mkdir_raw(*const u8 path) { unsafe { return _mkdir(path); } }
 @cfg(not(target_os = "windows"))
-int fs_fseek(*void fp, long offset, int origin) { return fseek(fp, offset, origin); }
+// SAFETY: fp is a live FILE* opened by std.fs; offset/origin are scalars.
+int fs_fseek(*void fp, long offset, int origin) { unsafe { return fseek(fp, offset, origin); } }
 @cfg(not(target_os = "windows"))
-long fs_ftell(*void fp) { return ftell(fp); }
+// SAFETY: fp is a live FILE* opened by std.fs.
+long fs_ftell(*void fp) { unsafe { return ftell(fp); } }
 @cfg(not(target_os = "windows"))
-int fs_access(*const u8 path) { return access(path, 0); }
+// SAFETY: caller provides NUL-terminated path buffer.
+int fs_access(*const u8 path) { unsafe { return access(path, 0); } }
 @cfg(not(target_os = "windows"))
-int fs_mkdir_raw(*const u8 path) { return mkdir(path, 493u32); } // 0755
+// SAFETY: caller provides NUL-terminated path buffer; mode is 0755.
+int fs_mkdir_raw(*const u8 path) { unsafe { return mkdir(path, 493u32); } } // 0755
 
 // Returns true if a file or directory exists at path.
 public bool path_exists(const char path[]) {
@@ -275,5 +283,6 @@ public *void mmap_ro(const char path[], long& outLen) {
 }
 
 public void munmap(*void ptr, long length) {
-    tamarin_fs_munmap(ptr, length);
+    // SAFETY: caller pairs every non-null mmap_ro() return with munmap(ptr, outLen).
+    unsafe { tamarin_fs_munmap(ptr, length); }
 }

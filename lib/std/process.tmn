@@ -59,7 +59,8 @@ public int capture(const char cmd[], str::String& out) {
         }
         out.append(chunk[0..(int)got]);
     }
-    return _pclose(fp);
+    // SAFETY: fp is checked non-null above and was opened by _popen.
+    unsafe { return _pclose(fp); }
 }
 
 @cfg(not(target_os = "windows"))
@@ -87,5 +88,6 @@ public int capture(const char cmd[], str::String& out) {
         }
         out.append(chunk[0..(int)got]);
     }
-    return pclose(fp);
+    // SAFETY: fp is checked non-null above and was opened by popen.
+    unsafe { return pclose(fp); }
 }

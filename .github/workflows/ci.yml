@@ -123,3 +123,25 @@ jobs:
       - name: Check Website Tamarin Snippets
         run: |
           python scripts/check_doc_snippets.py
+
+      - name: Check Pure-Std Flagship Apps Under --strict-ffi
+        shell: python {0}
+        run: |
+          import os, subprocess, sys
+          exe = "build/Release/tamarin.exe" if os.name == "nt" else "build/tamarin"
+          apps = [
+              "benchmarks/projects/tamarin_png/src/main.tmn",
+              "benchmarks/projects/tamarin_qoi/src/main.tmn",
+              "benchmarks/projects/tamarin_box2d/src/main.tmn",
+              "benchmarks/projects/tamarin_grep/src/main.tmn",
+              "benchmarks/projects/tamarin_kv/src/main.tmn",
+              "benchmarks/projects/tamarinjq/src/main.tmn",
+              "benchmarks/projects/tamarin_ecs_physics/src/main.tmn",
+              "benchmarks/stdlib_bench/sort_tamarin.tmn",
+          ]
+          for app in apps:
+              r = subprocess.run([exe, "check", "--strict-ffi", "-I", "lib", app])
+              if r.returncode != 0:
+                  print(f"[FAIL] --strict-ffi failed on {app}")
+                  sys.exit(r.returncode)
+          print(f"[PASS] All {len(apps)} pure-std flagship apps passed --strict-ffi.")

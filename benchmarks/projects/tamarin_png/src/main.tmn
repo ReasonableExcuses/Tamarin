@@ -933,7 +933,7 @@ int run_fuzz_gauntlet(
     if (!png_decode_rgba(bad, validLen, idatBuf, filtBuf, outRgba, outCap, ow, oh, crcTab, lenBase, lenExtra, distBase, distExtra)) {
         rejected = rejected + 1;
     }
-    badVec.release();
+    // badVec is dropped automatically by RAII when this function returns.
 
     // 7. 1,000 pseudorandom mutated streams
     u32 rng = 0x12345678u32;

@@ -282,7 +282,7 @@ int run_fuzz_gauntlet(const u8 validEnc[], int validLen, u8 decBuf[], int decCap
     }
     corruptData[validLen - 1] = 9u8;
     if (qoi_decode(corruptData, validLen, decBuf, decCap, outW, outH) == -1) { rejected = rejected + 1; }
-    corruptVec.release();
+    // corruptVec is dropped automatically by RAII when this function returns.
 
     // 7. 1,000 pseudorandom mutated buffers (must never crash or corrupt memory)
     u32 rng = 305419896u32;
@@ -390,8 +390,6 @@ int main() {
     io::printlnInt(fuzzOk);
     hs.release();
 
-    decVec.release();
-    encVec.release();
-    srcVec.release();
+    // decVec, encVec, and srcVec are dropped automatically by RAII on return.
     return 0;
 }

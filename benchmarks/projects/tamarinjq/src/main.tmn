@@ -74,8 +74,6 @@ int main() {
     for (int iter = 0; iter < iters; ++iter) {
         if (!doc.parse(src)) {
             io::println("Error: failed to parse JSON payload");
-            doc.release();
-            payload.release();
             return 1;
         }
         int root = doc.root();
@@ -123,8 +121,7 @@ int main() {
     io::print(" throughput_MBs=");
     io::printlnFloat(mbPerSec);
 
-    doc.release();
-    payload.release();
+    // doc and payload are dropped automatically by RAII on return.
 
     // Deterministic verification:
     // version sum: 19 * 200 = 3800

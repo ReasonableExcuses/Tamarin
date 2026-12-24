@@ -24,13 +24,17 @@ extern "C" {
 }
 
 @cfg(target_os = "windows")
-int c_fseek(*void fp, long offset, int origin) { return _fseeki64(fp, offset, origin); }
+// SAFETY: fp is a live FILE* owned by File; offset/origin are scalars.
+int c_fseek(*void fp, long offset, int origin) { unsafe { return _fseeki64(fp, offset, origin); } }
 @cfg(target_os = "windows")
-long c_ftell(*void fp) { return _ftelli64(fp); }
+// SAFETY: fp is a live FILE* owned by File.
+long c_ftell(*void fp) { unsafe { return _ftelli64(fp); } }
 @cfg(not(target_os = "windows"))
-int c_fseek(*void fp, long offset, int origin) { return fseek(fp, offset, origin); }
+// SAFETY: fp is a live FILE* owned by File; offset/origin are scalars.
+int c_fseek(*void fp, long offset, int origin) { unsafe { return fseek(fp, offset, origin); } }
 @cfg(not(target_os = "windows"))
-long c_ftell(*void fp) { return ftell(fp); }
+// SAFETY: fp is a live FILE* owned by File.
+long c_ftell(*void fp) { unsafe { return ftell(fp); } }
 
 int cstr_len_internal(const char buf[]) {
     int n = (int)len(buf);
@@ -160,8 +164,11 @@ public:
         int actual = maxBytes;
         if (actual > cap) { actual = cap; }
         u64 n = fread((*void)&buffer[0], 1u64, (u64)actual, this.fp);
-        if (n == 0u64 && ferror(this.fp) != 0) {
-            return -1;
+        // SAFETY: this.fp is checked non-null and open immediately above.
+        unsafe {
+            if (n == 0u64 && ferror(this.fp) != 0) {
+                return -1;
+            }
         }
         return (int)n;
     }
@@ -177,8 +184,11 @@ public:
         int actual = maxBytes;
         if (actual > cap) { actual = cap; }
         u64 n = fread((*void)&buffer[0], 1u64, (u64)actual, this.fp);
-        if (n == 0u64 && ferror(this.fp) != 0) {
-            return -1;
+        // SAFETY: this.fp is checked non-null and open immediately above.
+        unsafe {
+            if (n == 0u64 && ferror(this.fp) != 0) {
+                return -1;
+            }
         }
         return (int)n;
     }
@@ -192,8 +202,11 @@ public:
             return 0;
         }
         u64 w = fwrite((*const void)&text[0], 1u64, (u64)n, this.fp);
-        if (ferror(this.fp) != 0) {
-            return -1;
+        // SAFETY: this.fp is checked non-null and open immediately above.
+        unsafe {
+            if (ferror(this.fp) != 0) {
+                return -1;
+            }
         }
         return (int)w;
     }
@@ -211,8 +224,11 @@ public:
             return 0;
         }
         u64 w = fwrite((*const void)&data[0], 1u64, (u64)n, this.fp);
-        if (ferror(this.fp) != 0) {
-            return -1;
+        // SAFETY: this.fp is checked non-null and open immediately above.
+        unsafe {
+            if (ferror(this.fp) != 0) {
+                return -1;
+            }
         }
         return (int)w;
     }
@@ -250,7 +266,8 @@ public:
         if (!this.is_open || this.fp == null) {
             return true;
         }
-        return feof(this.fp) != 0;
+        // SAFETY: this.fp is checked non-null and open immediately above.
+        unsafe { return feof(this.fp) != 0; }
     }
 
     void flush() {

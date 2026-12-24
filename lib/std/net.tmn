@@ -21,7 +21,8 @@ extern "C" {
 
 // Initializes Winsock on Windows (no-op on POSIX); also called lazily by bind/connect/listen.
 public int init() {
-    return tamarin_net_init();
+    // SAFETY: idempotent Winsock initialization shim (no-op on POSIX).
+    unsafe { return tamarin_net_init(); }
 }
 
 public long tcp_listen(const char host[], int port, int backlog) {
@@ -34,7 +35,8 @@ public long tcp_listen(const char host[], int port, int backlog) {
 }
 
 public long tcp_accept(long listener) {
-    return tamarin_tcp_accept(listener);
+    // SAFETY: runtime validates socket handle and returns -1L on error.
+    unsafe { return tamarin_tcp_accept(listener); }
 }
 
 public long tcp_connect(const char host[], int port) {
@@ -97,30 +99,37 @@ public int udp_recv_bytes(long sock, u8 buf[], int maxLen) {
 }
 
 public int local_port(long sock) {
-    return tamarin_net_local_port(sock);
+    // SAFETY: runtime validates socket handle and returns -1 on error.
+    unsafe { return tamarin_net_local_port(sock); }
 }
 
 public int set_recv_timeout_ms(long sock, int ms) {
-    return tamarin_net_set_recv_timeout_ms(sock, ms);
+    // SAFETY: runtime validates socket handle and scalar timeout.
+    unsafe { return tamarin_net_set_recv_timeout_ms(sock, ms); }
 }
 
 public int set_nonblocking(long sock, bool nonblocking) {
     if (nonblocking) {
-        return tamarin_net_set_nonblocking(sock, 1);
+        // SAFETY: runtime validates socket handle.
+        unsafe { return tamarin_net_set_nonblocking(sock, 1); }
     }
-    return tamarin_net_set_nonblocking(sock, 0);
+    // SAFETY: runtime validates socket handle.
+    unsafe { return tamarin_net_set_nonblocking(sock, 0); }
 }
 
 // Returns 1 if readable, 0 on timeout, -1 on error.
 public int poll_read(long sock, int timeoutMs) {
-    return tamarin_net_poll_read(sock, timeoutMs);
+    // SAFETY: runtime validates socket handle and scalar timeout.
+    unsafe { return tamarin_net_poll_read(sock, timeoutMs); }
 }
 
 // Returns 1 if writable, 0 on timeout, -1 on error.
 public int poll_write(long sock, int timeoutMs) {
-    return tamarin_net_poll_write(sock, timeoutMs);
+    // SAFETY: runtime validates socket handle and scalar timeout.
+    unsafe { return tamarin_net_poll_write(sock, timeoutMs); }
 }
 
 public void close_socket(long sock) {
-    tamarin_net_close(sock);
+    // SAFETY: runtime ignores invalid handles and closes valid sockets.
+    unsafe { tamarin_net_close(sock); }
 }

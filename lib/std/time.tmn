@@ -25,8 +25,11 @@ extern "C" {
 public i64 now_ns() {
     i64 freq = 0i64;
     i64 counter = 0i64;
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&counter);
+    // SAFETY: freq and counter are live stack locals; Win32 API writes synchronously without retaining pointers.
+    unsafe {
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&counter);
+    }
     if (freq <= 0i64) {
         return 0i64;
     }
@@ -41,7 +44,8 @@ public i64 now_ns() {
     ts.tv_sec = 0L;
     ts.tv_nsec = 0L;
     // CLOCK_MONOTONIC on Darwin is 6
-    clock_gettime(6, &ts);
+    // SAFETY: ts is a live stack local; clock_gettime writes synchronously without retaining &ts.
+    unsafe { clock_gettime(6, &ts); }
     return ts.tv_sec * 1000000000i64 + ts.tv_nsec;
 }
 
@@ -51,7 +55,8 @@ public i64 now_ns() {
     ts.tv_sec = 0L;
     ts.tv_nsec = 0L;
     // CLOCK_MONOTONIC on Linux is 1
-    clock_gettime(1, &ts);
+    // SAFETY: ts is a live stack local; clock_gettime writes synchronously without retaining &ts.
+    unsafe { clock_gettime(1, &ts); }
     return ts.tv_sec * 1000000000i64 + ts.tv_nsec;
 }
 
@@ -65,17 +70,20 @@ public double elapsed_ms(i64 startNs, i64 endNs) {
 
 @cfg(target_os = "windows")
 public void sleep_ms(u32 ms) {
-    Sleep(ms);
+    // SAFETY: Win32 Sleep takes a scalar millisecond count.
+    unsafe { Sleep(ms); }
 }
 
 @cfg(not(target_os = "windows"))
 public void sleep_ms(u32 ms) {
     u32 remaining = ms;
     while (remaining > 1000u32) {
-        usleep(1000000u32);
+        // SAFETY: POSIX usleep takes a scalar microsecond count <= 1_000_000.
+        unsafe { usleep(1000000u32); }
         remaining = remaining - 1000u32;
     }
     if (remaining > 0u32) {
-        usleep(remaining * 1000u32);
+        // SAFETY: remaining <= 1000, so remaining * 1000 <= 1_000_000.
+        unsafe { usleep(remaining * 1000u32); }
     }
 }
