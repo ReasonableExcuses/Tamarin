@@ -71,7 +71,7 @@
           </div>
           <div class="tab-panel active" data-panel="simd">
             <div class="code-block">
-              <pre><code>@layout(scan)
+              <pre><code class="language-tamarin">@layout(scan)
 struct Body {
     float x;
     float y;
@@ -91,7 +91,7 @@ void step(float8 xs[4096], float8 ys[4096],
           </div>
           <div class="tab-panel" data-panel="cabi">
             <div class="code-block">
-              <pre><code>typedef u32 Magic;
+              <pre><code class="language-tamarin">typedef u32 Magic;
 
 @c_layout
 public struct PacketHeader {
@@ -116,7 +116,7 @@ public int handle_packet(int kind) {
           </div>
           <div class="tab-panel" data-panel="move">
             <div class="code-block">
-              <pre><code>enum Result&lt;T, E&gt; {
+              <pre><code class="language-tamarin">enum Result&lt;T, E&gt; {
     Ok(T),
     Err(E)
 }
@@ -171,7 +171,7 @@ int unwrap_or_neg(Result&lt;int, int&gt; res) {
                 <span>sh</span>
                 <button class="copy-btn" type="button">Copy</button>
               </div>
-              <pre><code>curl -fsSL https://raw.githubusercontent.com/ReasonableExcuses/Tamarin/main/scripts/install.sh | sh</code></pre>
+              <pre><code class="language-sh">curl -fsSL https://raw.githubusercontent.com/ReasonableExcuses/Tamarin/main/scripts/install.sh | sh</code></pre>
             </div>
           </div>
           <div>
@@ -181,7 +181,7 @@ int unwrap_or_neg(Result&lt;int, int&gt; res) {
                 <span>powershell</span>
                 <button class="copy-btn" type="button">Copy</button>
               </div>
-              <pre><code>irm https://raw.githubusercontent.com/ReasonableExcuses/Tamarin/main/scripts/install.ps1 | iex</code></pre>
+              <pre><code class="language-powershell">irm https://raw.githubusercontent.com/ReasonableExcuses/Tamarin/main/scripts/install.ps1 | iex</code></pre>
             </div>
           </div>
         </div>

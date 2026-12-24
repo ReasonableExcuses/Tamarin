@@ -85,7 +85,7 @@
             <span>sh</span>
             <button class="copy-btn" type="button">Copy</button>
           </div>
-          <pre><code>curl -fsSL https://raw.githubusercontent.com/ReasonableExcuses/Tamarin/main/scripts/install.sh | sh
+          <pre><code class="language-sh">curl -fsSL https://raw.githubusercontent.com/ReasonableExcuses/Tamarin/main/scripts/install.sh | sh
 export PATH="$HOME/.tamarin/bin:$PATH"</code></pre>
         </div>
 
@@ -95,7 +95,7 @@ export PATH="$HOME/.tamarin/bin:$PATH"</code></pre>
             <span>powershell</span>
             <button class="copy-btn" type="button">Copy</button>
           </div>
-          <pre><code>irm https://raw.githubusercontent.com/ReasonableExcuses/Tamarin/main/scripts/install.ps1 | iex</code></pre>
+          <pre><code class="language-powershell">irm https://raw.githubusercontent.com/ReasonableExcuses/Tamarin/main/scripts/install.ps1 | iex</code></pre>
         </div>
       </section>
 
@@ -107,7 +107,7 @@ export PATH="$HOME/.tamarin/bin:$PATH"</code></pre>
             <span>sh</span>
             <button class="copy-btn" type="button">Copy</button>
           </div>
-          <pre><code>git clone https://github.com/ReasonableExcuses/Tamarin.git
+          <pre><code class="language-sh">git clone https://github.com/ReasonableExcuses/Tamarin.git
 cd Tamarin
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release --parallel</code></pre>
@@ -118,7 +118,7 @@ cmake --build build --config Release --parallel</code></pre>
             <span>sh</span>
             <button class="copy-btn" type="button">Copy</button>
           </div>
-          <pre><code>python tests/run_all.py</code></pre>
+          <pre><code class="language-sh">python tests/run_all.py</code></pre>
         </div>
       </section>
 
@@ -129,7 +129,7 @@ cmake --build build --config Release --parallel</code></pre>
             <span>sh</span>
             <button class="copy-btn" type="button">Copy</button>
           </div>
-          <pre><code>tamarin --version
+          <pre><code class="language-sh">tamarin --version
 troop --version
 
 troop new hello --bin
@@ -191,7 +191,7 @@ troop run --release</code></pre>
             <span>sh</span>
             <button class="copy-btn" type="button">Copy</button>
           </div>
-          <pre><code>cd editors/vscode
+          <pre><code class="language-sh">cd editors/vscode
 npm install
 npx @vscode/vsce package
 code --install-extension tamarin-vscode-1.1.0.vsix</code></pre>
@@ -202,7 +202,7 @@ code --install-extension tamarin-vscode-1.1.0.vsix</code></pre>
             <span>json</span>
             <button class="copy-btn" type="button">Copy</button>
           </div>
-          <pre><code>{
+          <pre><code class="language-json">{
   "tamarin.lsp.path": "/usr/local/bin/tamarin-lsp"
 }</code></pre>
         </div>
@@ -213,7 +213,7 @@ code --install-extension tamarin-vscode-1.1.0.vsix</code></pre>
             <span>lua</span>
             <button class="copy-btn" type="button">Copy</button>
           </div>
-          <pre><code>local lspconfig = require('lspconfig')
+          <pre><code class="language-lua">local lspconfig = require('lspconfig')
 local configs = require('lspconfig.configs')
 
 if not configs.tamarin_lsp then
@@ -246,7 +246,7 @@ vim.filetype.add({ extension = { tam = 'tamarin', tmn = 'tamarin' } })</code></p
             <span>toml</span>
             <button class="copy-btn" type="button">Copy</button>
           </div>
-          <pre><code>[[language]]
+          <pre><code class="language-toml">[[language]]
 name = "tamarin"
 scope = "source.tamarin"
 file-types = ["tam", "tmn"]
@@ -264,7 +264,7 @@ args = ["--stdio"]</code></pre>
             <span>json</span>
             <button class="copy-btn" type="button">Copy</button>
           </div>
-          <pre><code>{
+          <pre><code class="language-json">{
   "clients": {
     "tamarin-lsp": {
       "enabled": true,

@@ -123,7 +123,7 @@
           <li>Integer: <code>int4</code> (<code>&lt;4 x i32&gt;</code>), <code>int8</code> (<code>&lt;8 x i32&gt;</code>), <code>int16</code> (<code>&lt;16 x i32&gt;</code>)</li>
         </ul>
         <div class="code-block">
-          <pre><code>float8 a = float8(1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f);
+          <pre><code class="language-tamarin">float8 a = float8(1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f);
 float8 b = float8(2.0f);
 float8 c = a * b + float8(0.5f);
 float lane0 = c[0];</code></pre>
@@ -246,7 +246,7 @@ float lane0 = c[0];</code></pre>
             <span>sh</span>
             <button class="copy-btn" type="button">Copy</button>
           </div>
-          <pre><code>troop new &lt;name&gt; --bin|--lib [-t raylib-game|sdl3-app]
+          <pre><code class="language-sh">troop new &lt;name&gt; --bin|--lib [-t raylib-game|sdl3-app]
 troop add &lt;dep&gt; / troop remove &lt;dep&gt;
 troop check
 troop build [--release]

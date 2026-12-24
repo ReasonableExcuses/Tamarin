@@ -72,7 +72,7 @@
             <span>sh</span>
             <button class="copy-btn" type="button">Copy</button>
           </div>
-          <pre><code>troop new wordstat --bin
+          <pre><code class="language-sh">troop new wordstat --bin
 cd wordstat</code></pre>
         </div>
         <div class="code-block">
@@ -80,7 +80,7 @@ cd wordstat</code></pre>
             <span>src/main.tmn</span>
             <button class="copy-btn" type="button">Copy</button>
           </div>
-          <pre><code>import std.io;
+          <pre><code class="language-tamarin">import std.io;
 import std.env;
 import std.fs;
 import std.fmt;
@@ -111,7 +111,7 @@ int main() {
             <span>sh</span>
             <button class="copy-btn" type="button">Copy</button>
           </div>
-          <pre><code># Format in place (deterministic, 4-space indent, comment-preserving)
+          <pre><code class="language-sh"># Format in place (deterministic, 4-space indent, comment-preserving)
 tamarin fmt -w src/main.tmn
 
 # Fast semantic, borrow, move, and race check without linking
@@ -139,7 +139,7 @@ tamarin build -g -O0 -I path/to/lib src/main.tmn -o wordstat</code></pre>
             <span>tamarin</span>
             <button class="copy-btn" type="button">Copy</button>
           </div>
-          <pre><code>Vec&lt;int&gt; make_scores() {
+          <pre><code class="language-tamarin">Vec&lt;int&gt; make_scores() {
     Vec&lt;int&gt; v = Vec&lt;int&gt;::init_filled(4, 0);
     v.set(0, 10);
     return move(v);
@@ -163,7 +163,7 @@ int sum_slice(const int xs[]) {
             <span>tamarin</span>
             <button class="copy-btn" type="button">Copy</button>
           </div>
-          <pre><code>enum ParseStatus {
+          <pre><code class="language-tamarin">enum ParseStatus {
     Ok(int),
     Invalid
 }
@@ -196,7 +196,7 @@ int extract(ParseStatus s) {
             <span>tamarin</span>
             <button class="copy-btn" type="button">Copy</button>
           </div>
-          <pre><code>@layout(scan)
+          <pre><code class="language-tamarin">@layout(scan)
 struct Body {
     float x;
     float y;
