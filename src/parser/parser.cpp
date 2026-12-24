@@ -1080,7 +1080,7 @@ Program Parser::parseProgram() {
         return std::make_shared<ast::CfgExpr>(ast::CfgOp::All, "", std::vector<std::shared_ptr<ast::CfgExpr>>{a, b}, b->loc);
     };
 
-    auto parseExternDeclOrBlock = [&](std::shared_ptr<ast::CfgExpr> outerCfg) {
+    auto parseExternDeclOrBlock = [&](std::shared_ptr<ast::CfgExpr> outerCfg, bool defaultUnsafe = false) {
         advance(); // consume 'extern'
         std::string linkage = "C";
         if (check(TokenKind::StringLiteral)) {
@@ -1090,7 +1090,7 @@ Program Parser::parseProgram() {
         if (match(TokenKind::LBrace)) {
             while (!check(TokenKind::RBrace) && !check(TokenKind::Eof)) {
                 auto iterOff = current_.location.offset;
-                if (auto d = parseTopDecl(/*defaultExtern=*/true, linkage, outerCfg)) {
+                if (auto d = parseTopDecl(/*defaultExtern=*/true, linkage, outerCfg, defaultUnsafe)) {
                     if (!d->cfg || d->cfg->evaluate(targetTriple_)) {
                         prog.decls.push_back(std::move(d));
                     }
@@ -1101,7 +1101,7 @@ Program Parser::parseProgram() {
             }
             expect(TokenKind::RBrace, "expected '}' after extern block");
         } else {
-            if (auto d = parseTopDecl(/*defaultExtern=*/true, linkage, outerCfg)) {
+            if (auto d = parseTopDecl(/*defaultExtern=*/true, linkage, outerCfg, defaultUnsafe)) {
                 if (!d->cfg || d->cfg->evaluate(targetTriple_)) {
                     prog.decls.push_back(std::move(d));
                 }
@@ -1166,6 +1166,16 @@ Program Parser::parseProgram() {
                 pendingCfg = combineCfg(pendingCfg, cfg);
                 continue;
             }
+            if (check(TokenKind::Unsafe) && lex_.peek().kind == TokenKind::Extern) {
+                advance(); // eat 'unsafe'
+                auto outerCfg = std::move(pendingCfg);
+                pendingCfg.reset();
+                parseExternDeclOrBlock(outerCfg, /*defaultUnsafe=*/true);
+                if (!check(TokenKind::Eof) && current_.location.offset == iterOff) {
+                    advance();
+                }
+                continue;
+            }
             if (check(TokenKind::Extern)) {
                 auto outerCfg = std::move(pendingCfg);
                 pendingCfg.reset();
@@ -1194,7 +1204,7 @@ Program Parser::parseProgram() {
                     check(TokenKind::Class) || check(TokenKind::Enum) ||
                     check(TokenKind::Trait) || check(TokenKind::Impl) ||
                     check(TokenKind::Import) || check(TokenKind::Extern) ||
-                    check(TokenKind::At)) {
+                    check(TokenKind::Unsafe) || check(TokenKind::At)) {
                     break;
                 }
                 advance();
@@ -1208,7 +1218,7 @@ Program Parser::parseProgram() {
     return prog;
 }
 
-DeclPtr Parser::parseTopDecl(bool defaultExtern, const std::string& defaultLinkage, std::shared_ptr<ast::CfgExpr> initialCfg) {
+DeclPtr Parser::parseTopDecl(bool defaultExtern, const std::string& defaultLinkage, std::shared_ptr<ast::CfgExpr> initialCfg, bool defaultUnsafe) {
     auto loc = current_.location;
     bool isPublic = false;
     bool isNoInline = false;
@@ -1218,7 +1228,7 @@ DeclPtr Parser::parseTopDecl(bool defaultExtern, const std::string& defaultLinka
     bool isExported = false;
     bool isAsync = false;
     bool isStatic = false;
-    bool isUnsafe = false;
+    bool isUnsafe = defaultUnsafe;
     LayoutDirective layout = LayoutDirective::Default;
     std::shared_ptr<ast::CfgExpr> cfg = std::move(initialCfg);
 

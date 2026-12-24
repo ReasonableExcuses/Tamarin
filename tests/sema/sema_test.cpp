@@ -3664,6 +3664,38 @@ TAMARIN_TEST(Sema, Audit_MovesFFIAndConcurrency) {
         "    int a[2] = {7, 8};\n"
         "    unsafe { return peek0(a); }\n"
         "}\n"));
+    // `unsafe extern "C"` block and single-declaration qualifiers are enforced
+    EXPECT_TRUE(expectSemaRejects(
+        "unsafe extern \"C\" {\n"
+        "    int raw_c_op(int x);\n"
+        "}\n"
+        "int main() { return raw_c_op(1); }\n",
+        "unsafe"));
+    EXPECT_TRUE(expectSemaRejects(
+        "unsafe extern \"C\" int raw_c_single(int x);\n"
+        "int main() { return raw_c_single(1); }\n",
+        "unsafe"));
+    EXPECT_TRUE(expectSemaRejects(
+        "extern \"C\" {\n"
+        "    unsafe int raw_c_inner(int x);\n"
+        "}\n"
+        "int main() { return raw_c_inner(1); }\n",
+        "unsafe"));
+    EXPECT_TRUE(expectSemaRejects(
+        "unsafe extern \"C\" { int raw_c_fp(int x); }\n"
+        "int main() { auto fp = raw_c_fp; return fp(1); }\n",
+        "unsafe"));
+    EXPECT_TRUE(expectSemaOk(
+        "unsafe extern \"C\" {\n"
+        "    int raw_c_ok(int x);\n"
+        "}\n"
+        "int main() { unsafe { return raw_c_ok(1); } }\n"));
+    // Backward-compatible plain `extern "C"` still callable without unsafe (scalars/raw ptrs)
+    EXPECT_TRUE(expectSemaOk(
+        "extern \"C\" {\n"
+        "    int plain_c_fn(int x);\n"
+        "}\n"
+        "int main() { return plain_c_fn(1); }\n"));
 
     // SEMA-014: parallel for outer field write & spawn conflict rejected; disjoint results[0/1] allowed
     EXPECT_TRUE(expectSemaRejects(

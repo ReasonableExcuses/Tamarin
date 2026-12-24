@@ -75,7 +75,7 @@ parallel for (int i = 0; i < N; i++) {
 
 Passing safe stack buffers to strictly non-escaping, non-aliasing libc and Tamarin runtime shims (`snprintf`, `memcpy`, `memmove`, `memset`, `strlen`, `memcmp`, `tamarin_fs_*`, `tamarin_tcp_*`, `tamarin_udp_*`, `tamarin_env_*`) is allowed via `isKnownNoEscapeLibcFn` in `src/sema/type_checker.cpp`. Arbitrary unchecked `extern "C"` functions still reject escaping safe stack pointers, references, and arrays.
 
-*Current FFI boundary note:* Calling `extern "C"` functions that take only scalars or raw pointers (`*T` / `*const T`, e.g., Raylib/SDL3 bindings) does not yet require an `unsafe` block in Tamarin (unlike Rust, which gates all C FFI calls behind `unsafe`). Tightening this to an explicit `trusted` / `unsafe extern "C"` contract is tracked as a post-`v1.0` hardening item.
+*Current FFI boundary note:* FFI authors can opt into strict `unsafe` gating with `unsafe extern "C" { ... }`, `unsafe extern "C" Ret fn(...);`, or `extern "C" { unsafe Ret fn(...); }` — calls and function-pointer references to those declarations are rejected outside `unsafe { ... }`. Plain `extern "C"` functions that take only scalars or raw pointers (`*T` / `*const T`, e.g., Raylib/SDL3 bindings) remain callable without `unsafe` for `1.x` backwards compatibility while safe stack pointers/references/arrays remain blocked from escaping into unchecked externals.
 
 ---
 

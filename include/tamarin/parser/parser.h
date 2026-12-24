@@ -64,7 +64,8 @@ private:
     // Declarations
     ast::ImportDecl parseImport();
     ast::DeclPtr parseTopDecl(bool defaultExtern = false, const std::string& defaultLinkage = "",
-                              std::shared_ptr<ast::CfgExpr> initialCfg = nullptr);
+                              std::shared_ptr<ast::CfgExpr> initialCfg = nullptr,
+                              bool defaultUnsafe = false);
     ast::DeclPtr parseEnumDecl(bool isPublic = false);
     ast::DeclPtr parseTraitDecl(bool isPublic = false);
     ast::DeclPtr parseImplDecl();
