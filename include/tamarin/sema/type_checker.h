@@ -139,6 +139,10 @@ public:
     void exitUnsafeScope() noexcept { if (unsafeScopeDepth_ > 0) --unsafeScopeDepth_; }
     bool isInUnsafeScope() const noexcept { return unsafeScopeDepth_ > 0; }
 
+    /// Require 'unsafe' for non-allowlisted extern "C" calls and function-pointer references.
+    void setStrictFfi(bool strict) noexcept { strictFfi_ = strict; }
+    bool isStrictFfi() const noexcept { return strictFfi_; }
+
     /// Get the symbol table.
     SymbolTable& symbols() noexcept { return syms_; }
     const SymbolTable& symbols() const noexcept { return syms_; }
@@ -369,6 +373,7 @@ private:
     size_t parallelLoopScopeDepth_ = 0;
     int taskScopeDepth_ = 0;
     int unsafeScopeDepth_ = 0;
+    bool strictFfi_ = false;
     std::unordered_set<std::string> parallelLoopInductionVars_;
     std::unordered_set<std::string> activeReductionVars_;
     const Type* currentRecord_ = nullptr;

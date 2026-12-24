@@ -10,6 +10,32 @@ namespace tamarin::sema {
 
 using namespace ast;
 
+namespace {
+
+// Allowlist of libc/runtime functions verified not to retain caller stack pointers,
+// references, or views after returning, exempting them from unknown-extern errors.
+bool isKnownNoEscapeLibcFn(std::string_view name) {
+    static const std::unordered_set<std::string_view> kNoEscapeLibc = {
+        "snprintf", "vsnprintf", "printf",
+        "puts", "fputs", "strlen", "strnlen", "strcmp", "strncmp",
+        "memcmp", "memset", "fwrite", "fread", "fopen", "fclose",
+        "fflush", "remove", "rename", "popen", "_popen", "pclose", "_pclose",
+        "system", "access", "_access", "mkdir", "_mkdir",
+        "tamarin_tcp_listen", "tamarin_tcp_connect", "tamarin_tcp_send",
+        "tamarin_tcp_recv", "tamarin_udp_bind", "tamarin_udp_send_to",
+        "tamarin_udp_recv_from",
+        "tamarin_fs_is_dir", "tamarin_fs_is_file", "tamarin_fs_file_size",
+        "tamarin_fs_mtime_sec", "tamarin_fs_read_dir", "tamarin_fs_read_dir_typed", "tamarin_fs_sync",
+        "tamarin_fs_mmap_ro", "tamarin_env_cwd", "tamarin_env_set_cwd",
+        "tamarin_env_argv",
+        "atoi", "atof", "strtol",
+        "strtoul", "strtoll", "strtoull", "strtod"
+    };
+    return kNoEscapeLibc.count(name) > 0;
+}
+
+} // namespace
+
 void TypeChecker::registerGenericFunction(const std::string& name, const ast::FunctionDecl* decl) {
     genericFunctions_[name] = decl;
     if (decl && currentModuleScope_) genericFuncModules_[decl] = currentModuleScope_;
@@ -3739,6 +3765,16 @@ const Type* TypeChecker::checkIdentifier(IdentifierExpr& expr) {
         diag_.report(expr.loc, Severity::Error,
                      "unsafe operation: referencing unsafe function '" + expr.name +
                      "' requires an 'unsafe { ... }' block or 'unsafe' function");
+    } else if (strictFfi_ && sym->isFunction && unsafeScopeDepth_ == 0) {
+        const FunctionBorrowSummary* refSummary = getFunctionSummary(expr.name);
+        if (!refSummary && !sym->mangledName.empty()) {
+            refSummary = getFunctionSummary(sym->mangledName);
+        }
+        if (refSummary && refSummary->isExternal && !isKnownNoEscapeLibcFn(expr.name)) {
+            diag_.report(expr.loc, Severity::Error,
+                         "unsafe operation: referencing external C function '" + expr.name +
+                         "' requires an 'unsafe { ... }' block or 'unsafe' function under --strict-ffi");
+        }
     }
     if ((sym->isConst || (retTy && retTy->isConst)) && retTy && !retTy->isConst) {
         if (retTy->isArray()) {
@@ -6232,32 +6268,16 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
         summary = getFunctionSummary(sym->mangledName);
     }
 
-    // Allowlist of libc/runtime functions verified not to retain caller stack pointers,
-    // references, or views after returning, exempting them from unknown-extern errors.
-    static const auto isKnownNoEscapeLibcFn = [](std::string_view name) -> bool {
-        static const std::unordered_set<std::string_view> kNoEscapeLibc = {
-            "snprintf", "vsnprintf", "printf", "fprintf", "sprintf", "sscanf",
-            "puts", "fputs", "strlen", "strnlen", "strcmp", "strncmp",
-            "memcmp", "memset", "fwrite", "fread", "fopen", "fclose",
-            "fflush", "remove", "rename", "popen", "_popen", "pclose", "_pclose",
-            "system", "access", "_access", "mkdir", "_mkdir",
-            "tamarin_tcp_listen", "tamarin_tcp_connect", "tamarin_tcp_send",
-            "tamarin_tcp_recv", "tamarin_udp_bind", "tamarin_udp_send_to",
-            "tamarin_udp_recv_from",
-            "tamarin_fs_is_dir", "tamarin_fs_is_file", "tamarin_fs_file_size",
-            "tamarin_fs_mtime_sec", "tamarin_fs_read_dir", "tamarin_fs_read_dir_typed", "tamarin_fs_sync",
-            "tamarin_fs_mmap_ro", "tamarin_env_cwd", "tamarin_env_set_cwd",
-            "tamarin_env_argv",
-            "atoi", "atof", "strtol",
-            "strtoul", "strtoll", "strtoull", "strtod"
-        };
-        return kNoEscapeLibc.count(name) > 0;
-    };
     bool isExternal = (summary && summary->isExternal);
     if (!summary && sym) {
         isExternal = false;
     }
     const bool isVerifiedNoEscapeLibc = isExternal && isKnownNoEscapeLibcFn(expr.callee);
+    if (strictFfi_ && isExternal && !isVerifiedNoEscapeLibc && unsafeScopeDepth_ == 0 && !(sym && sym->isUnsafe)) {
+        diag_.report(expr.loc, Severity::Error,
+                     "unsafe operation: call to external C function '" + expr.callee +
+                     "' requires an 'unsafe { ... }' block or 'unsafe' function under --strict-ffi");
+    }
     if (isVerifiedNoEscapeLibc) {
         isExternal = false;
     }

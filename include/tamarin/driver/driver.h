@@ -27,6 +27,7 @@ struct DriverOptions {
     int  optLevel = 0;
     bool debugInfo = false;
     bool fastMath = false;
+    bool strictFfi = false;
     bool emitIR   = false;
     bool emitTIR  = false;
     bool emitLLVM = false;

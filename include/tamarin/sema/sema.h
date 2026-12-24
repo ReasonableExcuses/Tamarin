@@ -41,6 +41,10 @@ public:
     void setLibraryMode(bool isLib) noexcept { isLibraryMode_ = isLib; }
     bool isLibraryMode() const noexcept { return isLibraryMode_; }
 
+    /// Require 'unsafe' for all non-allowlisted extern "C" calls and function-pointer references.
+    void setStrictFfi(bool strict) noexcept { checker_.setStrictFfi(strict); }
+    bool isStrictFfi() const noexcept { return checker_.isStrictFfi(); }
+
     /// Set target triple used to evaluate `@cfg` conditional compilation gates.
     void setTargetTriple(target::TargetTriple triple) noexcept { targetTriple_ = std::move(triple); }
     const target::TargetTriple& getTargetTriple() const noexcept { return targetTriple_; }

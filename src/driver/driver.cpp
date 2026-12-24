@@ -175,6 +175,7 @@ int Driver::check() {
     sema::Sema sema(diag_);
     sema.setTargetTriple(triple);
     sema.setLibraryMode(options_.outputKind != DriverOptions::OutputKind::Exe);
+    sema.setStrictFfi(options_.strictFfi);
     if (!sema.analyzeModules(graph.getTopologicalOrder())) {
         std::cerr << "TAMARIN compilation failed.\n";
         return 1;
@@ -212,6 +213,7 @@ int Driver::build() {
     sema::Sema sema(diag_);
     sema.setTargetTriple(triple);
     sema.setLibraryMode(options_.outputKind != DriverOptions::OutputKind::Exe);
+    sema.setStrictFfi(options_.strictFfi);
     if (!sema.analyzeModules(graph.getTopologicalOrder())) {
         std::cerr << "TAMARIN compilation failed.\n";
         return 1;

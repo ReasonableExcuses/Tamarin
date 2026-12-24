@@ -3957,6 +3957,41 @@ TAMARIN_TEST(Sema, Audit_LayoutAutoDeclsAndControlFlow) {
         "}\n",
         "borrows it"));
 
+    // Opt-in --strict-ffi gates non-allowlisted extern "C" calls and fn pointers behind unsafe
+    auto runStrictFfi = [](const char* src, bool expectOk, const char* expectedErr) -> bool {
+        SourceManager sm;
+        auto fileId = sm.addSource("strict_ffi.tam", src);
+        std::ostringstream errs;
+        DiagnosticEngine diag(sm, errs);
+        lexer::Lexer lex(sm, fileId, diag);
+        parser::Parser p(lex, diag);
+        auto prog = p.parseProgram();
+        if (diag.hasErrors()) return false;
+        sema::Sema sema(diag);
+        sema.setStrictFfi(true);
+        bool ok = sema.analyze(prog);
+        if (expectOk) return ok && !diag.hasErrors();
+        if (ok || !diag.hasErrors()) return false;
+        if (!expectedErr) return true;
+        return errs.str().find(expectedErr) != std::string::npos;
+    };
+    EXPECT_TRUE(runStrictFfi(
+        "extern \"C\" int ext_add(int a, int b);\n"
+        "int main() { return ext_add(1, 2); }\n",
+        false, "--strict-ffi"));
+    EXPECT_TRUE(runStrictFfi(
+        "extern \"C\" int ext_add(int a, int b);\n"
+        "int main() { unsafe { return ext_add(1, 2); } }\n",
+        true, nullptr));
+    EXPECT_TRUE(runStrictFfi(
+        "extern \"C\" int ext_add(int a, int b);\n"
+        "int main() { fn(int, int) -> int f = ext_add; return f(1, 2); }\n",
+        false, "--strict-ffi"));
+    EXPECT_TRUE(runStrictFfi(
+        "extern \"C\" u64 strlen(*const u8 s);\n"
+        "int main() { return (int)strlen(\"ok\"); }\n",
+        true, nullptr));
+
     return true;
 }
 

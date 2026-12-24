@@ -40,6 +40,7 @@ static void printHelp() {
               << "  -O0, -O1, -O2, -O3    Optimization levels (-O0: debug, -O2: release)\n"
               << "  -g                    Emit source-level debug info (DWARF / CodeView PDB)\n"
               << "  --fast-math           Enable aggressive floating-point reassociation and SIMD vectorization\n"
+              << "  --strict-ffi          Require 'unsafe' for all non-allowlisted extern \"C\" calls and fn pointers\n"
               << "  --dump-ast            Dump parsed Abstract Syntax Tree (AST)\n"
               << "  --emit-tir, --emit-ir Dump Tamarin Intermediate Representation (TIR)\n"
               << "  --emit-llvm           Dump raw unoptimized LLVM IR\n"
@@ -211,6 +212,8 @@ int main(int argc, char* argv[]) {
             opts.emitAsm = true;
         } else if (arg == "--fast-math" || arg == "-ffast-math") {
             opts.fastMath = true;
+        } else if (arg == "--strict-ffi") {
+            opts.strictFfi = true;
         } else if (arg == "--memory-stats") {
             opts.memoryStats = true;
         } else if (arg == "--emit-memory-report") {
