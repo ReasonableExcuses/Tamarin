@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Tamarin Multi-Platform Test Runner & Verification Harness (v1.0.0)
+Tamarin Multi-Platform Test Runner & Verification Harness (v1.1.0)
 
 Executes the entire Tamarin test gauntlet across Windows, Linux, and macOS:
   1. C++ Unit Tests (tamarin_tests: 603 tests)
@@ -468,11 +468,11 @@ class TestHarness:
 
             # 1. Troop CLI --version
             v1 = subprocess.run([str(self.troop_bin), "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            self.record("Troop E2E", "Troop CLI --version reports 1.0.0", "1.0.0" in v1.stdout)
+            self.record("Troop E2E", "Troop CLI --version reports 1.1.0", "1.1.0" in v1.stdout)
 
             # 2. Tamarin CLI 'tamarin troop --version' alias
             v2 = subprocess.run([str(self.tamarin_bin), "troop", "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            self.record("Troop E2E", "Tamarin CLI 'tamarin troop --version' alias works", "1.0.0" in v2.stdout)
+            self.record("Troop E2E", "Tamarin CLI 'tamarin troop --version' alias works", "1.1.0" in v2.stdout)
 
             # 3. Scaffold core_math library
             p3 = subprocess.run([str(self.troop_bin), "new", "core_math", "--lib"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=tmp)
@@ -1017,7 +1017,7 @@ def main():
     clang_bin = args.clang or os.environ.get("TAMARIN_CLANG") or shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
 
     print(cyan("======================================================================"))
-    print(cyan(f" Tamarin Cross-Platform Verification Orchestrator (v1.0.0)"))
+    print(cyan(f" Tamarin Cross-Platform Verification Orchestrator (v1.1.0)"))
     print(cyan(f" OS: {platform.system()} {platform.release()} ({platform.machine()})"))
     print(cyan("======================================================================"))
     print(f"  Tamarin Binary:      {tamarin_bin or red('NOT FOUND')}")

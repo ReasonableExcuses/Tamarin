@@ -9,7 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+---
+
+## [1.1.0] - 2026-12-24
+
 ### Added
+- **Optional `unsafe extern "C"` FFI gating (`include/tamarin/parser/parser.h`, `src/parser/parser.cpp`, `tests/sema/sema_test.cpp`, `docs/memory-and-concurrency.md`)**: Supports `unsafe extern "C" { ... }`, `unsafe extern "C" Ret fn(...);`, and `extern "C" { unsafe Ret fn(...); }`, rejecting calls and function-pointer references outside `unsafe { ... }` while keeping plain `extern "C"` callable without `unsafe` for `1.x` compatibility. Added 6 new sema tests.
 - **Flagship PNG + zlib/DEFLATE codec benchmark (`benchmarks/projects/tamarin_png/`)**: Zero-`unsafe`, spec-compliant PNG + RFC 1950 zlib + RFC 1951 DEFLATE (BTYPE 0/1/2: stored, fixed, and dynamic Huffman) encoder/decoder with IEEE CRC-32, chunked Adler-32, all 5 PNG scanline filters, **CPython `zlib.decompress` + `binascii.crc32` cross-validation**, and a **1,006/1,006** malformed-input + fuzz gauntlet (bit-exact `bytes=26718`, `fnv1a=0cbc849715d0bac3`, **39.2×** compression). On 512×512 RGBA × 5 reps (Windows AMD64, median of 5 runs): **6.56 ms (`762.36 MB/s`) encode** (**#1** vs Clang C++20 `7.27 ms` / safe Rust `7.49 ms`), **9.08 ms (`550.44 MB/s`) decode** (**1.87× faster** than safe Rust `16.99 ms`, within 8% of manual C++20 `8.41 ms`), **77.5 KB** binary (**2.21×–2.37× smaller**).
 - **Linux ASan/UBSan/TSan CI workflow & fuzz smoke harness (`.github/workflows/sanitizers.yml`, `scripts/fuzz_smoke.py`)**: Continuous AddressSanitizer + UndefinedBehaviorSanitizer (`tamarin_tests` + 300-case fuzz smoke) and ThreadSanitizer concurrency checks on Linux. Uses plain `tamarin_runtime` / `tamarin_runtime_static` archives for generated child `.tmn` binaries via `TAMARIN_RUNTIME_LIB` / `TAMARIN_RUNTIME_STATIC_LIB`.
 - **Zero-`unsafe` flagship CI guard (`scripts/check_zero_unsafe.py`)**: Wired into Suite 14 of `tests/run_all.py`, enforcing zero `unsafe` blocks or unchecked built-ins across all 11 flagship/safe source files.
