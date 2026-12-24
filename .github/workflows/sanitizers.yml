@@ -51,7 +51,7 @@ jobs:
 
       - name: Build Tamarin & unit tests
         run: |
-          cmake --build build-asan --target tamarin tamarin_tests --parallel
+          cmake --build build-asan --target tamarin tamarin_tests tamarin_runtime --parallel
 
       - name: Build plain runtime archives for generated test binaries
         run: |
@@ -75,6 +75,31 @@ jobs:
           UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
         run: |
           python scripts/fuzz_smoke.py --tamarin ./build-asan/tamarin --iters 300 --seed 2026
+
+      - name: Run flagship apps under ASan + UBSan
+        env:
+          ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1:abort_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/tam-asan
+          for app in tamarin_png tamarin_qoi tamarin_box2d tamarin_grep; do
+            echo "=== Building $app (ASan + UBSan) ==="
+            ./build-asan/tamarin build -O0 --emit-llvm --emit=obj -I lib \
+              "benchmarks/projects/$app/src/main.tmn" -o "/tmp/tam-asan/$app.o" \
+              | sed '/^TAMARIN: Successfully /,$d' > "/tmp/tam-asan/$app.ll"
+            clang++ -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g \
+              "/tmp/tam-asan/$app.ll" build-asan/libtamarin_runtime.a \
+              -lm -lpthread -ldl -o "/tmp/tam-asan/$app"
+          done
+          echo "=== Running tamarin_png ==="
+          /tmp/tam-asan/tamarin_png
+          echo "=== Running tamarin_qoi ==="
+          /tmp/tam-asan/tamarin_qoi
+          echo "=== Running tamarin_box2d --parallel ==="
+          /tmp/tam-asan/tamarin_box2d --parallel
+          echo "=== Running tamarin_grep ==="
+          /tmp/tam-asan/tamarin_grep isReference src --bench --reps 1
 
   tsan-concurrency:
     name: TSan Concurrency (Ubuntu 24.04)
@@ -106,10 +131,24 @@ jobs:
 
       - name: Build Tamarin runtime tests
         run: |
-          cmake --build build-tsan --target tamarin_tests --parallel
+          cmake --build build-tsan --target tamarin tamarin_tests tamarin_runtime --parallel
 
       - name: Run concurrency tests under TSan
         env:
           TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1"
         run: |
           ./build-tsan/tamarin_tests ConcurrencySoundness
+
+      - name: Run tamarin_box2d --parallel under TSan
+        env:
+          TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1"
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/tam-tsan
+          ./build-tsan/tamarin build -O0 --emit-llvm --emit=obj -I lib \
+            benchmarks/projects/tamarin_box2d/src/main.tmn -o /tmp/tam-tsan/box2d.o \
+            | sed '/^TAMARIN: Successfully /,$d' > /tmp/tam-tsan/box2d.ll
+          clang++ -fsanitize=thread -fno-omit-frame-pointer -O1 -g \
+            /tmp/tam-tsan/box2d.ll build-tsan/libtamarin_runtime.a \
+            -lm -lpthread -ldl -o /tmp/tam-tsan/box2d
+          /tmp/tam-tsan/box2d --parallel
