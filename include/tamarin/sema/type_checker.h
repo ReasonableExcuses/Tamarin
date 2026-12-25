@@ -377,7 +377,8 @@ private:
     void checkCallSiteBorrowSafety(const std::string& calleeName,
                                    const std::vector<ast::ExprPtr>& args,
                                    const std::vector<const Type*>& paramTypes,
-                                   SourceLocation loc);
+                                   SourceLocation loc,
+                                   const ast::Expr* receiverExpr = nullptr);
 
     int loopDepth_ = 0;
     int switchDepth_ = 0;

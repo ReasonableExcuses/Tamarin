@@ -654,14 +654,16 @@ public struct FixedString {
 
     char get(int idx) const {
         if (idx < 0 || idx >= this.len) {
-            return (char)this.data[-1];
+            int oob = -1;
+            return (char)this.data[oob];
         }
         return (char)this.data[idx];
     }
 
     void set(int idx, char c) {
         if (idx < 0 || idx >= this.len) {
-            this.data[-1] = 0u8;
+            int oob = -1;
+            this.data[oob] = 0u8;
             return;
         }
         this.data[idx] = (u8)c;

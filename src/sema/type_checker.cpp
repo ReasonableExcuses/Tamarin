@@ -2260,22 +2260,8 @@ void TypeChecker::registerBorrowsInInitializer(const std::string& borrowerBase, 
     }
     if (initExpr->kind == ExprKind::Unary && static_cast<const UnaryExpr&>(*initExpr).op == UnaryOp::AddrOf) {
         auto& un = static_cast<const UnaryExpr&>(*initExpr);
-        auto [tStr, rTarget] = std::pair<std::string, std::string>{"", ""};
-        // Delegate to normal borrow registration using borrowerBase
-        if (un.operand->kind == ExprKind::Identifier) {
-            auto n = static_cast<const IdentifierExpr&>(*un.operand).name;
-            auto sym = syms_.lookup(n);
-            if (sym && sym->type && sym->type->isRef()) {
-                for (const auto& frame : activeBorrowsStack_) {
-                    for (const auto& b : frame) {
-                        if (b.borrower == n) { tStr = b.target; rTarget = b.rootTarget; break; }
-                    }
-                    if (!tStr.empty()) break;
-                }
-            }
-            if (tStr.empty()) { tStr = n; rTarget = n; }
-        } else {
-            // Field/Index
+        auto [tStr, rTarget] = extractBorrowTargetImpl(un.operand.get(), syms_, &activeBorrowsStack_);
+        if (tStr.empty()) {
             uint64_t bid = 0;
             std::string rk;
             tStr = buildSpawnAccessKey(un.operand.get(), syms_, bid, rk);
@@ -2786,7 +2772,7 @@ static std::pair<std::string, std::string> extractBorrowTargetImpl(
         std::string n = static_cast<const ast::IdentifierExpr*>(expr)->name;
         if (activeBorrows) {
             auto sym = syms.lookup(n);
-            if (sym && sym->type && sym->type->isRef()) {
+            if (sym && sym->type && sym->type->isReference()) {
                 for (const auto& frame : *activeBorrows) {
                     for (const auto& b : frame) {
                         if (b.borrower == n) {
@@ -2947,7 +2933,8 @@ bool TypeChecker::registerBorrow(const std::string& borrower, const std::string&
 void TypeChecker::checkCallSiteBorrowSafety(const std::string& calleeName,
                                             const std::vector<ast::ExprPtr>& args,
                                             const std::vector<const Type*>& paramTypes,
-                                            SourceLocation loc) {
+                                            SourceLocation loc,
+                                            const ast::Expr* receiverExpr) {
     (void)loc;
     std::vector<ActiveBorrow> tempBorrows;
     for (size_t i = 0; i < args.size(); ++i) {
@@ -2991,6 +2978,13 @@ void TypeChecker::checkCallSiteBorrowSafety(const std::string& calleeName,
         return root;
     };
     std::vector<CallMutBorrow> callMutBorrows;
+    // Include implicit mutable `this` receiver so `s.bad_swap(s.x)` cannot alias `this`.
+    if (receiverExpr) {
+        auto [recvT, recvR] = extractBorrowTargetImpl(receiverExpr, syms_, &activeBorrowsStack_);
+        if (!recvR.empty()) {
+            callMutBorrows.push_back({recvT.empty() ? recvR : recvT, recvR, resolveBaseStorage(recvR)});
+        }
+    }
     for (size_t i = 0; i < args.size(); ++i) {
         if (i < paramTypes.size() && paramTypes[i]) {
             auto paramTy = paramTypes[i];
@@ -6800,13 +6794,24 @@ const Type* TypeChecker::checkIndex(IndexExpr& expr) {
 
     recordParallelRead(&expr);
 
-    // Compile-time bounds checking for fixed arrays with constant indices
-    if (arrTy->isArray() && arrTy->arraySize >= 0 && expr.index->kind == ExprKind::IntLiteral) {
-        auto idxVal = static_cast<IntLiteralExpr*>(expr.index.get())->value;
-        if (idxVal < 0 || idxVal >= arrTy->arraySize) {
+    // Compile-time bounds checking for fixed arrays with constant indices (including negative literals).
+    if (arrTy->isArray() && arrTy->arraySize >= 0) {
+        bool hasConstIdx = false;
+        int64_t idxVal = 0;
+        if (expr.index->kind == ExprKind::IntLiteral) {
+            hasConstIdx = true;
+            idxVal = static_cast<int64_t>(static_cast<IntLiteralExpr*>(expr.index.get())->value);
+        } else if (expr.index->kind == ExprKind::Unary &&
+                   static_cast<UnaryExpr*>(expr.index.get())->op == UnaryOp::Neg &&
+                   static_cast<UnaryExpr*>(expr.index.get())->operand &&
+                   static_cast<UnaryExpr*>(expr.index.get())->operand->kind == ExprKind::IntLiteral) {
+            hasConstIdx = true;
+            idxVal = -static_cast<int64_t>(static_cast<IntLiteralExpr*>(static_cast<UnaryExpr*>(expr.index.get())->operand.get())->value);
+        }
+        if (hasConstIdx && (idxVal < 0 || idxVal >= arrTy->arraySize)) {
             diag_.report(expr.index->loc, Severity::Error,
                          "array index out of bounds: index " + std::to_string(idxVal) +
-                         " exceeds fixed array length " + std::to_string(arrTy->arraySize));
+                         (idxVal < 0 ? " is negative" : " exceeds fixed array length " + std::to_string(arrTy->arraySize)));
         }
     }
 
@@ -7479,13 +7484,17 @@ const Type* TypeChecker::checkMethodCall(MethodCallExpr& expr) {
 
     if (!m->isConst && !isThreadSafeConcurrentType(baseTy)) {
         validateMutationAccess(expr.object.get(), "call mutating method '" + expr.methodName + "' on", expr.loc);
-        if (expr.object->kind == ExprKind::Identifier) {
-            auto recvName = static_cast<const IdentifierExpr&>(*expr.object).name;
+        auto [rawT, rawRoot] = extractBorrowTargetImpl(expr.object.get(), syms_, nullptr);
+        const std::string& rawCmpT = rawT.empty() ? rawRoot : rawT;
+        auto [recvT, recvRoot] = extractBorrowTargetImpl(expr.object.get(), syms_, &activeBorrowsStack_);
+        if (!recvRoot.empty()) {
+            const std::string& cmpT = recvT.empty() ? recvRoot : recvT;
             for (const auto& frame : activeBorrowsStack_) {
                 for (const auto& b : frame) {
-                    if (b.rootTarget == recvName || b.target == recvName) {
+                    if (!rawCmpT.empty() && b.borrower == rawCmpT) continue;
+                    if (borrowTargetsConflict(b.target, b.rootTarget, cmpT, recvRoot)) {
                         diag_.report(expr.loc, Severity::Error,
-                                     "cannot call mutating method '" + expr.methodName + "' on '" + recvName +
+                                     "cannot call mutating method '" + expr.methodName + "' on '" + cmpT +
                                      "' while active borrow '" + b.borrower + "' borrows it");
                         break;
                     }
@@ -7594,7 +7603,8 @@ const Type* TypeChecker::checkMethodCall(MethodCallExpr& expr) {
         }
     }
 
-    checkCallSiteBorrowSafety(expr.methodName, expr.args, m->paramTypes, expr.loc);
+    checkCallSiteBorrowSafety(expr.methodName, expr.args, m->paramTypes, expr.loc,
+                              (!m->isConst && !isThreadSafeConcurrentType(baseTy)) ? expr.object.get() : nullptr);
 
     if (isFieldInitCall) {
         markFieldAssigned(fieldInitOwner, fieldInitName);
@@ -7671,6 +7681,8 @@ const Type* TypeChecker::checkMethodCall(MethodCallExpr& expr) {
         storedBorrowIndices = &summary->paramBorrowsStoredInThis;
     }
     if (storedBorrowIndices) {
+        auto [docPathT, docPathR] = extractBorrowTargetImpl(expr.object.get(), syms_, nullptr);
+        std::string borrowerKey = docPathT.empty() ? docPathR : docPathT;
         std::string docName;
         const ast::Expr* docRoot = expr.object.get();
         while (docRoot) {
@@ -7681,6 +7693,7 @@ const Type* TypeChecker::checkMethodCall(MethodCallExpr& expr) {
         if (docRoot && docRoot->kind == ExprKind::Identifier) {
             docName = static_cast<const IdentifierExpr&>(*docRoot).name;
         }
+        if (borrowerKey.empty()) borrowerKey = docName;
         size_t docDepth = !docName.empty() ? syms_.lookupScopeDepth(docName) : 0;
         for (int pIdx : *storedBorrowIndices) {
             if (pIdx < 0 || pIdx >= static_cast<int>(expr.args.size())) continue;
@@ -7734,17 +7747,20 @@ const Type* TypeChecker::checkMethodCall(MethodCallExpr& expr) {
                             merged.add(ProvenanceOrigin{ProvenanceKind::LocalStack, argDepth > 0 ? argDepth : syms_.depth(), argRoot});
                             setVarProvenance(docName, merged);
                         }
-                        registerBorrow(docName, argT.empty() ? argRoot : argT, argRoot,
+                        registerBorrow(borrowerKey, argT.empty() ? argRoot : argT, argRoot,
                                        /*isMutable=*/false, docDepth > 0 ? docDepth : syms_.depth(), expr.loc);
                     }
                 }
             }
         }
-    } else if (expr.methodName == "release" && expr.object->kind == ExprKind::Identifier) {
-        std::string docName = static_cast<const IdentifierExpr&>(*expr.object).name;
-        for (auto& frame : activeBorrowsStack_) {
-            frame.erase(std::remove_if(frame.begin(), frame.end(),
-                [&](const ActiveBorrow& b) { return b.borrower == docName; }), frame.end());
+    } else if (expr.methodName == "release") {
+        auto [docT, docR] = extractBorrowTargetImpl(expr.object.get(), syms_, nullptr);
+        std::string docName = docT.empty() ? docR : docT;
+        if (!docName.empty()) {
+            for (auto& frame : activeBorrowsStack_) {
+                frame.erase(std::remove_if(frame.begin(), frame.end(),
+                    [&](const ActiveBorrow& b) { return b.borrower == docName; }), frame.end());
+            }
         }
     }
 
@@ -8865,8 +8881,17 @@ static void computeNllBlockLiveness(const std::vector<ast::StmtPtr>& stmts,
                 }
                 case ExprKind::Unary: {
                     auto& u = static_cast<const UnaryExpr&>(*expr);
-                    bool pinOp = (u.op == UnaryOp::AddrOf);
-                    visitExpr(u.operand.get(), inPinnedCtx, pinOp);
+                    if (u.op == UnaryOp::AddrOf) {
+                        // Pin direct identifiers (&x) and deref-reborrows (&(*p)).
+                        const ast::Expr* op = u.operand.get();
+                        while (op && op->kind == ExprKind::Unary &&
+                               static_cast<const UnaryExpr*>(op)->op == UnaryOp::Deref) {
+                            op = static_cast<const UnaryExpr*>(op)->operand.get();
+                        }
+                        visitExpr(op, inPinnedCtx, /*pinDirectIdent=*/true);
+                    } else {
+                        visitExpr(u.operand.get(), inPinnedCtx);
+                    }
                     break;
                 }
                 case ExprKind::Assign: {
@@ -10154,6 +10179,215 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
                 }
                 activeReductionVars_.insert(r.varName);
                 registeredReductions.push_back(r.varName);
+            }
+
+            // Reject non-reduction reads of reduction variables inside parallel loops.
+            if (pf.body && !pf.reductions.empty()) {
+                std::function<bool(const ast::Expr*, const std::string&)> exprMentionsVar =
+                    [&](const ast::Expr* e, const std::string& name) -> bool {
+                    if (!e) return false;
+                    switch (e->kind) {
+                        case ExprKind::Identifier:
+                            return static_cast<const IdentifierExpr*>(e)->name == name;
+                        case ExprKind::Binary: {
+                            auto& b = static_cast<const BinaryExpr&>(*e);
+                            return exprMentionsVar(b.lhs.get(), name) || exprMentionsVar(b.rhs.get(), name);
+                        }
+                        case ExprKind::Unary:
+                            return exprMentionsVar(static_cast<const UnaryExpr*>(e)->operand.get(), name);
+                        case ExprKind::Assign: {
+                            auto& a = static_cast<const AssignExpr&>(*e);
+                            return exprMentionsVar(a.target.get(), name) || exprMentionsVar(a.value.get(), name);
+                        }
+                        case ExprKind::Call: {
+                            auto& c = static_cast<const CallExpr&>(*e);
+                            for (const auto& a : c.args) if (exprMentionsVar(a.get(), name)) return true;
+                            return false;
+                        }
+                        case ExprKind::MethodCall: {
+                            auto& mc = static_cast<const MethodCallExpr&>(*e);
+                            if (exprMentionsVar(mc.object.get(), name)) return true;
+                            for (const auto& a : mc.args) if (exprMentionsVar(a.get(), name)) return true;
+                            return false;
+                        }
+                        case ExprKind::Field:
+                            return exprMentionsVar(static_cast<const FieldExpr*>(e)->object.get(), name);
+                        case ExprKind::Index: {
+                            auto& ix = static_cast<const IndexExpr&>(*e);
+                            return exprMentionsVar(ix.array.get(), name) || exprMentionsVar(ix.index.get(), name);
+                        }
+                        case ExprKind::TupleIndex:
+                            return exprMentionsVar(static_cast<const TupleIndexExpr*>(e)->tuple.get(), name);
+                        case ExprKind::Cast:
+                            return exprMentionsVar(static_cast<const CastExpr*>(e)->operand.get(), name);
+                        case ExprKind::Ternary: {
+                            auto& t = static_cast<const TernaryExpr&>(*e);
+                            return exprMentionsVar(t.condition.get(), name) ||
+                                   exprMentionsVar(t.thenExpr.get(), name) ||
+                                   exprMentionsVar(t.elseExpr.get(), name);
+                        }
+                        case ExprKind::ArrayInit:
+                            for (const auto& el : static_cast<const ArrayInitExpr*>(e)->elements)
+                                if (exprMentionsVar(el.get(), name)) return true;
+                            return false;
+                        case ExprKind::Tuple:
+                            for (const auto& el : static_cast<const TupleExpr*>(e)->elements)
+                                if (exprMentionsVar(el.get(), name)) return true;
+                            return false;
+                        case ExprKind::CompoundInit:
+                            for (const auto& f : static_cast<const CompoundInitExpr*>(e)->fields)
+                                if (exprMentionsVar(f.value.get(), name)) return true;
+                            return false;
+                        default:
+                            return false;
+                    }
+                };
+                auto isCanonicalUpdate = [&](const ast::Expr* e, const ReductionClause& r) -> bool {
+                    if (!e || e->kind != ExprKind::Assign) return false;
+                    auto& a = static_cast<const AssignExpr&>(*e);
+                    if (!a.target || a.target->kind != ExprKind::Identifier) return false;
+                    if (static_cast<const IdentifierExpr*>(a.target.get())->name != r.varName) return false;
+                    auto matchAssign = [&](AssignOp ao) {
+                        switch (r.op) {
+                            case ReductionOp::Add:    return ao == AssignOp::AddAssign;
+                            case ReductionOp::Mul:    return ao == AssignOp::MulAssign;
+                            case ReductionOp::BitAnd: return ao == AssignOp::AndAssign;
+                            case ReductionOp::BitOr:  return ao == AssignOp::OrAssign;
+                            case ReductionOp::BitXor: return ao == AssignOp::XorAssign;
+                            default: return false;
+                        }
+                    };
+                    auto matchBin = [&](BinaryOp bo) {
+                        switch (r.op) {
+                            case ReductionOp::Add:    return bo == BinaryOp::Add;
+                            case ReductionOp::Mul:    return bo == BinaryOp::Mul;
+                            case ReductionOp::BitAnd: return bo == BinaryOp::BitAnd;
+                            case ReductionOp::BitOr:  return bo == BinaryOp::BitOr;
+                            case ReductionOp::BitXor: return bo == BinaryOp::BitXor;
+                            default: return false;
+                        }
+                    };
+                    if (matchAssign(a.op)) {
+                        return !exprMentionsVar(a.value.get(), r.varName);
+                    }
+                    if (a.op == AssignOp::Assign && a.value && a.value->kind == ExprKind::Binary) {
+                        auto& b = static_cast<const BinaryExpr&>(*a.value);
+                        if (matchBin(b.op)) {
+                            bool lhsIsVar = b.lhs && b.lhs->kind == ExprKind::Identifier &&
+                                            static_cast<const IdentifierExpr*>(b.lhs.get())->name == r.varName;
+                            bool rhsIsVar = b.rhs && b.rhs->kind == ExprKind::Identifier &&
+                                            static_cast<const IdentifierExpr*>(b.rhs.get())->name == r.varName;
+                            if (lhsIsVar && !exprMentionsVar(b.rhs.get(), r.varName)) return true;
+                            if (rhsIsVar && !exprMentionsVar(b.lhs.get(), r.varName)) return true;
+                        }
+                    }
+                    return false;
+                };
+                auto isCanonicalMinMaxIf = [&](const ast::IfStmt& ifs, const ReductionClause& r) -> bool {
+                    if (r.op != ReductionOp::Min && r.op != ReductionOp::Max) return false;
+                    if (ifs.elseBlock || !ifs.condition || ifs.condition->kind != ExprKind::Binary) return false;
+                    auto& cmp = static_cast<const BinaryExpr&>(*ifs.condition);
+                    bool lhsIsVar = cmp.lhs && cmp.lhs->kind == ExprKind::Identifier &&
+                                    static_cast<const IdentifierExpr*>(cmp.lhs.get())->name == r.varName;
+                    bool rhsIsVar = cmp.rhs && cmp.rhs->kind == ExprKind::Identifier &&
+                                    static_cast<const IdentifierExpr*>(cmp.rhs.get())->name == r.varName;
+                    if (lhsIsVar == rhsIsVar) return false;
+                    const ast::Expr* cand = lhsIsVar ? cmp.rhs.get() : cmp.lhs.get();
+                    bool okCmp = false;
+                    if (r.op == ReductionOp::Min) {
+                        okCmp = rhsIsVar ? (cmp.op == BinaryOp::Lt || cmp.op == BinaryOp::LtEq)
+                                         : (cmp.op == BinaryOp::Gt || cmp.op == BinaryOp::GtEq);
+                    } else {
+                        okCmp = rhsIsVar ? (cmp.op == BinaryOp::Gt || cmp.op == BinaryOp::GtEq)
+                                         : (cmp.op == BinaryOp::Lt || cmp.op == BinaryOp::LtEq);
+                    }
+                    if (!okCmp || exprMentionsVar(cand, r.varName)) return false;
+                    const ast::Stmt* thenS = ifs.thenBlock.get();
+                    if (thenS && thenS->kind == StmtKind::Block) {
+                        auto& blk = static_cast<const BlockStmt&>(*thenS);
+                        thenS = (blk.stmts.size() == 1) ? blk.stmts[0].get() : nullptr;
+                    }
+                    if (!thenS || thenS->kind != StmtKind::Expr) return false;
+                    auto* ae = static_cast<const ExprStmt*>(thenS)->expr.get();
+                    if (!ae || ae->kind != ExprKind::Assign) return false;
+                    auto& a = static_cast<const AssignExpr&>(*ae);
+                    return a.op == AssignOp::Assign &&
+                           a.target && a.target->kind == ExprKind::Identifier &&
+                           static_cast<const IdentifierExpr*>(a.target.get())->name == r.varName &&
+                           !exprMentionsVar(a.value.get(), r.varName);
+                };
+                std::function<void(const ast::Stmt*, const ReductionClause&)> checkRedStmt =
+                    [&](const ast::Stmt* s, const ReductionClause& r) {
+                    if (!s) return;
+                    auto reportBadRead = [&](SourceLocation loc) {
+                        diag_.report(loc, Severity::Error,
+                                     "cannot read reduction variable '" + r.varName +
+                                     "' inside parallel loop outside its canonical reduction update");
+                    };
+                    switch (s->kind) {
+                        case StmtKind::Block:
+                            for (const auto& st : static_cast<const BlockStmt*>(s)->stmts)
+                                checkRedStmt(st.get(), r);
+                            break;
+                        case StmtKind::Expr: {
+                            auto* e = static_cast<const ExprStmt*>(s)->expr.get();
+                            if (isCanonicalUpdate(e, r)) break;
+                            if (exprMentionsVar(e, r.varName)) reportBadRead(s->loc);
+                            break;
+                        }
+                        case StmtKind::If: {
+                            auto& ifs = static_cast<const IfStmt&>(*s);
+                            if (isCanonicalMinMaxIf(ifs, r)) break;
+                            if (exprMentionsVar(ifs.condition.get(), r.varName)) reportBadRead(ifs.condition->loc);
+                            checkRedStmt(ifs.thenBlock.get(), r);
+                            checkRedStmt(ifs.elseBlock.get(), r);
+                            break;
+                        }
+                        case StmtKind::VarDecl: {
+                            auto& vd = static_cast<const VarDeclStmt&>(*s);
+                            if (exprMentionsVar(vd.initializer.get(), r.varName)) reportBadRead(vd.loc);
+                            break;
+                        }
+                        case StmtKind::For: {
+                            auto& fs = static_cast<const ForStmt&>(*s);
+                            checkRedStmt(fs.init.get(), r);
+                            if (exprMentionsVar(fs.condition.get(), r.varName)) reportBadRead(fs.condition->loc);
+                            if (exprMentionsVar(fs.increment.get(), r.varName)) reportBadRead(fs.increment->loc);
+                            checkRedStmt(fs.body.get(), r);
+                            break;
+                        }
+                        case StmtKind::While: {
+                            auto& ws = static_cast<const WhileStmt&>(*s);
+                            if (exprMentionsVar(ws.condition.get(), r.varName)) reportBadRead(ws.condition->loc);
+                            checkRedStmt(ws.body.get(), r);
+                            break;
+                        }
+                        case StmtKind::ParallelFor: {
+                            auto& inner = static_cast<const ParallelForStmt&>(*s);
+                            checkRedStmt(inner.body.get(), r);
+                            break;
+                        }
+                        case StmtKind::Switch: {
+                            auto& sw = static_cast<const SwitchStmt&>(*s);
+                            if (exprMentionsVar(sw.condition.get(), r.varName)) reportBadRead(sw.condition->loc);
+                            for (const auto& c : sw.cases)
+                                for (const auto& st : c.body) checkRedStmt(st.get(), r);
+                            break;
+                        }
+                        case StmtKind::Return: {
+                            auto& rs = static_cast<const ReturnStmt&>(*s);
+                            if (exprMentionsVar(rs.value.get(), r.varName)) reportBadRead(rs.loc);
+                            break;
+                        }
+                        default:
+                            break;
+                    }
+                };
+                for (const auto& r : pf.reductions) {
+                    if (activeReductionVars_.count(r.varName)) {
+                        checkRedStmt(pf.body.get(), r);
+                    }
+                }
             }
 
             std::string indVar;

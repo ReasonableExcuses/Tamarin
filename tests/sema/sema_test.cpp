@@ -4566,6 +4566,176 @@ TAMARIN_TEST(Sema, V120LoopAwareNll) {
     return true;
 }
 
+TAMARIN_TEST(Sema, V121HolderFieldBorrowPush) {
+    // Bug #6 (r2_19): mutating struct field Vec/buffer while a slice of that field is live.
+    EXPECT_TRUE(expectSemaRejects(
+        "struct OwnedBuf {\n"
+        "    int[] data;\n"
+        "    int len;\n"
+        "    void init() { this.len = 0; }\n"
+        "    void push(int x) { this.len = this.len + 1; }\n"
+        "    const int[] as_slice() const { return this.data; }\n"
+        "    ~OwnedBuf() {}\n"
+        "};\n"
+        "struct Holder { OwnedBuf v; };\n"
+        "int main() {\n"
+        "    Holder h;\n"
+        "    h.v.init();\n"
+        "    h.v.push(1);\n"
+        "    const int s[] = h.v.as_slice();\n"
+        "    h.v.push(2);\n"
+        "    return s[0];\n"
+        "}\n",
+        "while active borrow"));
+    // Unrelated sibling field mutation remains valid.
+    EXPECT_TRUE(expectSemaPasses(
+        "struct OwnedBuf {\n"
+        "    int[] data;\n"
+        "    int len;\n"
+        "    void init() { this.len = 0; }\n"
+        "    void push(int x) { this.len = this.len + 1; }\n"
+        "    const int[] as_slice() const { return this.data; }\n"
+        "    ~OwnedBuf() {}\n"
+        "};\n"
+        "struct Holder { OwnedBuf a; OwnedBuf b; };\n"
+        "int main() {\n"
+        "    Holder h;\n"
+        "    h.a.init();\n"
+        "    h.b.init();\n"
+        "    h.a.push(1);\n"
+        "    const int s[] = h.a.as_slice();\n"
+        "    h.b.push(2);\n"
+        "    return s[0];\n"
+        "}\n"));
+    return true;
+}
+
+TAMARIN_TEST(Sema, V121MethodThisAliasRef) {
+    // Bug #9 (4e): implicit mutable `this` receiver cannot alias a mutable ref argument.
+    EXPECT_TRUE(expectSemaRejects(
+        "struct S {\n"
+        "    int x;\n"
+        "    void bad_swap(int& other) { int t = this.x; this.x = other; other = t; }\n"
+        "};\n"
+        "int main() {\n"
+        "    S s = { 10 };\n"
+        "    s.bad_swap(s.x);\n"
+        "    return s.x;\n"
+        "}\n",
+        "cannot borrow"));
+    // Disjoint object passed as mutable ref stays allowed.
+    EXPECT_TRUE(expectSemaPasses(
+        "struct S {\n"
+        "    int x;\n"
+        "    void swap_with(int& other) { int t = this.x; this.x = other; other = t; }\n"
+        "};\n"
+        "int main() {\n"
+        "    S s = { 10 };\n"
+        "    int y = 20;\n"
+        "    s.swap_with(y);\n"
+        "    return s.x + y;\n"
+        "}\n"));
+    return true;
+}
+
+TAMARIN_TEST(Sema, V121AddrOfDerefReborrow) {
+    // Bug #7 (2d / r2_3): reborrow via `&(*p)` must trace back to `x` and reject aliasing.
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    int x = 1;\n"
+        "    int* p = &x;\n"
+        "    int* q = &(*p);\n"
+        "    x = 99;\n"
+        "    return *q;\n"
+        "}\n",
+        "already borrowed"));
+    // Plain `*p` value read still expires under NLL so subsequent mutation of `x` passes.
+    EXPECT_TRUE(expectSemaPasses(
+        "int main() {\n"
+        "    int x = 1;\n"
+        "    int* p = &x;\n"
+        "    int y = *p;\n"
+        "    x = 99;\n"
+        "    return x + y;\n"
+        "}\n"));
+    return true;
+}
+
+TAMARIN_TEST(Sema, V121ReductionVarRead) {
+    // Bug #12 (r4_pfor_red_plus_non_atomic_read): reject reads outside canonical reduction update.
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    int total = 0;\n"
+        "    parallel (reduction(+:total)) for (int i = 0; i < 32; ++i) {\n"
+        "        total = total + total;\n"
+        "    }\n"
+        "    return total;\n"
+        "}\n",
+        "cannot read reduction variable"));
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    int total = 0;\n"
+        "    int out[32];\n"
+        "    parallel (reduction(+:total)) for (int i = 0; i < 32; ++i) {\n"
+        "        total += i;\n"
+        "        out[i] = total;\n"
+        "    }\n"
+        "    return total + out[0];\n"
+        "}\n",
+        "cannot read reduction variable"));
+    // Canonical updates remain accepted.
+    EXPECT_TRUE(expectSemaPasses(
+        "int main() {\n"
+        "    int total = 0;\n"
+        "    int lo = 100;\n"
+        "    parallel (reduction(+:total), reduction(min:lo)) for (int i = 0; i < 16; ++i) {\n"
+        "        total += i;\n"
+        "        if (i < lo) { lo = i; }\n"
+        "    }\n"
+        "    return total + lo;\n"
+        "}\n"));
+    return true;
+}
+
+TAMARIN_TEST(Sema, V121P2ReleaseFieldAndNegConstIndex) {
+    // P2 (r2_8): w.d.release() clears field ViewDoc borrow of source.
+    EXPECT_TRUE(expectSemaPasses(
+        "struct SrcBuf {\n"
+        "    char[] data;\n"
+        "    void init() {}\n"
+        "    const char[] view() const { return this.data; }\n"
+        "    void release() {}\n"
+        "    ~SrcBuf() {}\n"
+        "};\n"
+        "struct ViewDoc {\n"
+        "    const char[] source;\n"
+        "    void init() {}\n"
+        "    void parse(const char src[]) { this.source = src; }\n"
+        "    void release() {}\n"
+        "    ~ViewDoc() {}\n"
+        "};\n"
+        "struct Wrap { ViewDoc d; };\n"
+        "int main() {\n"
+        "    SrcBuf s;\n"
+        "    s.init();\n"
+        "    Wrap w;\n"
+        "    w.d.init();\n"
+        "    w.d.parse(s.view());\n"
+        "    w.d.release();\n"
+        "    s.release();\n"
+        "    return 0;\n"
+        "}\n"));
+    // P2 (4b): negative constant array index rejected statically.
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    int arr[4] = {1, 2, 3, 4};\n"
+        "    int* p = &arr[-1];\n"
+        "    return *p;\n"
+        "}\n",
+        "negative"));
+    return true;
+}
+
 
 
 
