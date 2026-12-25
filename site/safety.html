@@ -17,7 +17,7 @@
         <img class="logo logo-light" src="assets/icon_black.svg" alt="" width="22" height="22">
         <img class="logo logo-dark" src="assets/icon_white.svg" alt="" width="22" height="22">
         <span>Tamarin</span>
-        <span class="brand-version">v1.1.0</span>
+        <span class="brand-version">v1.2.0</span>
       </a>
       <nav class="site-nav" id="site-nav" aria-label="Primary">
         <a href="install.html">Install</a>
@@ -65,8 +65,10 @@
       <section id="guarantees">
         <h2>Compile-time checks</h2>
         <ul>
-          <li><strong>Borrow &amp; provenance checking:</strong> Tracks active mutable/shared borrows (<code>ActiveBorrow</code>) and pointer roots (<code>ProvenanceSet</code>) without requiring explicit <code>'a</code> lifetime syntax. Rejects dangling stack returns, aliasing mutable references, and inner-scope pointer escapes. <em>Note:</em> borrow lifetimes are currently scoped conservatively (block-level, not full CFG NLL; fine-grained NLL is planned for <code>v1.2.0</code>).</li>
-          <li><strong>Affine moves &amp; drop flags:</strong> Resource-owning types (<code>Vec&lt;T&gt;</code>, <code>String</code>, <code>HashMap&lt;K, V&gt;</code>, <code>BTreeMap&lt;K, V&gt;</code>, <code>File</code>, etc.) require explicit <code>move(x)</code> to transfer ownership, reject use-after-move, and run deterministic destructors guarded by stack drop flags.</li>
+          <li><strong>Borrow &amp; provenance checking:</strong> Tracks active mutable/shared borrows (<code>ActiveBorrow</code>) and pointer roots (<code>ProvenanceSet</code>) without requiring explicit <code>'a</code> lifetime syntax. Rejects dangling stack returns (including <code>V1</code>: returning <code>v.as_slice()</code> of a local <code>Vec</code>), mutating helpers while a slice borrows the owner (<code>V2</code>), aliasing mutable references, and stored-field borrow escapes (e.g., <code>JsonDocument::parse(src)</code> linking <code>doc</code> to <code>src</code>).</li>
+          <li><strong>Disjoint borrows &amp; <code>swap(int&amp;, int&amp;)</code>:</strong> Distinct field paths (<code>s.a</code>, <code>s.b</code>) and distinct constant integer indices (<code>arr[0]</code>, <code>arr[1]</code>) are disjoint. <code>swap</code> mutates pointees via auto-deref while rejecting <code>swap(x, x)</code>, <code>swap(s.a, s.a)</code>, dynamic-index <code>swap(arr[i], arr[j])</code>, and distinct slices sharing a base root (<code>swap(a[0], b[0])</code>).</li>
+          <li><strong>Conservative loop-aware NLL:</strong> Pure local pointer/reference/slice borrows expire after their last use within their declaration block (so <code>int* p = &amp;x; int y = *p; x = 2; return x + y;</code> compiles cleanly). <em>What stays pinned until <code>release()</code> or lexical scope exit:</em> completely unused borrows, alias copies (<code>int* q = p;</code>), address-taken or directly-passed borrows, references inside <code>defer</code>/closures/<code>await</code>/<code>parallel for</code>/<code>region</code>/<code>spawn</code>/<code>select</code>, owning structs with destructors (e.g., <code>JsonDocument</code>), and outer-frame (loop-carried) borrows inside loops.</li>
+          <li><strong>Affine moves, <code>Vec&lt;Vec&lt;T&gt;&gt;</code> &amp; scoped <code>h.v.init()</code>:</strong> Resource-owning types (<code>Vec&lt;T&gt;</code>, <code>String</code>, <code>HashMap&lt;K, V&gt;</code>, <code>BTreeMap&lt;K, V&gt;</code>, <code>File</code>, etc.) require explicit <code>move(x)</code> to transfer ownership (including <code>grid.push(move(row))</code> on <code>Vec&lt;Vec&lt;T&gt;&gt;</code> and <code>Vec&lt;Vec&lt;Vec&lt;int&gt;&gt;&gt;</code>), reject use-after-move and uncalled-deferred copy-only calls like <code>grid.get(0)</code>, and run deterministic reverse-order destructors guarded by stack drop flags (zero-length <code>__builtin_alloc&lt;T&gt;(0)</code> returns <code>{ null, 0 }</code> without calling <code>malloc(0)</code>). Uninitialized struct fields permit exact <code>h.v.init()</code> only (rejecting arbitrary <code>init_*</code>, self-referential args, and double-<code>init()</code> without <code>release()</code>).</li>
           <li><strong>Definite initialization:</strong> Rejects reading uninitialized scalars, partially initialized arrays, or variables initialized on only one branch or inside a loop that may run zero times.</li>
           <li><strong>Data-race freedom:</strong> <code>parallel for</code> proves write indices are affine-injective ($c_1 i + c_2$, $c_1 \ne 0$) and rejects unsynchronized outer mutations or aliased helper writes.</li>
         </ul>
@@ -81,16 +83,17 @@
           <li>Calling any <code>unsafe</code> function/method or referencing an <code>unsafe</code> function pointer.</li>
         </ul>
         <p>Even inside <code>unsafe { ... }</code>, borrow checking, lifetime escape checks, definite initialization, and <code>parallel for</code> data-race checks remain enforced. Closures cannot inherit an enclosing <code>unsafe</code> scope. Safe containers in <code>lib/std/*</code> encapsulate narrow audited <code>unsafe</code> blocks with <code>// SAFETY:</code> invariants and expose safe APIs (including zero-initialized <code>Vec::init_filled</code> and <code>Vec::resize</code>).</p>
-        <p><code>scripts/check_zero_unsafe.py</code> runs as part of Suite 14 in <code>tests/run_all.py</code> and verifies that all 11 flagship/safe source files contain zero <code>unsafe</code> blocks and zero raw/unchecked built-ins, and that all 147 <code>unsafe</code> blocks in <code>lib/std/*</code> carry adjacent <code>// SAFETY:</code> invariants. <code>scripts/check_doc_snippets.py</code> type-checks code snippets in <code>site/*.html</code> (covering <code>docs/*.md</code> is planned for <code>v1.2.0</code>).</p>
-        <div class="note note-warn">
-          <p><strong>Known <code>v1.1.1</code> limits (tracked for <code>v1.2.0</code>):</strong> (1) Returning <code>v.as_slice()</code> of a local <code>Vec</code> (<code>V1</code>) and passing <code>v</code> to a mutating helper <code>grow(Vec&lt;T&gt;&amp;)</code> while a slice borrows it (<code>V2</code>) are not yet rejected by the borrow checker. (2) Disjoint array element borrows, <code>swap(int&amp;, int&amp;)</code>, nested <code>Vec&lt;Vec&lt;T&gt;&gt;</code>, and full CFG NLL are also deferred to <code>v1.2.0</code>.</p>
+        <p><code>scripts/check_zero_unsafe.py</code> runs as part of Suite 14 in <code>tests/run_all.py</code> and verifies that all 12 flagship/safe source files contain zero <code>unsafe</code> blocks and zero raw/unchecked built-ins, and that all 149 <code>unsafe</code> blocks in <code>lib/std/*</code> carry adjacent <code>// SAFETY:</code> invariants. <code>scripts/check_doc_snippets.py</code> type-checks code snippets across both <code>site/*.html</code> (8 snippets) and <code>docs/*.md</code> (17 snippets).</p>
+        <div class="note note-ok">
+          <p><strong>Resolved in <code>v1.2.0</code>:</strong> <code>V1</code>/<code>V2</code> slice provenance, disjoint const-index array borrows, <code>swap(int&amp;, int&amp;)</code>, scoped struct-field <code>h.v.init()</code>, move-only <code>Vec&lt;Vec&lt;T&gt;&gt;</code>, <code>JsonDocument</code> source-lifetime provenance, conservative loop-aware NLL, <code>docs/*.md</code> snippet checking, and zero-length <code>__builtin_alloc&lt;T&gt;(0)</code> sentinel leaks are all implemented and verified under ASan+UBSan+LSan.</p>
         </div>
       </section>
 
       <section id="ffi">
         <h2>FFI trust boundary (be honest)</h2>
         <div class="note note-warn">
-          <p><strong>Exact current rule:</strong> Arbitrary unchecked <code>extern "C"</code> functions reject passing safe stack pointers, references, and arrays unless listed in the compiler's verified no-escape allowlist (<code>kNoEscapeLibc</code>: <code>snprintf</code>, <code>memcmp</code>, <code>memset</code>, <code>tamarin_fs_*</code>, <code>tamarin_tcp_*</code>, etc.; <code>sprintf</code>, <code>sscanf</code>, and <code>fprintf</code> are excluded). Authors can opt into strict call-site and function-pointer gating per declaration with <code>unsafe extern "C" { ... }</code>, <code>unsafe extern "C" Ret fn(...);</code>, or <code>extern "C" { unsafe Ret fn(...); }</code>, or project-wide via <code>--strict-ffi</code> (compile-time only, zero runtime cost). Plain <code>extern "C"</code> functions taking only scalars or raw pointers (<code>*T</code> / <code>*const T</code>, e.g., Raylib/SDL3 bindings) remain callable without <code>unsafe</code> by default for <code>1.x</code> backward compatibility.</p>
+          <p><strong>Exact current rule:</strong> Arbitrary unchecked <code>extern "C"</code> functions reject passing safe stack pointers, references, and arrays unless listed in the compiler's verified no-escape allowlist (<code>kNoEscapeLibc</code>: <code>snprintf</code>, <code>memcmp</code>, <code>memset</code>, <code>tamarin_fs_*</code>, <code>tamarin_tcp_*</code>, etc.; <code>sprintf</code>, <code>sscanf</code>, and <code>fprintf</code> are excluded). Authors can opt into strict call-site and function-pointer gating per declaration with <code>unsafe extern "C" { ... }</code>, <code>unsafe extern "C" Ret fn(...);</code>, or <code>extern "C" { unsafe Ret fn(...); }</code>, via <code>tamarin-bindgen --unsafe-extern</code>, or project-wide via <code>--strict-ffi</code> (compile-time only, zero runtime cost).</p>
+          <p><strong>Honest <code>--strict-ffi</code> status (9/12 pass):</strong> All <strong>9/9</strong> pure-std flagship apps (<code>tamarin_png</code>, <code>tamarin_qoi</code>, <code>tamarinjq</code>, <code>tamarin_ecs_physics</code>, <code>tamarin_kv</code>, <code>tamarin_grep</code>, <code>tamarin_box2d</code>, <code>sort_tamarin.tmn</code>, and <code>tamarin_v120</code>) pass <code>tamarin check --strict-ffi</code> with 0 errors and 0 <code>unsafe</code>. The <strong>3 GUI apps</strong> remain intentionally non-passing under <code>--strict-ffi</code> because Raylib/SDL3 functions accept unchecked raw C pointers (<code>gui_test</code>: 59 errors, <code>raytracer_sdl3</code>: 36 errors, <code>examples/physics_sandbox</code>: 133 errors) and are not laundered as safe wrappers.</p>
         </div>
       </section>
 
@@ -124,21 +127,21 @@
         <h2>Sanitizers &amp; fuzzing</h2>
         <p>Every push to <code>main</code> runs <a href="https://github.com/ReasonableExcuses/Tamarin/actions/workflows/sanitizers.yml">Tamarin Sanitizers</a> on Ubuntu 24.04 alongside the 3-OS build/test matrix:</p>
         <ul>
-          <li><strong>ASan + UBSan:</strong> Full <code>tamarin_tests</code> suite, a 300-case deterministic compiler fuzz smoke test (<code>scripts/fuzz_smoke.py</code>), and all 4 flagship apps (<code>tamarin_png</code>, <code>tamarin_qoi</code>, <code>tamarin_box2d --parallel</code>, and <code>tamarin_grep</code>) compiled through Clang ASan+UBSan against the instrumented runtime.</li>
+          <li><strong>ASan + UBSan (+ LSan on <code>tamarin_v120</code>):</strong> Full <code>tamarin_tests</code> suite, a 300-case deterministic compiler fuzz smoke test (<code>scripts/fuzz_smoke.py</code>), and 5 flagship apps (<code>tamarin_png</code>, <code>tamarin_qoi</code>, <code>tamarin_box2d --parallel</code>, <code>tamarin_grep</code>, and <code>tamarin_v120</code> with <code>detect_leaks=1</code>) compiled through Clang ASan+UBSan against the instrumented runtime.</li>
           <li><strong>TSan:</strong> Runtime concurrency and work-stealing scheduler tests plus <code>tamarin_box2d --parallel</code> (16 parallel rigid-body islands) checking for data races.</li>
           <li><strong>Codec fuzzing:</strong> Both <code>tamarin_qoi</code> and <code>tamarin_png</code> run 1,006-case malformed-input and pseudorandom fuzz gauntlets cleanly under ASan+UBSan.</li>
         </ul>
       </section>
 
       <section id="scorecard">
-        <h2>Verification scorecard (<code>v1.1.0</code>)</h2>
+        <h2>Verification scorecard (<code>v1.2.0</code>)</h2>
         <div class="table-wrap">
           <table>
             <thead>
               <tr><th>Suite</th><th>Scope</th><th class="num">Passed</th><th>Status</th></tr>
             </thead>
             <tbody>
-              <tr><td><code>tamarin_tests</code></td><td>Lexer, Parser, Sema, IR, BCE, Codegen, Modules, Stdlib, Troop, <code>@cfg</code>, LSP, Fmt, Soundness</td><td class="num">703 / 703</td><td><span class="badge badge-ok">PASS</span></td></tr>
+              <tr><td><code>tamarin_tests</code></td><td>Lexer, Parser, Sema, IR, BCE, Codegen, Modules, Stdlib, Troop, <code>@cfg</code>, LSP, Fmt, Soundness</td><td class="num">713 / 713</td><td><span class="badge badge-ok">PASS</span></td></tr>
               <tr><td>Rust soundness</td><td>Borrowing, mutation aliasing, dangling ref rejection</td><td class="num">16 / 16</td><td><span class="badge badge-ok">PASS</span></td></tr>
               <tr><td>Dark corners</td><td>Circular refs, conditional escapes, field splitting</td><td class="num">14 / 14</td><td><span class="badge badge-ok">PASS</span></td></tr>
               <tr><td>Boss corners</td><td>Pointer provenance, lifetime extension, dynamic scopes</td><td class="num">6 / 6</td><td><span class="badge badge-ok">PASS</span></td></tr>

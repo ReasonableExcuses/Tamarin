@@ -17,7 +17,7 @@
         <img class="logo logo-light" src="assets/icon_black.svg" alt="" width="22" height="22">
         <img class="logo logo-dark" src="assets/icon_white.svg" alt="" width="22" height="22">
         <span>Tamarin</span>
-        <span class="brand-version">v1.1.0</span>
+        <span class="brand-version">v1.2.0</span>
       </a>
       <nav class="site-nav" id="site-nav" aria-label="Primary">
         <a href="install.html">Install</a>
@@ -40,7 +40,9 @@
       <div class="sidebar-group">
         <p class="sidebar-title">Releases</p>
         <ul class="sidebar-links">
-          <li><a href="#v1-1-0">v1.1.0 (latest)</a></li>
+          <li><a href="#v1-2-0">v1.2.0 (latest)</a></li>
+          <li><a href="#v1-1-1">v1.1.1</a></li>
+          <li><a href="#v1-1-0">v1.1.0</a></li>
           <li><a href="#v1-0-0">v1.0.0</a></li>
           <li><a href="#v0-18-5">v0.18.5</a></li>
         </ul>
@@ -49,7 +51,7 @@
         <p class="sidebar-title">Policy &amp; Plans</p>
         <ul class="sidebar-links">
           <li><a href="#compat">1.x compatibility</a></li>
-          <li><a href="#roadmap">Post-1.1.0 roadmap</a></li>
+          <li><a href="#roadmap">Post-1.2.0 roadmap</a></li>
         </ul>
       </div>
     </aside>
@@ -61,10 +63,25 @@
         <p class="lead">Tamarin follows Semantic Versioning. Full commit-level details are in <a href="https://github.com/ReasonableExcuses/Tamarin/blob/main/CHANGELOG.md">CHANGELOG.md</a> and prebuilt archives are on <a href="https://github.com/ReasonableExcuses/Tamarin/releases">GitHub Releases</a>.</p>
       </div>
 
+      <section id="v1-2-0" class="release-entry">
+        <div class="release-head">
+          <h2>v1.2.0</h2>
+          <span class="badge badge-ok">Latest</span>
+          <span class="meta">2026-12-25 &middot; <a href="https://github.com/ReasonableExcuses/Tamarin/releases/tag/v1.2.0">Download</a></span>
+        </div>
+        <p>Borrow-checker ergonomics, move-only <code>Vec&lt;Vec&lt;T&gt;&gt;</code>, <code>JsonDocument</code> provenance, conservative loop-aware NLL, and zero-leak LSan verification.</p>
+        <ul>
+          <li><strong><code>V1</code>/<code>V2</code> &amp; <code>JsonDocument</code> provenance:</strong> Local <code>Vec::as_slice()</code> views cannot escape their owner; mutating <code>&amp;</code> helpers reject live slice/ref borrows; <code>paramBorrowsStoredInThis</code> links <code>JsonDocument</code> to its input <code>source</code> slice (fixing a real release-order bug in <code>UnsafeAuditEdgeCases</code> and a self-conflict bug in <code>tamarinjq</code>).</li>
+          <li><strong><code>Vec&lt;Vec&lt;T&gt;&gt;</code> &amp; recursive drop:</strong> Move-only <code>push(move(row))</code>, element drop on <code>set</code>/<code>clear</code>/<code>release</code> via zero-cost-for-trivial <code>__builtin_drop_at</code>/<code>__builtin_drop_slice</code>, zero-copy <code>get_ref</code>/<code>at_ref</code>, deferred copy-only method errors, and verified 3-level <code>Vec&lt;Vec&lt;Vec&lt;int&gt;&gt;&gt;</code> nesting.</li>
+          <li><strong>Disjoint borrows, <code>swap</code> &amp; <code>h.v.init()</code>:</strong> Distinct const array indices and field paths are disjoint; <code>swap(int&amp;, int&amp;)</code> auto-derefs while rejecting aliasing/dynamic/shared-base-slice calls; scoped exact <code>h.v.init()</code> prevents double-<code>init()</code> leaks and arbitrary <code>init_*</code> reads.</li>
+          <li><strong>Conservative loop-aware NLL:</strong> Pure local pointer/ref/slice borrows expire after last use within their declaration block while pinning unused, aliased, <code>defer</code>/closure, owning-struct, and outer-frame loop-carried borrows.</li>
+          <li><strong>Zero-length alloc leak fix &amp; CI:</strong> <code>__builtin_alloc&lt;T&gt;(0)</code> returns <code>{ null, 0 }</code> without calling <code>malloc(0)</code> (eliminating 12 B LSan leaks in <code>tamarin_v120</code>). Extended <code>check_doc_snippets.py</code> to <code>docs/*.md</code>; added <code>tamarin-bindgen --unsafe-extern</code>; <strong>9/9</strong> pure-std flagship apps pass <code>--strict-ffi</code> (3 GUI apps remain intentionally raw C FFI).</li>
+        </ul>
+      </section>
+
       <section id="v1-1-1" class="release-entry">
         <div class="release-head">
           <h2>v1.1.1</h2>
-          <span class="badge badge-ok">Latest</span>
           <span class="meta">2026-12-24 &middot; <a href="https://github.com/ReasonableExcuses/Tamarin/releases/tag/v1.1.1">Download</a></span>
         </div>
         <p>Trust-recovery patch closing soundness holes, fixing broken docs snippets, and making <code>lib/std/</code> + all 8 pure-std flagship apps pass <code>--strict-ffi</code>.</p>
@@ -123,7 +140,7 @@
       </section>
 
       <section id="roadmap">
-        <h2>Post-1.1.0 roadmap</h2>
+        <h2>Post-1.2.0 roadmap</h2>
         <ul>
           <li><strong><code>troop</code> package registry:</strong> Git-backed static package index with SHA-256 integrity verification.</li>
           <li><strong>Linux &amp; Windows arm64 packaging:</strong> Extend CI and release archive matrices beyond macOS arm64.</li>

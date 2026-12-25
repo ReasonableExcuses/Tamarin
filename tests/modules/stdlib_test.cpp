@@ -2436,3 +2436,53 @@ TAMARIN_TEST(Stdlib, V120VecOfVecMoveAndDrop) {
     EXPECT_EQ(ret, 0);
     return true;
 }
+
+TAMARIN_TEST(Stdlib, V120EmptyVecZeroAllocSafety) {
+    auto tempDir = std::filesystem::temp_directory_path() / "tamarin_test_v120_empty_vec";
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+    std::filesystem::create_directories(tempDir, ec);
+
+    const std::string code =
+        "import std.collections.vec as vec;\n"
+        "int main() {\n"
+        "    // Empty Vec<int>: init, as_slice, clear, release, push after 0-len release.\n"
+        "    vec::Vec<int> v;\n"
+        "    v.init();\n"
+        "    {\n"
+        "        int s0[] = v.as_slice();\n"
+        "        if (len(s0) != 0) return 1;\n"
+        "    }\n"
+        "    v.clear();\n"
+        "    v.release();\n"
+        "    v.release();\n"
+        "    v.push(11);\n"
+        "    v.push(22);\n"
+        "    if (v.size() != 2 || v.get(0) != 11 || v.get(1) != 22) return 2;\n"
+        "    v.release();\n"
+        "    // Empty Vec<Vec<int>>: init, as_slice, clear, release, push after 0-len release.\n"
+        "    vec::Vec<vec::Vec<int>> g;\n"
+        "    g.init();\n"
+        "    {\n"
+        "        vec::Vec<int> gs[] = g.as_slice();\n"
+        "        if (len(gs) != 0) return 3;\n"
+        "    }\n"
+        "    g.clear();\n"
+        "    g.release();\n"
+        "    vec::Vec<int> row;\n"
+        "    row.init();\n"
+        "    row.push(7);\n"
+        "    g.push(move(row));\n"
+        "    if (g.size() != 1 || g.get_ref(0).get(0) != 7) return 4;\n"
+        "    g.clear();\n"
+        "    g.release();\n"
+        "    return 0;\n"
+        "}\n";
+
+    int ret = -1;
+    bool ok = compileAndRunStdlibSnippet(tempDir, "v120_empty_vec", code, ret);
+    std::filesystem::remove_all(tempDir, ec);
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(ret, 0);
+    return true;
+}

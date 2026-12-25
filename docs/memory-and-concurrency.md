@@ -1,6 +1,6 @@
 # Tamarin Memory Safety and Concurrency Model
 
-**Version:** 1.1.0  
+**Version:** 1.2.0  
 **Classification:** Formal Semantic Safety Specification  
 
 ---
@@ -30,7 +30,7 @@ At every program point in the CFG:
 ### 2.3 Non-Escaping Lifetime Rules
 1. **Local Stack Reference Escape Prevention:** Returning a pointer/reference to a local stack variable — directly or via struct fields (`b.data`), array elements (`arr[0]`), or integer-to-pointer laundering — is rejected at compile time.
 2. **Struct & Closure Containment:** Closures capturing local stack variables cannot escape their enclosing frame.
-3. **Scoped Borrow Lifetime Rules:** Borrows are currently enforced conservatively at lexical/block scope (full CFG Non-Lexical Lifetimes are planned for `v1.2.0`).
+3. **Conservative Loop-Aware NLL:** Pure local pointer/reference/slice borrows expire after their last use within their declaration block; borrows that are unused, aliased/copied, address-taken, captured in closures/`defer`, owned by structs with destructors (e.g., `JsonDocument`), or declared in an outer frame relative to a loop remain pinned until `release()` or lexical scope exit.
 
 ---
 
