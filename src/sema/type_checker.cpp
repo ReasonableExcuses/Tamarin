@@ -2669,6 +2669,7 @@ void TypeChecker::pushScope() {
     assignedStack_.emplace_back();
     movedStack_.emplace_back();
     uninitFieldsStack_.emplace_back();
+    initializedResourceFieldsStack_.emplace_back();
     uninitArrayElementsStack_.emplace_back();
     activeBorrowsStack_.emplace_back();
 }
@@ -2683,6 +2684,9 @@ void TypeChecker::popScope() {
     }
     if (!uninitFieldsStack_.empty()) {
         uninitFieldsStack_.pop_back();
+    }
+    if (!initializedResourceFieldsStack_.empty()) {
+        initializedResourceFieldsStack_.pop_back();
     }
     if (!uninitArrayElementsStack_.empty()) {
         uninitArrayElementsStack_.pop_back();
@@ -7119,11 +7123,38 @@ const Type* TypeChecker::checkThis(ThisExpr& expr) {
 }
 
 const Type* TypeChecker::checkMethodCall(MethodCallExpr& expr) {
+    bool isFieldInitCall = false;
+    std::string fieldInitOwner;
+    std::string fieldInitName;
+    bool wasFieldUninit = false;
+    if (expr.methodName == "init" && expr.object->kind == ExprKind::Field) {
+        auto& fe = static_cast<FieldExpr&>(*expr.object);
+        if (fe.object && fe.object->kind == ExprKind::Identifier) {
+            fieldInitOwner = static_cast<IdentifierExpr&>(*fe.object).name;
+            fieldInitName = fe.fieldName;
+            if (isFieldUninitialized(fieldInitOwner, fieldInitName)) {
+                isFieldInitCall = true;
+                wasFieldUninit = true;
+                // Temporarily clear so receiver type lookup succeeds without masking arg reads.
+                markFieldAssigned(fieldInitOwner, fieldInitName);
+            }
+        }
+    }
     if (expr.object->kind == ExprKind::Identifier) {
         auto& id = static_cast<IdentifierExpr&>(*expr.object);
         markAllFieldsAssigned(id.name);
     }
     auto baseTy = checkExpr(*expr.object);
+    if (isFieldInitCall && wasFieldUninit) {
+        // Restore until after argument checking so `h.v.init(h.v.size())` is rejected.
+        for (auto it = uninitFieldsStack_.rbegin(); it != uninitFieldsStack_.rend(); ++it) {
+            auto found = it->find(fieldInitOwner);
+            if (found != it->end()) {
+                found->second.insert(fieldInitName);
+                break;
+            }
+        }
+    }
     if (!baseTy) return tc_.getI32();
 
     if (baseTy->isReference()) {
@@ -7400,6 +7431,25 @@ const Type* TypeChecker::checkMethodCall(MethodCallExpr& expr) {
                      "' requires an 'unsafe { ... }' block or 'unsafe' function");
     }
 
+    // Track resource-owning struct field init()/release() to prevent silent double-init leaks.
+    if (expr.object->kind == ExprKind::Field) {
+        auto& fe = static_cast<FieldExpr&>(*expr.object);
+        if (fe.object && fe.object->kind == ExprKind::Identifier) {
+            std::string key = static_cast<IdentifierExpr&>(*fe.object).name + "." + fe.fieldName;
+            if (expr.methodName == "init" && baseTy->hasNonTrivialDestructor()) {
+                bool alreadyInited = false;
+                for (auto it = initializedResourceFieldsStack_.rbegin(); it != initializedResourceFieldsStack_.rend(); ++it) {
+                    if (it->count(key)) { alreadyInited = true; break; }
+                }
+                if (alreadyInited) {
+                    diag_.report(expr.loc, Severity::Error,
+                                 "cannot call 'init()' on already-initialized resource-owning field '" + key +
+                                 "'; call 'release()' first to avoid leaking");
+                }
+            }
+        }
+    }
+
     for (size_t i = 0; i < expr.args.size(); ++i) {
         auto expectedTy = m->paramTypes[i];
         auto argTy = checkExpr(*expr.args[i]);
@@ -7448,6 +7498,23 @@ const Type* TypeChecker::checkMethodCall(MethodCallExpr& expr) {
     }
 
     checkCallSiteBorrowSafety(expr.methodName, expr.args, m->paramTypes, expr.loc);
+
+    if (isFieldInitCall) {
+        markFieldAssigned(fieldInitOwner, fieldInitName);
+        if (baseTy->hasNonTrivialDestructor() && !initializedResourceFieldsStack_.empty()) {
+            initializedResourceFieldsStack_.back().insert(fieldInitOwner + "." + fieldInitName);
+        }
+    } else if (expr.object->kind == ExprKind::Field) {
+        auto& fe = static_cast<FieldExpr&>(*expr.object);
+        if (fe.object && fe.object->kind == ExprKind::Identifier) {
+            std::string key = static_cast<IdentifierExpr&>(*fe.object).name + "." + fe.fieldName;
+            if (expr.methodName == "release" && baseTy->hasNonTrivialDestructor()) {
+                for (auto& frame : initializedResourceFieldsStack_) {
+                    frame.erase(key);
+                }
+            }
+        }
+    }
 
     std::string methodMangled = baseTy->structName + "_" + expr.methodName;
     const FunctionBorrowSummary* summary = getFunctionSummary(methodMangled);

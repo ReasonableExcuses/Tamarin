@@ -317,6 +317,7 @@ private:
     std::vector<std::unordered_map<std::string, bool>> assignedStack_;
     std::vector<std::unordered_map<std::string, bool>> movedStack_;
     std::vector<std::unordered_map<std::string, std::unordered_set<std::string>>> uninitFieldsStack_;
+    std::vector<std::unordered_set<std::string>> initializedResourceFieldsStack_;
     std::vector<std::unordered_map<std::string, std::unordered_set<int64_t>>> uninitArrayElementsStack_;
 public:
     /// Live borrow entry pushed onto `activeBorrowsStack_` and expired on block exit.

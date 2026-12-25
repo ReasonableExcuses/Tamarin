@@ -4252,6 +4252,91 @@ TAMARIN_TEST(Sema, V120SwapDisjointness) {
     return true;
 }
 
+TAMARIN_TEST(Sema, V120StructFieldInit) {
+    // Valid: `h.v.init()` initializes field `v` so subsequent pushes/reads work.
+    EXPECT_TRUE(expectSemaPasses(
+        "struct OwnedBuf {\n"
+        "    int data[4];\n"
+        "    int len;\n"
+        "    void init() { this.len = 0; }\n"
+        "    void push(int x) { this.data[this.len] = x; this.len = this.len + 1; }\n"
+        "    int get(int i) { return this.data[i]; }\n"
+        "    void release() { this.len = 0; }\n"
+        "    ~OwnedBuf() { this.release(); }\n"
+        "};\n"
+        "struct Holder { OwnedBuf v; };\n"
+        "int main() {\n"
+        "    Holder h;\n"
+        "    h.v.init();\n"
+        "    h.v.push(42);\n"
+        "    return h.v.get(0);\n"
+        "}\n"));
+    // Reject double-init() on a resource-owning field without release().
+    EXPECT_TRUE(expectSemaRejects(
+        "struct OwnedBuf {\n"
+        "    int len;\n"
+        "    void init() { this.len = 0; }\n"
+        "    void release() { this.len = 0; }\n"
+        "    ~OwnedBuf() { this.release(); }\n"
+        "};\n"
+        "struct Holder { OwnedBuf v; };\n"
+        "int main() {\n"
+        "    Holder h;\n"
+        "    h.v.init();\n"
+        "    h.v.init();\n"
+        "    return 0;\n"
+        "}\n",
+        "already-initialized"));
+    // Allow release() then re-init().
+    EXPECT_TRUE(expectSemaPasses(
+        "struct OwnedBuf {\n"
+        "    int len;\n"
+        "    void init() { this.len = 0; }\n"
+        "    void release() { this.len = 0; }\n"
+        "    ~OwnedBuf() { this.release(); }\n"
+        "};\n"
+        "struct Holder { OwnedBuf v; };\n"
+        "int main() {\n"
+        "    Holder h;\n"
+        "    h.v.init();\n"
+        "    h.v.release();\n"
+        "    h.v.init();\n"
+        "    return 0;\n"
+        "}\n"));
+    // Reject arbitrary `init_*` helpers on an uninitialized field.
+    EXPECT_TRUE(expectSemaRejects(
+        "struct OwnedBuf {\n"
+        "    int len;\n"
+        "    void init_custom() { this.len = 0; }\n"
+        "    void release() { this.len = 0; }\n"
+        "    ~OwnedBuf() { this.release(); }\n"
+        "};\n"
+        "struct Holder { OwnedBuf v; };\n"
+        "int main() {\n"
+        "    Holder h;\n"
+        "    h.v.init_custom();\n"
+        "    return 0;\n"
+        "}\n",
+        "used before being initialized"));
+    // Reject reading `h.v` inside its own `init()` argument.
+    EXPECT_TRUE(expectSemaRejects(
+        "struct OwnedBuf {\n"
+        "    int len;\n"
+        "    void init(int n) { this.len = n; }\n"
+        "    int size() { return this.len; }\n"
+        "    void release() { this.len = 0; }\n"
+        "    ~OwnedBuf() { this.release(); }\n"
+        "};\n"
+        "struct Holder { OwnedBuf v; };\n"
+        "int main() {\n"
+        "    Holder h;\n"
+        "    h.v.init(h.v.size());\n"
+        "    return 0;\n"
+        "}\n",
+        "used before being initialized"));
+    return true;
+}
+
 
 
 
