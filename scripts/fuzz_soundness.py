@@ -495,7 +495,20 @@ def main() -> int:
                         senv["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=1"
                         senv["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
                         se_ec, _, se_err = run_cmd([str(sbin)], timeout=5, env=senv)
-                        if "ERROR: AddressSanitizer" in se_err or "ERROR: LeakSanitizer" in se_err or "runtime error:" in se_err or is_crash_exit(se_ec):
+                        is_tam_trap = is_deterministic_trap(se_ec, se_err)
+                        has_ubsan_err = (
+                            "SUMMARY: UndefinedBehaviorSanitizer" in se_err
+                            or any(
+                                "runtime error:" in ln and "TAMARIN runtime error:" not in ln
+                                for ln in se_err.splitlines()
+                            )
+                        )
+                        if (
+                            "ERROR: AddressSanitizer" in se_err
+                            or "ERROR: LeakSanitizer" in se_err
+                            or has_ubsan_err
+                            or (not is_tam_trap and is_crash_exit(se_ec))
+                        ):
                             stats["sanitizer_hits"] += 1
                             (repro_dir / f"asan_{i:04d}.tmn").write_text(
                                 f"// asan_exit={se_ec}\n// {se_err[:400]!r}\n" + src,

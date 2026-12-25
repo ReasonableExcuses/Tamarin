@@ -11,6 +11,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.2.1] - 2026-12-25
+
+### Fixed
+- **Saturating float-to-integer casts (Bug #14, `9ac3846`)**: Lowered `f32`/`f64` → `i8`/`i16`/`i32`/`i64`/`u8`/`u16`/`u32`/`u64` casts to `@llvm.fptosi.sat` / `@llvm.fptoui.sat` (`NaN → 0`, out-of-range clamps to type min/max). Eliminated all 43/43 grammar-fuzzer hits (`crash_0266.tmn`, `diverge_0067.tmn`, `r3_nan_to_int_check`). Documented in `docs/language-reference.md`.
+- **Null-pointer GEP traps (Bug #13, `9ac3846`)**: Replaced shallow `knownNonNull` checks on `Load`/`Store` with recursive `isProvenNonNull` (treating raw `T*` as nullable and `T&` as non-null) and added `@__tamarin_null_error()` checks before `GetFieldPtr` and non-slice `GetArrayElemPtr`. `p->b` reads/writes and `p + 1` now trap deterministically at `-O0` and `-O3` with no perf regression on `tamarin_png`/`tamarin_qoi`/`tamarin_ecs_physics`.
+- **Struct-field `Vec` borrow checks (Bug #6, `3bec101`)**: `checkMethodCall` now unwraps `FieldExpr`/`IndexExpr` receivers via `extractBorrowTargetImpl` (skipping self-borrow entries so `JsonDocument::find_field` continues to work), rejecting `h.v.push()` while `s = h.v.as_slice()` is live.
+- **Implicit mutable `this` aliasing (Bug #9, `3bec101`)**: `checkCallSiteBorrowSafety` now seeds `callMutBorrows` with the implicit mutable `this` receiver, rejecting `s.bad_swap(s.x)`.
+- **Reborrow via `&(*p)` (Bug #7, `3bec101`)**: `registerBorrowsInInitializer` and `extractBorrowTargetImpl` now unwrap `AddrOf(Deref(...))` and raw pointer `ActiveBorrow` entries; `computeNllBlockLiveness` pins `&(*p)` without pinning plain `*p` value reads.
+- **Non-reduction reads inside `parallel (reduction(...))` (Bug #12, `3bec101`)**: Rejects arbitrary reads of reduction variables outside their canonical update (`v += expr`, `v = v op expr`, or `if (cand < v) v = cand;` for `min`/`max`).
+- **P2 cleanups (`3bec101`)**: Fixed `w.d.release()` borrower-key tracking (`r2_8`) so releasing a struct-field `JsonDocument` clears its borrow of `source`; rejected negative constant literal indices on fixed arrays statically (`4b`) while updating two intentional trap lines in `lib/std/string.tmn` (`SmallString::get`/`set`) to keep runtime traps. Deferred `5c` (nested `o.inner.v.init()`).
+
+### Added
+- **Linux ASan+UBSan+LSan soundness fuzzing in CI (`.github/workflows/sanitizers.yml`, `scripts/fuzz_soundness.py`)**: Runs `python3 scripts/fuzz_soundness.py --sanitize --count 300 --seed 20261226` on Ubuntu 24.04 (fixed UBSan matcher to ignore Tamarin's own `TAMARIN runtime error:` deterministic traps).
+- **Regression tests (`720 / 720` passed)**: `CodeGen.V121SaturatingFloatToIntCasts`, `CodeGen.V121NullGepTraps`, `Sema.V121HolderFieldBorrowPush`, `Sema.V121MethodThisAliasRef`, `Sema.V121AddrOfDerefReborrow`, `Sema.V121ReductionVarRead`, and `Sema.V121P2ReleaseFieldAndNegConstIndex`.
+- **Open architectural items**: Bugs #1–#5, #8, and #10–#11 remain documented as **OPEN** in `SAFETY_MODEL.md` for `v1.3`/`v2.0` Path B.
+
+---
+
 ## [1.2.0] - 2026-12-25
 
 ### Added

@@ -6,7 +6,7 @@
 
 > **The Soundness Law:** Any program containing zero `unsafe`, zero `extern "C"`, and passing `tamarin check --strict-ffi -I lib` must never ICE/crash/hang, cause UAF, double-free, OOB, uninit read, raw null deref, leak, data race, or silent `-O0` vs `-O3` divergence.
 >
-> **Bottom line for `v1.2.0`:** Tamarin **fails** the Soundness Law today. This audit confirmed **12 distinct P0 soundness bugs** (13 including the `r2_18`/fuzzer `NaN -> int` UB divergence counted separately below) reachable in pure safe zero-`unsafe`, zero-`extern "C"` code that passes `tamarin check --strict-ffi`. Most are not typos—they are structural consequences of trying to support arbitrary annotation-free stored borrows, raw `*T`/`null`, and unannotated interprocedural effects without a formal lifetime/effect system.
+> **Status after `v1.2.1` (`3bec101`):** All 6 surgical P0 bugs (#6, #7, #9, #12, #13, #14) and 2 P2 cleanups (`r2_8` field `release()`, `4b` static negative const index) are **FIXED**. Local grammar fuzzing across **2,000 programs** (`seed=20261226` and `seed=991337`, 396 accepted) now reports **0 ICEs, 0 crashes, 0 hangs, and 0 `-O0` vs `-O3` divergences**. The **8 architectural P0 bugs** (#1–#5, #8, #10–#11) remain **OPEN** and are scheduled for `v1.3`/`v2.0` Path B.
 
 ---
 
@@ -14,21 +14,21 @@
 
 | Class | Status in `v1.2.0` | Evidence / Exact Caveat |
 | :--- | :--- | :--- |
-| Fixed-array / slice spatial bounds | **Deterministic runtime trap** (with BCE when proven) | `arr[-1]` passes static check (`4b`) and traps via `@__tamarin_bounds_error()`. Checked across `-O0`..`-O3`. |
+| Fixed-array / slice spatial bounds | **Deterministic runtime trap** (with BCE when proven) | Negative const indices on fixed arrays (`&arr[-1]`, `4b`) rejected statically in `v1.2.1` (`3bec101`); dynamic OOB traps via `@__tamarin_bounds_error()`. |
 | Integer divide-by-zero & `INT_MIN / -1` | **Deterministic runtime trap** | `7d` and `r3_div_by_zero_i32_min_neg1` both trap with `TAMARIN runtime error: arithmetic divide error` at `-O0` and `-O3`. |
 | Shift-by-width (`1 << 32`) & signed overflow | **Defined / non-divergent in tested probes** | `7c` and `7e` matched at `-O0` and `-O3` (masking/two's complement). Needs formal spec + sanitizer check. |
-| **`double`/`float` `NaN` → integer cast (`fptosi`)** | **Not protected (P0 UB + `-O0`/`-O3` divergence)** | `r3_nan_to_int_check`: `O0=1`, `O3=0x80000003`. Fuzzer hit **42 divergences + 1 crash (`0xcd493200`)** on `fnan`. |
+| **`double`/`float` `NaN`/OOB → integer cast** | **FIXED in `v1.2.1` (`9ac3846`) — saturating** | Uses `@llvm.fptosi.sat` / `@llvm.fptoui.sat` (`NaN → 0`, OOB clamps to type min/max). `r3_nan_to_int_check`, `crash_0266.tmn`, `diverge_0067.tmn` match at `-O0`/`-O3`. |
 | Literal `*null` & simple null `Load`/`Store` | **Deterministic runtime trap** | `*((int*)null)` rejected statically; direct null pointer `Load`/`Store` trapped in `v1.1.1`. |
-| **Null deref via GEP (`p->b`, `p + 1`)** | **Not protected (P0 raw crash / hang)** | `r3_null_field_read` and `r3_null_field_write` crash with raw `0xC0000005`. `r3_null_ptr_arith_read` hangs/timeouts at `-O0` and `-O3`. |
+| **Null deref via GEP (`p->b`, `p + 1`)** | **FIXED in `v1.2.1` (`9ac3846`) — deterministic trap** | Recursive `isProvenNonNull` + null checks before `GetFieldPtr` and non-slice `GetArrayElemPtr`. `r3_null_field_read`, `r3_null_field_write`, and `r3_null_ptr_arith_read` trap via `@__tamarin_null_error()` at `-O0`/`-O3`. |
 | Integer-to-pointer laundering (`(int*)addr`) | **Guaranteed statically** | `7a`, `7b`, `r2_16`, `r2_17` rejected in safe mode. |
 | Local stack reference return (direct, `match`, enum, identity helper) | **Best-effort / has known holes** | `1g`, `r3_result_slice_escape`, `r2_11`, `r2_12`, `r2_13` rejected. **Bypassed** by `struct View { const int& r; }` (`r3_return_struct_with_local_ref_via_method`). |
 | Stored-field borrows (`paramBorrowsStoredInThis` / `JsonDocument`) | **Best-effort / has known holes (P0)** | Direct `this.source = input;` works (`1d`, `1f`, `1i`, `1j`, `1k`, `r2_8` rejected). **Bypassed** by conditional `if/else` (`1a`), local temp (`1b`, `r2_2`), helper method (`1c`), and returning local `JsonDocument` via `move(doc)` (`1e`, **`r2_1` live heap UAF with `O0=0, O3=97`**). |
-| `Vec::as_slice()` borrow tracking (`V1`/`V2`) | **Best-effort / has known holes (P0)** | Direct `v.push()`/`v.release()` rejected (`r2_21`). **Bypassed** when `Vec` is a struct field (`r2_19`: `h.v.as_slice(); h.v.push(...);`) and via indirect `s.hold(v.as_slice())` (`r2_2`). |
-| Aliasing & `swap(int&, int&)` disjointness | **Best-effort / has known holes (P0)** | `swap(x, x)`, `swap(s.a, s.a)`, `swap(arr[i], arr[j])`, `swap(arr[0], arr[const_i])`, `swap(a[0], b[0])` (same lexical scope), `swap(*p, *q)` rejected. **Bypassed** by `&(*p)` (`2d`/`r2_3`), slice params across function call (`4c`), and `this.x` vs `&other` (`4e`). |
-| Loop-aware NLL | **Best-effort (conservative pinning)** | `2a` passes; `2b`, `2c`, `2e`, `2i`, `2j`, `2k`, `2l`, `2m`, `r2_15` rejected. **Bypassed** by `&(*p)` (`2d`/`r2_3`). |
+| `Vec::as_slice()` borrow tracking (`V1`/`V2`) | **Best-effort — Bug #6 FIXED in `v1.2.1` (`3bec101`)** | Direct `v.push()`/`v.release()` and field `h.v.push()` (`r2_19`) both rejected. Indirect `s.hold(v.as_slice())` (`r2_2`) remains **OPEN** (`v1.3`/`v2.0` Path B). |
+| Aliasing & `swap(int&, int&)` disjointness | **Best-effort — Bugs #7 & #9 FIXED in `v1.2.1` (`3bec101`)** | `&(*p)` (`2d`/`r2_3`) and `s.bad_swap(s.x)` (`4e`) rejected. Interprocedural slice params (`4c`, Bug #8) remain **OPEN** (`v1.3`/`v2.0` Path B). |
+| Loop-aware NLL | **Best-effort — Bug #7 FIXED in `v1.2.1` (`3bec101`)** | `2a` passes; `2b`–`2e`, `2i`–`2m`, `r2_15` rejected. `&(*p)` pinned and traced to root `x` without breaking plain `*p` NLL expiry. |
 | Affine `move()` & `Vec<Vec<T>>` drop flags | **Mostly sound in tested probes** | `3a`–`3g`, `3i` passed; `3b`, `3e`, `r2_14` rejected. Needs Linux ASan/LSan verification for `3a`/`3c`/`3f`/`3g`. |
-| Scoped `h.v.init()` | **Best-effort (1-level only)** | `5a`, `5b`, `5d`, `5e` rejected; `5f` safe. Nested `o.inner.v.init()` rejected (`5c` ergonomic gap). |
-| `parallel for` data-race freedom | **Best-effort / has known holes (P0)** | Direct outer mutation, method call on outer struct (`r2_4`), struct ptr write (`r2_6`), aliased slice in same scope (`r2_7`), closure mutating outer (`6e`), reduction alias (`r4_pfor_red_alias_write`, `r4_pfor_red_same_var_helper`) rejected. **Bypassed** by helper writing slice param (`r2_5`, `r4_pfor_helper_reads_slice_written`), helper mutating global scalar (`r2_22`), helper mutating global array (`r3_pfor_write_via_slice_of_global`), and non-atomic read of reduction var (`r4_pfor_red_plus_non_atomic_read`). |
+| Scoped `h.v.init()` | **Best-effort (1-level; `5c` deferred)** | `5a`, `5b`, `5d`, `5e` rejected; `5f` safe. Nested `o.inner.v.init()` (`5c`) deferred to `v1.3`/`v2.0` (requires multi-level definite-init tracking). |
+| `parallel for` data-race freedom | **Best-effort — Bug #12 FIXED in `v1.2.1` (`3bec101`)** | Non-reduction reads of reduction vars rejected. Helper-function writes to globals or slice params (Bugs #10–#11: `r2_5`, `r2_22`, `r3_pfor_write_via_slice_of_global`, `r4_pfor_helper_reads_slice_written`) remain **OPEN** (`v1.3`/`v2.0` Path B). |
 | `Channel<T>` with owning `T` | **Statically blocked (limitation)** | `Channel<Vec<int>>` fails inside `lib/std/sync.tmn:136` (`__builtin_memset cannot overwrite resource-owning elements`). |
 | Closures capturing refs / slices | **Guaranteed statically in tested probes** | `r3_closure_captures_ref_then_mut` and `r3_closure_captures_slice_then_push` rejected. |
 | `async` / `region` | **Experimental, enabled without flag** | `7g` compiles and runs in safe `--strict-ffi` mode with no experimental opt-in gate. |
@@ -160,7 +160,8 @@ int main() { View v = bad(); return v.r; }
 - **Observed:** `CHECK_PASS`, `O0=42`, `O3=42`.
 - **Root cause:** Compound initializer `View v = { x };` does not tag `v` with `LocalStack("x")` provenance for `const int&` field `r`.
 
-#### Bug 6 — `h.v.as_slice()` followed by `h.v.push()` (`r2_19`) — **P0 (Heap UAF)**
+#### Bug 6 — `h.v.as_slice()` followed by `h.v.push()` (`r2_19`) — **FIXED in `v1.2.1` (`3bec101`)**
+- *Previously P0 (Heap UAF); now rejected by `Sema.V121HolderFieldBorrowPush` and `bug6_r2_19_std`.*
 ```tamarin
 import std.collections.vec as vec;
 struct Holder { vec::Vec<int> v; };
@@ -174,7 +175,8 @@ int main() {
 - **Observed:** `CHECK_PASS`, `run=1`.
 - **Root cause:** `src/sema/type_checker.cpp:7486` only checks `ActiveBorrow` when `expr.object->kind == ExprKind::Identifier`, completely skipping `FieldExpr` (`h.v`).
 
-#### Bug 7 — Reborrow through `&(*p)` (`2d`, `r2_3`) — **P0 (Aliasing violation)**
+#### Bug 7 — Reborrow through `&(*p)` (`2d`, `r2_3`) — **FIXED in `v1.2.1` (`3bec101`)**
+- *Previously P0 (Aliasing violation); now rejected by `Sema.V121AddrOfDerefReborrow` and `bug7_2d`.*
 ```tamarin
 int main() { int x = 1; int* p = &x; int* q = &(*p); x = 99; return *q; }
 ```
@@ -195,7 +197,8 @@ int main() {
 - **Observed:** `CHECK_PASS`, `run=1`.
 - **Root cause:** `checkCallSiteBorrowSafety` assumes distinct slice parameters `x[]` and `y[]` have distinct base storage without interprocedural alias checking at call site `bounce(a, b)`.
 
-#### Bug 9 — `this.x` aliased by `&other` param (`4e`) — **P0 (Aliasing violation)**
+#### Bug 9 — `this.x` aliased by `&other` param (`4e`) — **FIXED in `v1.2.1` (`3bec101`)**
+- *Previously P0 (Aliasing violation); now rejected by `Sema.V121MethodThisAliasRef` and `bug9_4e`.*
 ```tamarin
 struct S {
     int x;
@@ -218,11 +221,13 @@ int main() {
 - **Observed:** `r2_5`, `r2_22`, `r3_pfor_write_via_slice_of_global`, and `r4_pfor_helper_reads_slice_written` all pass `tamarin check --strict-ffi` with zero warnings or errors.
 - **Root cause:** `parallel for` data-race checking is purely intraprocedural and does not summarize helper-function mutations of globals or slice parameters.
 
-#### Bug 12 — Reduction variable read directly inside `parallel (reduction(+:total)) for` (`r4_pfor_red_plus_non_atomic_read`) — **P0/P1**
+#### Bug 12 — Reduction variable read directly inside `parallel (reduction(+:total)) for` (`r4_pfor_red_plus_non_atomic_read`) — **FIXED in `v1.2.1` (`3bec101`)**
+- *Previously P0/P1; now rejected by `Sema.V121ReductionVarRead` and `bug12_red_read`.*
 - **Observed:** `PASS exit=48` (expected deterministic reduction, gets non-reduction value).
 - **Root cause:** Reduction body checker does not reject arbitrary reads of `total` outside `total = total + expr`.
 
-#### Bug 13 — Null deref via `GEP` (`r3_null_field_read`, `r3_null_field_write`, `r3_null_ptr_arith_read`) — **P0 (Crash / hang)**
+#### Bug 13 — Null deref via `GEP` (`r3_null_field_read`, `r3_null_field_write`, `r3_null_ptr_arith_read`) — **FIXED in `v1.2.1` (`9ac3846`)**
+- *Previously P0 (Crash / hang); now traps deterministically via `@__tamarin_null_error()` at `-O0` and `-O3` (`CodeGen.V121NullGepTraps`).*
 ```tamarin
 struct Pair { int a; int b; };
 Pair* maybe_null() { return null; }
@@ -231,7 +236,8 @@ int main() { Pair* p = maybe_null(); return p->b; }
 - **Observed:** `O0=0xC0000005`, `O3=0xC0000005` (raw access violation; `@__tamarin_null_error()` skipped). `p + 1` timed out at both `-O0` and `-O3`.
 - **Root cause:** `src/backend/llvm_codegen.cpp:3531-3536` treats `GetFieldPtr` / `GetArrayElemPtr` as `knownNonNull = true` without verifying the base pointer was non-null.
 
-#### Bug 14 — `NaN` to integer cast (`fptosi` UB) (`r3_nan_to_int_check`, fuzzer `crash_0266.tmn`, `diverge_0067.tmn`) — **P0 (UB + `-O0 != -O3`)**
+#### Bug 14 — `NaN` to integer cast (`fptosi` UB) (`r3_nan_to_int_check`, fuzzer `crash_0266.tmn`, `diverge_0067.tmn`) — **FIXED in `v1.2.1` (`9ac3846`)**
+- *Previously P0 (UB + `-O0 != -O3`); now emits `@llvm.fptosi.sat` / `@llvm.fptoui.sat` (`CodeGen.V121SaturatingFloatToIntCasts`).*
 ```tamarin
 int main() {
     double z = 0.0;
@@ -264,6 +270,13 @@ python scripts/fuzz_soundness.py --count 1000 --seed 20261226
 - **Sanitizer runs:** **`0`** (WSL unavailable on this Windows host; `--sanitize` flag is implemented for Linux/CI).
 
 *(An earlier 600-program run with seed `20261225` predated the `parallel (reduction(...))` syntax fix and `nan_cast` generator: `600 generated, 111 accepted, 0 crashes, 0 divergences`.)*
+
+### `v1.2.1` Post-Fix Re-Fuzz (Windows x86_64, `-O0` vs `-O3`)
+- **Seed `20261226` (`--count 1000`):** `1,000` generated, `795` rejected, `205` accepted, **`205` run OK, `0` ICE/hang, `0` build fail, `0` crash/hang, `0` `-O0` vs `-O3` divergence** (down from `1` crash + `42` divergences on `v1.2.0`).
+- **Seed `991337` (`--count 1000`, unseen):** `1,000` generated, `809` rejected, `191` accepted, **`191` run OK, `0` ICE/hang, `0` build fail, `0` crash/hang, `0` `-O0` vs `-O3` divergence**.
+- **Linux ASan+UBSan+LSan:** Wired into `.github/workflows/sanitizers.yml` (`--sanitize --count 300 --seed 20261226`).
+
+*(Note: Architectural Bugs #1–#5, #8, and #10–#11 remain **OPEN** and are scheduled for `v1.3`/`v2.0` Path B. P2 `5c` nested `o.inner.v.init()` is deferred to `v1.3`/`v2.0`.)*
 
 ---
 

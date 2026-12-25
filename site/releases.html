@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Releases &amp; Roadmap — Tamarin</title>
+  <title>Releases &amp; Roadmap â€” Tamarin</title>
   <meta name="description" content="Tamarin release history (v1.1.0, v1.0.0, v0.18.5), 1.x compatibility guarantees, and post-1.1.0 roadmap.">
   <link rel="icon" type="image/svg+xml" href="assets/icon_black.svg" media="(prefers-color-scheme: light)">
   <link rel="icon" type="image/svg+xml" href="assets/icon_white.svg" media="(prefers-color-scheme: dark)">
@@ -17,7 +17,7 @@
         <img class="logo logo-light" src="assets/icon_black.svg" alt="" width="22" height="22">
         <img class="logo logo-dark" src="assets/icon_white.svg" alt="" width="22" height="22">
         <span>Tamarin</span>
-        <span class="brand-version">v1.2.0</span>
+        <span class="brand-version">v1.2.1</span>
       </a>
       <nav class="site-nav" id="site-nav" aria-label="Primary">
         <a href="install.html">Install</a>
@@ -40,7 +40,8 @@
       <div class="sidebar-group">
         <p class="sidebar-title">Releases</p>
         <ul class="sidebar-links">
-          <li><a href="#v1-2-0">v1.2.0 (latest)</a></li>
+          <li><a href="#v1-2-1">v1.2.1 (latest)</a></li>
+          <li><a href="#v1-2-0">v1.2.0</a></li>
           <li><a href="#v1-1-1">v1.1.1</a></li>
           <li><a href="#v1-1-0">v1.1.0</a></li>
           <li><a href="#v1-0-0">v1.0.0</a></li>
@@ -63,10 +64,24 @@
         <p class="lead">Tamarin follows Semantic Versioning. Full commit-level details are in <a href="https://github.com/ReasonableExcuses/Tamarin/blob/main/CHANGELOG.md">CHANGELOG.md</a> and prebuilt archives are on <a href="https://github.com/ReasonableExcuses/Tamarin/releases">GitHub Releases</a>.</p>
       </div>
 
+      <section id="v1-2-1" class="release-entry">
+        <div class="release-head">
+          <h2>v1.2.1</h2>
+          <span class="badge badge-ok">Latest</span>
+          <span class="meta">2026-12-25 &middot; <a href="https://github.com/ReasonableExcuses/Tamarin/releases/tag/v1.2.1">Download</a></span>
+        </div>
+        <p>Surgical P0 soundness fixes from the <code>v1.2.0</code> adversarial audit (<code>SAFETY_MODEL.md</code>) plus Linux ASan+UBSan+LSan grammar fuzzing in CI.</p>
+        <ul>
+          <li><strong>Bugs #14 &amp; #13 (<code>9ac3846</code>):</strong> Switched float&rarr;int casts to saturating <code>@llvm.fptosi.sat</code>/<code>@llvm.fptoui.sat</code> (fixing all 43/43 fuzzer hits); added recursive <code>isProvenNonNull</code> and null checks before <code>GetFieldPtr</code>/non-slice <code>GetArrayElemPtr</code> so <code>p-&gt;b</code> and <code>p + 1</code> trap deterministically at <code>-O0</code>/<code>-O3</code>.</li>
+          <li><strong>Bugs #6, #7, #9, #12 &amp; P2s (<code>3bec101</code>):</strong> Rejected field-receiver mutation under active slice borrows (<code>h.v.push()</code>), implicit mutable <code>this</code> aliasing (<code>s.bad_swap(s.x)</code>), <code>&amp;(*p)</code> reborrow aliasing, non-reduction reads inside <code>parallel (reduction(...))</code>, and negative constant array indices; fixed <code>w.d.release()</code> borrower-key clearing.</li>
+          <li><strong>Re-fuzz &amp; CI:</strong> 2,000-program local Windows grammar fuzz (<code>seed=20261226</code> &amp; <code>991337</code>, 396 accepted) hit <strong>0 ICEs, 0 crashes, 0 divergences</strong>; wired <code>--sanitize --count 300</code> into Ubuntu 24.04 sanitizer CI. <code>tamarin_tests</code>: <strong>720 / 720</strong> passed.</li>
+          <li><strong>Open (scheduled for <code>v1.3</code>/<code>v2.0</code> Path B):</strong> Architectural Bugs #1&ndash;#5, #8, #10&ndash;#11 and nested <code>o.inner.v.init()</code> (<code>5c</code>) remain documented in <code>SAFETY_MODEL.md</code>.</li>
+        </ul>
+      </section>
+
       <section id="v1-2-0" class="release-entry">
         <div class="release-head">
           <h2>v1.2.0</h2>
-          <span class="badge badge-ok">Latest</span>
           <span class="meta">2026-12-25 &middot; <a href="https://github.com/ReasonableExcuses/Tamarin/releases/tag/v1.2.0">Download</a></span>
         </div>
         <p>Borrow-checker ergonomics, move-only <code>Vec&lt;Vec&lt;T&gt;&gt;</code>, <code>JsonDocument</code> provenance, conservative loop-aware NLL, and zero-leak LSan verification.</p>
