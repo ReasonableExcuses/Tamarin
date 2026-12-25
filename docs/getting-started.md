@@ -51,14 +51,20 @@ int main() {
         return 1;
     }
 
-    const u8[] path = env::arg(1);
+    u8 pathBuf[512];
+    int n = env::arg(1, pathBuf);
+    if (n <= 0) {
+        println("error: invalid path");
+        return 1;
+    }
+    const char path[] = pathBuf[0..n];
     if (!fs::is_file(path)) {
         println("error: file not found");
         return 1;
     }
 
-    u64 size = fs::metadata_size(path);
-    fmt::println_str_int("bytes: ", (i64)size);
+    long size = fs::metadata_size(path);
+    fmt::println_str_int("bytes: {}", "", size);
     return 0;
 }
 ```

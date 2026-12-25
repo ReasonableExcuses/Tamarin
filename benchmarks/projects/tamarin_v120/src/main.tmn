@@ -1,0 +1,72 @@
+// tamarin_v120 - Messy non-particle ergonomics app (Phase A working subset).
+// Exercises HashMap, Vec, JsonDocument, tagged error enum/match, and --strict-ffi.
+import std.collections.vec as vec;
+import std.collections.hash_map as hm;
+import std.json as json;
+import std.string as str;
+import std.io as io;
+
+enum ParseErr {
+    BadJson,
+    MissingField
+}
+
+enum ParseOutcome {
+    Ok(int),
+    Err(ParseErr)
+}
+
+ParseOutcome parse_score(json::JsonDocument& doc, const char src[]) {
+    if (!doc.parse(src)) {
+        return ParseOutcome::Err(ParseErr::BadJson);
+    }
+    int root = doc.root();
+    int node = doc.find_field(root, "score");
+    if (node < 0) {
+        return ParseOutcome::Err(ParseErr::MissingField);
+    }
+    return ParseOutcome::Ok(doc.as_int(node));
+}
+
+int main() {
+    hm::HashMap<int, int> totals;
+    totals.init();
+
+    vec::Vec<int> ids;
+    ids.init();
+    ids.push(101);
+    ids.push(102);
+    ids.push(101);
+
+    str::String payload;
+    payload.init();
+    payload.append("{\"score\": 42}");
+
+    json::JsonDocument doc;
+    doc.init();
+    ParseOutcome outcome = parse_score(doc, payload.view());
+    int score = 0;
+    match (outcome) {
+        ParseOutcome::Ok(v) => { score = v; }
+        ParseOutcome::Err(e) => {
+            match (e) {
+                ParseErr::BadJson => { return 2; }
+                ParseErr::MissingField => { return 3; }
+            }
+        }
+    }
+
+    for (int i = 0; i < ids.size(); ++i) {
+        int id = ids.get(i);
+        int cur = 0;
+        if (totals.contains(id)) {
+            cur = totals.get(id);
+        }
+        totals.insert(id, cur + score);
+    }
+
+    int sum = totals.get(101) + totals.get(102);
+    io::print("tamarin_v120: sum=");
+    io::printlnInt(sum);
+    return sum == 126 ? 0 : 1;
+}

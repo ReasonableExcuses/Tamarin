@@ -49,6 +49,7 @@ Annotating a `public` function with `@export` instructs the compiler to:
 3. Export the symbol in dynamic libraries (`__declspec(dllexport)` on Windows, `__attribute__((visibility("default")))` on POSIX).
 4. Note: `@export` cannot be combined with `static` internal linkage, and `Task<T>` cannot cross `@export` or `@c_layout` boundaries.
 
+<!-- snippet: fragment -->
 ```tamarin
 @export
 public int vector_dot_product(Point3D a, Point3D b) {

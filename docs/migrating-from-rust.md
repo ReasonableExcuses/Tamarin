@@ -55,8 +55,11 @@ void step_all(Body[32768] bodies, float dt) {
 And for explicit resource ownership, just wrap ownership transfers with `move(...)`:
 
 ```tamarin
+import std.collections.vec;
+
 Vec<int> make_data() {
     Vec<int> v;
+    v.init();
     v.push(42);
     return move(v);
 }

@@ -81,6 +81,7 @@ static void printHelp() {
               << "  --strip-prefix <prefix>     Strip <prefix> from generated symbol names\n"
               << "  --public                    Emit 'public' visibility modifier on all declarations\n"
               << "  --variadic                  Emit C variadic '...' parameter syntax\n"
+              << "  --unsafe-extern             Emit 'unsafe extern \"C\"' blocks for --strict-ffi\n"
               << "  --external-opaque-void      Map external undefined opaque struct pointers to *void\n"
               << "  --import <mod[=alias]>      Emit 'import <mod> [as <alias>];' header\n"
               << "  --exclude <symbol>          Exclude a symbol from generated output\n"
@@ -138,6 +139,8 @@ int cliMain(int argc, char* argv[]) {
             emitOpts.emitPublic = true;
         } else if (arg == "--variadic") {
             emitOpts.emitVariadic = true;
+        } else if (arg == "--unsafe-extern") {
+            emitOpts.emitUnsafeExtern = true;
         } else if (arg == "--external-opaque-void") {
             parseOpts.externalOpaqueAsVoid = true;
         } else if (arg == "--import" && i + 1 < argc) {

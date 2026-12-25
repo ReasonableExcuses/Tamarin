@@ -68,7 +68,11 @@ python benchmarks/projects/gui_test/benchmark.py
 
 ---
 
-## Zero-Allocation JSON Query Benchmark (`benchmarks/projects/tamarinjq/`)
+## Python-Baseline Integration Workloads (Not Native-Peer Comparisons)
+
+> *Note:* `tamarinjq` and `tamarin_kv` below are currently compared against **CPython 3.13.5 only** (no Clang C++20 or safe Rust baseline yet). They serve as end-to-end `std.json` / `std.net` integration checks, not native-peer performance claims.
+
+### Zero-Allocation JSON Query (`benchmarks/projects/tamarinjq/`)
 
 Evaluates a zero-`unsafe` `jq`-lite query engine parsing and traversing a 500-record JSON payload (`28,272` bytes) 200 times (`5.65 MB` total input) with `std.json` tape AST, `std.string`, `std.time`, and `std.io` (Windows AMD64, 3 runs):
 
@@ -87,7 +91,7 @@ python benchmarks\projects\tamarinjq\bench_py.py
 
 ---
 
-## Redis-Lite TCP KV Loopback Benchmark (`benchmarks/projects/tamarin_kv/`)
+### Redis-Lite TCP KV Loopback (`benchmarks/projects/tamarin_kv/`)
 
 Evaluates a zero-`unsafe` TCP line-protocol KV store (`SET`/`GET`/`PING`, 5,000 rounds = 15,000 round-trip commands) over `127.0.0.1` ephemeral sockets using `std.net`, Swiss Table `HashMap<int, int>`, and `std.time` (Windows AMD64, 3 runs):
 
@@ -125,6 +129,8 @@ python benchmarks\projects\tamarin_grep\benchmark.py
 | **Tamarin (`float8` + `parallel for`)** | **46.5 KB** | **339 ms** | **6.31 ms** | **10,392.50 Mbody-steps/s** | **79** | **0 (safe)** |
 | **Rust (pre-warmed `Barrier` pool)** | 196.0 KB | 421 ms | 14.44 ms | 4,537.06 Mbody-steps/s | 106 | 0 |
 | **Clang C++20 (pre-warmed `std::barrier` pool)** | 176.5 KB | 938 ms | 17.44 ms | 3,757.20 Mbody-steps/s | 85 | manual |
+
+*Fairness note:* Both `baselines/physics_cpp.cpp` (strided chunks, `std::barrier`) and `baselines/physics_rs.rs` (contiguous chunks, `std::sync::Barrier`, `0 unsafe`) use SoA arrays and 8-wide register arrays (`float[8]` / `[f32; 8]`). Tamarin uses explicit `float8` vectors while C++20/Rust rely on LLVM auto-vectorization over the `for j in 0..8` inner loops — explicit `__m256` intrinsics would narrow the gap.
 
 *Result:* **2.29× faster than Rust**, **2.76× faster than Clang C++20**, **4.22× smaller binary** than Rust, **2.77× faster compile** than C++20, and fewest SLOC (`79` vs `85`/`106`).
 

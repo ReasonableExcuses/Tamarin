@@ -294,7 +294,7 @@ void TamarinEmitter::emit(const CHeaderModel& model, std::ostream& out) const {
         }
         if (!hasEmittedFns) {
             out << "// ── C Foreign Function Declarations ───────────────────────────────────────\n";
-            out << "extern \"C\" {\n";
+            out << (options_.emitUnsafeExtern ? "unsafe extern \"C\" {\n" : "extern \"C\" {\n");
             hasEmittedFns = true;
         }
         // Preserve the exact C symbol name (no prefix stripping) for ABI linkage.

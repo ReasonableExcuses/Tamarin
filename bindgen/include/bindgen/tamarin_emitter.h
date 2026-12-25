@@ -18,6 +18,7 @@ struct EmitterOptions {
     bool emitComments = true;
     bool emitPublic = false;
     bool emitVariadic = false;
+    bool emitUnsafeExtern = false;
     std::vector<std::pair<std::string, std::string>> imports; // (modulePath, alias)
     std::unordered_set<std::string> excludedSymbols;
     std::unordered_map<std::string, std::string> importedTypeQualifiers; // typeName -> alias

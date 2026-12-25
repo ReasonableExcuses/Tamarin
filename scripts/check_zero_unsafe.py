@@ -18,6 +18,7 @@ ZERO_UNSAFE_FILES = [
     "benchmarks/projects/tamarin_kv/src/main.tmn",
     "benchmarks/projects/tamarin_png/src/main.tmn",
     "benchmarks/projects/tamarin_qoi/src/main.tmn",
+    "benchmarks/projects/tamarin_v120/src/main.tmn",
     "benchmarks/stdlib_bench/sort_tamarin.tmn",
     "examples/physics_sandbox/src/main.tmn",
 ]

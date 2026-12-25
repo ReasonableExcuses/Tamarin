@@ -92,20 +92,20 @@ int main() {
     rl::SetTargetFPS(60);
 
     rl::Camera3D camera;
-    camera.position = { 0.0, 10.0, 10.0 };
-    camera.target = { 0.0, 0.0, 0.0 };
-    camera.up = { 0.0, 1.0, 0.0 };
-    camera.fovy = 45.0;
+    camera.position = (rl::Vector3){ 0.0f, 10.0f, 10.0f };
+    camera.target = (rl::Vector3){ 0.0f, 0.0f, 0.0f };
+    camera.up = (rl::Vector3){ 0.0f, 1.0f, 0.0f };
+    camera.fovy = 45.0f;
     camera.projection = rl::CAMERA_PERSPECTIVE;
 
     while (!rl::WindowShouldClose()) {
         rl::BeginDrawing();
-        rl::ClearBackground({ 240u8, 240u8, 240u8, 255u8 });
+        rl::ClearBackground((rl::Color){ 240u8, 240u8, 240u8, 255u8 });
 
         rl::BeginMode3D(camera);
-        rl::DrawGrid(10, 1.0);
-        rl::DrawCube({ 0.0, 1.0, 0.0 }, 2.0, 2.0, 2.0, { 255u8, 0u8, 0u8, 255u8 });
-        rl::DrawCubeWires({ 0.0, 1.0, 0.0 }, 2.0, 2.0, 2.0, { 0u8, 0u8, 0u8, 255u8 });
+        rl::DrawGrid(10, 1.0f);
+        rl::DrawCube((rl::Vector3){ 0.0f, 1.0f, 0.0f }, 2.0f, 2.0f, 2.0f, (rl::Color){ 255u8, 0u8, 0u8, 255u8 });
+        rl::DrawCubeWires((rl::Vector3){ 0.0f, 1.0f, 0.0f }, 2.0f, 2.0f, 2.0f, (rl::Color){ 0u8, 0u8, 0u8, 255u8 });
         rl::EndMode3D();
 
         rl::EndDrawing();
@@ -145,11 +145,14 @@ int main() {
     sdl::SDL_Event event;
     bool running = true;
     while (running) {
-        while (sdl::SDL_PollEvent(&event)) {
-            if (event.type == (u32)sdl::SDL_EVENT_QUIT) {
-                running = false;
-            }
+        // SAFETY: SDL_PollEvent writes synchronously into `event` without retaining &event.
+        bool hasEvent = false;
+        unsafe { hasEvent = sdl::SDL_PollEvent(&event); }
+        while (hasEvent) {
+            print("Received SDL3 event\n");
+            unsafe { hasEvent = sdl::SDL_PollEvent(&event); }
         }
+        running = false;
     }
 
     sdl::SDL_DestroyWindow(window);
@@ -218,17 +221,22 @@ int main() {
         u32 width = 0u32;
         u32 height = 0u32;
 
-        if (sdl::SDL_AcquireGPUSwapchainTexture(cmdBuf, window, &swapchainTexture, &width, &height)) {
+        // SAFETY: SDL_AcquireGPUSwapchainTexture writes out-params synchronously without retaining stack pointers.
+        bool acquired = false;
+        unsafe { acquired = sdl::SDL_AcquireGPUSwapchainTexture(cmdBuf, window, &swapchainTexture, &width, &height); }
+        if (acquired) {
             if (swapchainTexture != null) {
                 sdl::SDL_GPUColorTargetInfo colorTarget;
                 colorTarget.texture = swapchainTexture;
                 colorTarget.mip_level = 0u32;
                 colorTarget.layer_or_depth_plane = 0u32;
-                colorTarget.clear_color = { 0.392, 0.584, 0.929, 1.0 }; // Cornflower blue
+                colorTarget.clear_color = (sdl::SDL_FColor){ 0.392f, 0.584f, 0.929f, 1.0f }; // Cornflower blue
                 colorTarget.load_op = (u32)sdl::SDL_GPU_LOADOP_CLEAR;
                 colorTarget.store_op = (u32)sdl::SDL_GPU_STOREOP_STORE;
 
-                *sdl::SDL_GPURenderPass pass = sdl::SDL_BeginGPURenderPass(cmdBuf, &colorTarget, 1u32, null);
+                // SAFETY: SDL_BeginGPURenderPass copies target descriptors synchronously without retaining &colorTarget.
+                *sdl::SDL_GPURenderPass pass = null;
+                unsafe { pass = sdl::SDL_BeginGPURenderPass(cmdBuf, &colorTarget, 1u32, null); }
                 if (pass != null) {
                     sdl::SDL_EndGPURenderPass(pass);
                 }

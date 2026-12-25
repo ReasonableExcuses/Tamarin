@@ -60,7 +60,7 @@ def main() -> int:
 
         builds = {}
         for name, cmd, out_bin in [
-            ("tamarin", [str(tamarin_exe), "build", "-O3", "-I", str(ROOT / "lib"), str(tam_src), "-o", str(tam_bin)], tam_bin),
+            ("tamarin", [str(tamarin_exe), "build", "-O3", "--target-cpu", "native", "-I", str(ROOT / "lib"), str(tam_src), "-o", str(tam_bin)], tam_bin),
             ("cpp20", ["clang++", "-std=c++20", "-O3", "-march=native", str(cpp_src), "-o", str(cpp_bin)], cpp_bin),
             ("rust", ["rustc", "-C", "opt-level=3", "-C", "target-cpu=native", str(rs_src), "-o", str(rs_bin)], rs_bin),
         ]:

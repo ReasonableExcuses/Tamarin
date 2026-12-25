@@ -38,6 +38,7 @@ At every program point in the CFG:
 
 ### 3.1 Destructive Moves (`move(x)`)
 Owning resources (`Vec<T>`, `String`, `HashMap<K, V>`, `BTreeMap<K, V>`, `File`, etc.) follow affine move semantics:
+<!-- snippet: fragment -->
 ```tamarin
 Vec<int> v1;
 v1.init();
@@ -60,6 +61,7 @@ When a resource is moved on only one branch, Tamarin synthesizes a 1-byte boolea
 ## 4. Affine Injectivity and Data-Race Freedom
 
 Inside `parallel for`, writes `A[f(i)]` must be proven injective ($f(i) = c_1 \cdot i + c_2$, $c_1 \ne 0$):
+<!-- snippet: fragment -->
 ```tamarin
 parallel for (int i = 0; i < N; i++) {
     output[i] = input[i] * 2; // Proven disjoint

@@ -82,7 +82,7 @@ struct Header {
 
 int main() {
     u8 buf[sizeof(Header)]; // 16 bytes
-    return (int)sizeof(buf);
+    return (int)buf.len;
 }
 ```
 
@@ -109,6 +109,7 @@ float lane0 = c[0];
 
 ### 3.2 Safe Non-Fallthrough `switch`
 `switch` statements never implicitly fall through between cases (matching Go/Rust). Duplicate constant integer cases and incompatible case types are compile errors. `break;` exits the `switch`; `continue;` targets any enclosing loop:
+<!-- snippet: fragment -->
 ```tamarin
 switch (x) {
     case 1: out = 10; break;
@@ -120,6 +121,9 @@ switch (x) {
 ### 3.3 `defer` (LIFO Scope Cleanup)
 `defer <stmt>;` and `defer { ... }` register cleanup statements executed in strict **LIFO order** on normal scope exit, early `return`, `break`, and `continue`:
 ```tamarin
+void cleanup_step_1() {}
+void cleanup_step_2() {}
+
 int process() {
     defer cleanup_step_1();
     defer { cleanup_step_2(); } // runs BEFORE cleanup_step_1()

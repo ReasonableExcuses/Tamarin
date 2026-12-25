@@ -137,6 +137,7 @@ jobs:
               "benchmarks/projects/tamarin_kv/src/main.tmn",
               "benchmarks/projects/tamarinjq/src/main.tmn",
               "benchmarks/projects/tamarin_ecs_physics/src/main.tmn",
+              "benchmarks/projects/tamarin_v120/src/main.tmn",
               "benchmarks/stdlib_bench/sort_tamarin.tmn",
           ]
           for app in apps:
