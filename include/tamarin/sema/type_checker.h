@@ -332,6 +332,8 @@ private:
     std::vector<std::vector<ActiveBorrow>> activeBorrowsStack_;
     std::unordered_set<std::string> parallelLoopWrittenArrays_;
     std::unordered_set<std::string> parallelLoopReadArrays_;
+    std::unordered_map<std::string, std::string> parallelLoopBaseReadOwner_;
+    std::unordered_map<std::string, std::string> parallelLoopBaseWriteOwner_;
 
     struct SpawnEffects {
         std::unordered_map<uint64_t, std::string> reads;

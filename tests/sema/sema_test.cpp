@@ -3290,6 +3290,30 @@ bool expectSemaRejects(const std::string& src, const std::string& expectedSubstr
     return true;
 }
 
+bool expectSemaPasses(const std::string& src,
+                      const char* file = __FILE__, int line = __LINE__) {
+    SourceManager sm;
+    auto fileId = sm.addSource("audit_sema.tmn", src);
+    std::ostringstream errs;
+    DiagnosticEngine diag(sm, errs);
+    lexer::Lexer lex(sm, fileId, diag);
+    parser::Parser p(lex, diag);
+    auto prog = p.parseProgram();
+    if (diag.hasErrors()) {
+        std::cerr << "Parse error at " << file << ":" << line << ":\n"
+                  << errs.str() << "\n";
+        return false;
+    }
+    sema::Sema sema(diag);
+    bool ok = sema.analyze(prog);
+    if (!ok || diag.hasErrors()) {
+        std::cerr << "Expected Sema success at " << file << ":" << line << ", got:\n"
+                  << errs.str() << "\n";
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 // ============================================================================
@@ -4058,6 +4082,75 @@ TAMARIN_TEST(Sema, V111SoundnessRegressions) {
         "    return a[0];\n"
         "}\n",
         "data-race"));
+    return true;
+}
+
+TAMARIN_TEST(Sema, V120ProvenanceV1V2) {
+    // V1: returning a slice view of a local owning struct must be rejected.
+    EXPECT_TRUE(expectSemaRejects(
+        "struct OwnedBuf {\n"
+        "    int data[8];\n"
+        "    void release() {}\n"
+        "    int[] as_slice() { return this.data[0..8]; }\n"
+        "};\n"
+        "int[] leak_slice() {\n"
+        "    OwnedBuf v;\n"
+        "    return v.as_slice();\n"
+        "}\n"
+        "int main() { return 0; }\n",
+        "cannot return pointer or reference to local stack variable"));
+    // V1 via local binding: `int[] s = v.as_slice(); return s;`
+    EXPECT_TRUE(expectSemaRejects(
+        "struct OwnedBuf {\n"
+        "    int data[8];\n"
+        "    void release() {}\n"
+        "    int[] as_slice() { return this.data[0..8]; }\n"
+        "};\n"
+        "int[] leak_via_var() {\n"
+        "    OwnedBuf v;\n"
+        "    int[] s = v.as_slice();\n"
+        "    return s;\n"
+        "}\n"
+        "int main() { return 0; }\n",
+        "cannot return pointer or reference to local stack variable"));
+    // Positive V1: returning a slice of a reference parameter is allowed.
+    EXPECT_TRUE(expectSemaPasses(
+        "struct OwnedBuf {\n"
+        "    int data[8];\n"
+        "    void release() {}\n"
+        "    int[] as_slice() { return this.data[0..8]; }\n"
+        "};\n"
+        "int[] borrow_slice(OwnedBuf& v) {\n"
+        "    return v.as_slice();\n"
+        "}\n"
+        "int main() { return 0; }\n"));
+    // V2: passing an owner to a mutating `&` helper while a slice borrow is live must be rejected.
+    EXPECT_TRUE(expectSemaRejects(
+        "struct OwnedBuf {\n"
+        "    int data[8];\n"
+        "    int len;\n"
+        "    void release() {}\n"
+        "    int[] as_slice() { return this.data[0..this.len]; }\n"
+        "};\n"
+        "void grow(OwnedBuf& v) { v.len = 4; }\n"
+        "int main() {\n"
+        "    OwnedBuf v;\n"
+        "    v.len = 2;\n"
+        "    int[] s = v.as_slice();\n"
+        "    grow(v);\n"
+        "    return s[0];\n"
+        "}\n",
+        "borrowed as immutable"));
+    // V2 on local `const int&` passed to mutating helper.
+    EXPECT_TRUE(expectSemaRejects(
+        "void bump(int& x) { x = x + 1; }\n"
+        "int main() {\n"
+        "    int x = 1;\n"
+        "    const int& r = x;\n"
+        "    bump(x);\n"
+        "    return r;\n"
+        "}\n",
+        "borrowed as immutable"));
     return true;
 }
 

@@ -784,6 +784,8 @@ const Type* TypeChecker::instantiateGenericFunction(
     auto savedIndVars = parallelLoopInductionVars_;
     auto savedPforWrites = parallelLoopWrittenArrays_;
     auto savedPforReads = parallelLoopReadArrays_;
+    auto savedPforBaseReads = parallelLoopBaseReadOwner_;
+    auto savedPforBaseWrites = parallelLoopBaseWriteOwner_;
     auto savedTaskScopes = std::move(taskScopeStack_);
 
     auto modIt = genericFuncModules_.find(&tmpl);
@@ -803,6 +805,8 @@ const Type* TypeChecker::instantiateGenericFunction(
     parallelLoopInductionVars_.clear();
     parallelLoopWrittenArrays_.clear();
     parallelLoopReadArrays_.clear();
+    parallelLoopBaseReadOwner_.clear();
+    parallelLoopBaseWriteOwner_.clear();
     taskScopeStack_.clear();
 
     TypeSubstMap subst;
@@ -955,6 +959,8 @@ const Type* TypeChecker::instantiateGenericFunction(
     parallelLoopInductionVars_ = std::move(savedIndVars);
     parallelLoopWrittenArrays_ = std::move(savedPforWrites);
     parallelLoopReadArrays_ = std::move(savedPforReads);
+    parallelLoopBaseReadOwner_ = std::move(savedPforBaseReads);
+    parallelLoopBaseWriteOwner_ = std::move(savedPforBaseWrites);
     taskScopeStack_ = std::move(savedTaskScopes);
 
     if (activeProgram_) {
@@ -2047,16 +2053,25 @@ void TypeChecker::recordParallelRead(const ast::Expr* expr) {
                          "' in parallel loop; iterations read and write across iteration boundaries");
         }
     }
-    // Track slice root provenance so overlapping views (e.g. data[0..8] and data[1..9]) conflict.
+    // Track slice root provenance so overlapping views (e.g. data[0..8] and data[1..9]) conflict,
+    // while diagonal read+write through the SAME slice (e.g. s[i] = s[i] + x) remains allowed.
+    auto checkBaseRead = [&](const std::string& base, const std::string& accessName) {
+        auto wit = parallelLoopBaseWriteOwner_.find(base);
+        if (wit != parallelLoopBaseWriteOwner_.end() && wit->second != accessName) {
+            diag_.report(expr->loc, Severity::Error,
+                         "data-race safety violation: parallel loop reads slice '" + accessName +
+                         "' aliasing written base storage '" + base + "'");
+        }
+        auto rit = parallelLoopBaseReadOwner_.find(base);
+        if (rit == parallelLoopBaseReadOwner_.end()) {
+            parallelLoopBaseReadOwner_[base] = accessName;
+        }
+    };
+    checkBaseRead(arrName, arrName);
     ProvenanceSet rProv = getVarProvenance(arrName);
     for (const auto& o : rProv.origins) {
         if (o.isStack() && !o.detail.empty() && o.detail != arrName) {
-            parallelLoopReadArrays_.insert(o.detail);
-            if (parallelLoopWrittenArrays_.count(o.detail)) {
-                diag_.report(expr->loc, Severity::Error,
-                             "data-race safety violation: parallel loop reads slice '" + arrName +
-                             "' aliasing written base storage '" + o.detail + "'");
-            }
+            checkBaseRead(o.detail, arrName);
         }
     }
 }
@@ -2137,15 +2152,24 @@ void TypeChecker::validateMutationAccess(const ast::Expr* targetExpr, const std:
                         }
                     }
                     parallelLoopWrittenArrays_.insert(rName);
+                    auto checkBaseWrite = [&](const std::string& base, const std::string& accessName) {
+                        auto wit = parallelLoopBaseWriteOwner_.find(base);
+                        auto rit = parallelLoopBaseReadOwner_.find(base);
+                        if ((wit != parallelLoopBaseWriteOwner_.end() && wit->second != accessName) ||
+                            (rit != parallelLoopBaseReadOwner_.end() && rit->second != accessName)) {
+                            diag_.report(loc, Severity::Error,
+                                         "data-race safety violation: parallel loop writes slice '" + accessName +
+                                         "' aliasing base storage '" + base + "'");
+                        }
+                        if (wit == parallelLoopBaseWriteOwner_.end()) {
+                            parallelLoopBaseWriteOwner_[base] = accessName;
+                        }
+                    };
+                    checkBaseWrite(rName, rName);
                     ProvenanceSet wProv = getVarProvenance(rName);
                     for (const auto& o : wProv.origins) {
                         if (o.isStack() && !o.detail.empty() && o.detail != rName) {
-                            if (parallelLoopWrittenArrays_.count(o.detail) || parallelLoopReadArrays_.count(o.detail)) {
-                                diag_.report(loc, Severity::Error,
-                                             "data-race safety violation: parallel loop writes slice '" + rName +
-                                             "' aliasing base storage '" + o.detail + "'");
-                            }
-                            parallelLoopWrittenArrays_.insert(o.detail);
+                            checkBaseWrite(o.detail, rName);
                         }
                     }
                     if (!isDisjoint) {
@@ -2162,14 +2186,19 @@ void TypeChecker::validateMutationAccess(const ast::Expr* targetExpr, const std:
     }
 }
 
+static std::pair<std::string, std::string> extractBorrowTargetImpl(
+    const ast::Expr* expr,
+    const SymbolTable& syms,
+    const std::vector<std::vector<TypeChecker::ActiveBorrow>>* activeBorrows);
+
 void TypeChecker::registerBorrowsInInitializer(const std::string& borrowerBase, const Type* targetTy,
                                                const ast::Expr* initExpr, size_t scopeDepth, SourceLocation loc) {
     if (!initExpr || !targetTy) return;
     if (initExpr->kind == ExprKind::MethodCall && (targetTy->isArrayView() || targetTy->isReference())) {
         auto& mc = static_cast<const MethodCallExpr&>(*initExpr);
-        if (mc.object && mc.object->kind == ExprKind::Identifier) {
-            auto recvName = static_cast<const IdentifierExpr&>(*mc.object).name;
-            registerBorrow(borrowerBase, recvName, recvName, /*isMutable=*/false, scopeDepth, loc);
+        auto [tStr, rTarget] = extractBorrowTargetImpl(mc.object.get(), syms_, &activeBorrowsStack_);
+        if (!tStr.empty()) {
+            registerBorrow(borrowerBase, tStr, rTarget, /*isMutable=*/false, scopeDepth, loc);
         }
         return;
     }
@@ -2894,13 +2923,23 @@ void TypeChecker::checkCallSiteBorrowSafety(const std::string& calleeName,
                         }
                     }
 
-                    // Reject conflicts with live mutable borrows from enclosing statements.
+                    // Reject conflicts with live borrows (mutable or immutable) from enclosing statements.
                     for (const auto& frame : activeBorrowsStack_) {
                         for (const auto& b : frame) {
-                            if (b.isMutable && (b.rootTarget == rTarget || b.target == tStr)) {
-                                diag_.report(args[i]->loc, Severity::Error,
-                                             "cannot borrow '" + rTarget + "' as mutable more than once at a time; already borrowed by '" +
-                                             b.borrower + "'");
+                            if (b.isMutable && args[i]->kind == ExprKind::Identifier &&
+                                static_cast<const IdentifierExpr&>(*args[i]).name == b.borrower) {
+                                continue;
+                            }
+                            if (b.rootTarget == rTarget || b.target == tStr) {
+                                if (b.isMutable) {
+                                    diag_.report(args[i]->loc, Severity::Error,
+                                                 "cannot borrow '" + rTarget + "' as mutable more than once at a time; already borrowed by '" +
+                                                 b.borrower + "'");
+                                } else {
+                                    diag_.report(args[i]->loc, Severity::Error,
+                                                 "cannot borrow '" + rTarget + "' as mutable while also borrowed as immutable by '" +
+                                                 b.borrower + "'");
+                                }
                                 break;
                             }
                         }
@@ -7379,6 +7418,36 @@ const Type* TypeChecker::checkMethodCall(MethodCallExpr& expr) {
         }
     }
 
+    // Tag slice/reference returns from local owning receivers with LocalStack
+    // provenance so views like `Vec::as_slice()` cannot escape the owner's scope (V1).
+    if (!retProv.hasRegion() && !retProv.hasLocalStack() &&
+        m->returnType && (m->returnType->isReference() || m->returnType->isArrayView() ||
+                          m->returnType->isFunction() || m->returnType->canContainBorrow()) &&
+        (!summary || summary->returnBorrowsFromThis)) {
+        const ast::Expr* rootExpr = expr.object.get();
+        while (rootExpr) {
+            if (rootExpr->kind == ExprKind::Field) rootExpr = static_cast<const FieldExpr*>(rootExpr)->object.get();
+            else if (rootExpr->kind == ExprKind::Index) rootExpr = static_cast<const IndexExpr*>(rootExpr)->array.get();
+            else if (rootExpr->kind == ExprKind::TupleIndex) rootExpr = static_cast<const TupleIndexExpr*>(rootExpr)->tuple.get();
+            else break;
+        }
+        if (rootExpr && rootExpr->kind == ExprKind::Identifier) {
+            const std::string& rootName = static_cast<const IdentifierExpr&>(*rootExpr).name;
+            auto rootSym = syms_.lookup(rootName);
+            size_t rootDepth = syms_.lookupScopeDepth(rootName);
+            const Type* rootTy = rootSym ? rootSym->type : nullptr;
+            bool isLocalOwner = rootSym && !rootSym->isGlobal && rootSym->regionId == 0 &&
+                (!rootSym->isParameter || (rootTy && !rootTy->isReference() && !rootTy->isArrayView() && !rootTy->isPointer()));
+            bool ownsStorage = rootTy && (rootTy->hasNonTrivialDestructor() || rootTy->isArray() ||
+                (rootTy->isRecord() && !rootTy->canContainBorrow()));
+            if (isLocalOwner && ownsStorage) {
+                retProv.add(ProvenanceOrigin{ProvenanceKind::LocalStack,
+                                             rootDepth > 0 ? rootDepth : syms_.depth(),
+                                             rootName});
+            }
+        }
+    }
+
     if (!retProv.empty() && (m->isAsync || (m->returnType && (m->returnType->isReference() || m->returnType->isArrayView() || m->returnType->isFunction() || m->returnType->canContainBorrow())))) {
         setExprProvenance(&expr, retProv);
         if (retProv.hasRegion()) {
@@ -9424,8 +9493,12 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
             parallelLoopScopeDepth_ = syms_.depth();
             auto savedWrittenArrays = parallelLoopWrittenArrays_;
             auto savedReadArrays = parallelLoopReadArrays_;
+            auto savedBaseReads = parallelLoopBaseReadOwner_;
+            auto savedBaseWrites = parallelLoopBaseWriteOwner_;
             parallelLoopWrittenArrays_.clear();
             parallelLoopReadArrays_.clear();
+            parallelLoopBaseReadOwner_.clear();
+            parallelLoopBaseWriteOwner_.clear();
 
             std::vector<std::string> registeredReductions;
             for (const auto& r : pf.reductions) {
@@ -9493,6 +9566,8 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
             parallelLoopScopeDepth_ = savedPforDepth;
             parallelLoopWrittenArrays_ = savedWrittenArrays;
             parallelLoopReadArrays_ = savedReadArrays;
+            parallelLoopBaseReadOwner_ = savedBaseReads;
+            parallelLoopBaseWriteOwner_ = savedBaseWrites;
             popScope();
             syms_.popScope();
 
