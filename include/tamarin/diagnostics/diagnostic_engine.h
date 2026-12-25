@@ -74,6 +74,19 @@ public:
         warningCount_ = 0;
     }
 
+    /// Begin buffering subsequent diagnostics instead of streaming to `os_`.
+    /// Must be paired with commitBuffer() or rollbackBuffer().
+    size_t beginBuffer() noexcept {
+        ++bufferDepth_;
+        return diagnostics_.size();
+    }
+
+    /// Emit all diagnostics recorded since `checkpoint` and decrement buffer depth.
+    void commitBuffer(size_t checkpoint);
+
+    /// Discard all diagnostics recorded since `checkpoint` and decrement buffer depth.
+    void rollbackBuffer(size_t checkpoint);
+
 private:
     /// Format and write a single diagnostic to the output stream.
     void emit(const Diagnostic& diag);
@@ -82,6 +95,7 @@ private:
     std::ostream&        os_;
     uint32_t             errorCount_   = 0;
     uint32_t             warningCount_ = 0;
+    uint32_t             bufferDepth_  = 0;
     std::vector<Diagnostic> diagnostics_;
 };
 

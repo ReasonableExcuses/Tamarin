@@ -4337,6 +4337,74 @@ TAMARIN_TEST(Sema, V120StructFieldInit) {
     return true;
 }
 
+TAMARIN_TEST(Sema, V120VecOfVecMoveOnly) {
+    // Reject pushing owning element without move().
+    EXPECT_TRUE(expectSemaRejects(
+        "struct OwnedRow {\n"
+        "    int x;\n"
+        "    void release() {}\n"
+        "    ~OwnedRow() { this.release(); }\n"
+        "};\n"
+        "struct Box<T> {\n"
+        "    T data[4];\n"
+        "    int len;\n"
+        "    void push(T v) { this.data[this.len] = move(v); this.len = this.len + 1; }\n"
+        "    T get(int i) { return this.data[i]; }\n"
+        "};\n"
+        "int main() {\n"
+        "    Box<OwnedRow> b;\n"
+        "    b.len = 0;\n"
+        "    OwnedRow r = { 1 };\n"
+        "    b.push(r);\n"
+        "    return 0;\n"
+        "}\n",
+        "cannot pass resource-owning"));
+    // Reject use-after-move into push().
+    EXPECT_TRUE(expectSemaRejects(
+        "struct OwnedRow {\n"
+        "    int x;\n"
+        "    void release() {}\n"
+        "    ~OwnedRow() { this.release(); }\n"
+        "};\n"
+        "struct Box<T> {\n"
+        "    T data[4];\n"
+        "    int len;\n"
+        "    void push(T v) { this.data[this.len] = move(v); this.len = this.len + 1; }\n"
+        "    T get(int i) { return this.data[i]; }\n"
+        "};\n"
+        "int main() {\n"
+        "    Box<OwnedRow> b;\n"
+        "    b.len = 0;\n"
+        "    OwnedRow r = { 1 };\n"
+        "    b.push(move(r));\n"
+        "    return r.x;\n"
+        "}\n",
+        "use of moved variable"));
+    // Reject calling deferred copy-only method `get()` on move-only T.
+    EXPECT_TRUE(expectSemaRejects(
+        "struct OwnedRow {\n"
+        "    int x;\n"
+        "    void release() {}\n"
+        "    ~OwnedRow() { this.release(); }\n"
+        "};\n"
+        "struct Box<T> {\n"
+        "    T data[4];\n"
+        "    int len;\n"
+        "    void push(T v) { this.data[this.len] = move(v); this.len = this.len + 1; }\n"
+        "    T get(int i) { return this.data[i]; }\n"
+        "};\n"
+        "int main() {\n"
+        "    Box<OwnedRow> b;\n"
+        "    b.len = 0;\n"
+        "    OwnedRow r = { 1 };\n"
+        "    b.push(move(r));\n"
+        "    OwnedRow c = b.get(0);\n"
+        "    return c.x;\n"
+        "}\n",
+        "cannot return non-owned"));
+    return true;
+}
+
 
 
 

@@ -845,6 +845,7 @@ std::unique_ptr<IRModule> IRBuilder::buildModule(Program& prog, const std::strin
                 lowerDestructor(sd, nullptr);
             }
             for (auto& m : sd.methods) {
+                if (m.hasDeferredError) continue;
                 lowerMethod(sd, m);
             }
         }
@@ -8460,6 +8461,102 @@ ValueId IRBuilder::lowerExpr(Expr& expr) {
                 si.op2    = idxVal;
                 si.op3    = valVal;
                 emit(si);
+                return InvalidValue;
+            }
+            if (call.callee == "__builtin_drop_at") {
+                const sema::Type* elemTy = !call.typeArgs.empty() ? checker_.resolveType(*call.typeArgs[0]) : nullptr;
+                auto sVal = lowerExpr(*call.args[0]);
+                auto idxVal = lowerExpr(*call.args[1]);
+                if (!elemTy || !elemTy->hasNonTrivialDestructor()) {
+                    return InvalidValue;
+                }
+                Instruction gep;
+                gep.opcode = Opcode::GetArrayElemPtr;
+                gep.result = nextValueId();
+                gep.op1    = sVal;
+                gep.op2    = idxVal;
+                gep.type   = elemTy;
+                emit(gep);
+                emitDestroyValue(gep.result, elemTy);
+                return InvalidValue;
+            }
+            if (call.callee == "__builtin_drop_slice") {
+                const sema::Type* elemTy = !call.typeArgs.empty() ? checker_.resolveType(*call.typeArgs[0]) : nullptr;
+                auto sVal = lowerExpr(*call.args[0]);
+                auto cntVal = lowerExpr(*call.args[1]);
+                if (!elemTy || !elemTy->hasNonTrivialDestructor()) {
+                    return InvalidValue;
+                }
+                auto i64Ty = checker_.context().getI64();
+                auto cntTy = checker_.getExprType(call.args[1].get());
+                ValueId cnt64 = emitCastIfNeeded(cntVal, cntTy, i64Ty);
+                Instruction idxPtr;
+                idxPtr.opcode = Opcode::Alloca;
+                idxPtr.result = nextValueId();
+                idxPtr.type   = i64Ty;
+                emit(idxPtr);
+                Instruction initStore;
+                initStore.opcode = Opcode::Store;
+                initStore.op1    = idxPtr.result;
+                initStore.op2    = cnt64;
+                emit(initStore);
+
+                auto condBB = currentFunction_->createBlock(nextLabel("drop_slice_cond"));
+                auto bodyBB = currentFunction_->createBlock(nextLabel("drop_slice_body"));
+                auto exitBB = currentFunction_->createBlock(nextLabel("drop_slice_exit"));
+                Instruction jmpCond;
+                jmpCond.opcode = Opcode::Jump;
+                jmpCond.label1 = condBB->label;
+                emit(jmpCond);
+
+                setInsertBlock(condBB);
+                Instruction cur;
+                cur.opcode = Opcode::Load;
+                cur.result = nextValueId();
+                cur.op1    = idxPtr.result;
+                cur.type   = i64Ty;
+                emit(cur);
+                Instruction gt0;
+                gt0.opcode = Opcode::ICmpSGt;
+                gt0.result = nextValueId();
+                gt0.op1    = cur.result;
+                gt0.op2    = emitIntConstant(0, i64Ty);
+                gt0.type   = checker_.context().getBool();
+                emit(gt0);
+                Instruction br;
+                br.opcode = Opcode::Branch;
+                br.op1    = gt0.result;
+                br.label1 = bodyBB->label;
+                br.label2 = exitBB->label;
+                emit(br);
+
+                setInsertBlock(bodyBB);
+                Instruction dec;
+                dec.opcode = Opcode::Sub;
+                dec.result = nextValueId();
+                dec.op1    = cur.result;
+                dec.op2    = emitIntConstant(1, i64Ty);
+                dec.type   = i64Ty;
+                emit(dec);
+                Instruction storeDec;
+                storeDec.opcode = Opcode::Store;
+                storeDec.op1    = idxPtr.result;
+                storeDec.op2    = dec.result;
+                emit(storeDec);
+                Instruction gep;
+                gep.opcode = Opcode::GetArrayElemPtr;
+                gep.result = nextValueId();
+                gep.op1    = sVal;
+                gep.op2    = dec.result;
+                gep.type   = elemTy;
+                emit(gep);
+                emitDestroyValue(gep.result, elemTy);
+                Instruction jmpBack;
+                jmpBack.opcode = Opcode::Jump;
+                jmpBack.label1 = condBB->label;
+                emit(jmpBack);
+
+                setInsertBlock(exitBB);
                 return InvalidValue;
             }
             if (call.callee == "__builtin_atomic_load") {

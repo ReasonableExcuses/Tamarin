@@ -1132,8 +1132,13 @@ void Sema::checkFunctionBodies(ast::Program& prog) {
             }
 
             // Member Methods
+            const bool isMonomorphizedRecord = (sd.name.find("__") != std::string::npos);
             for (auto& m : sd.methods) {
                 if (!m.body) continue;
+                size_t diagCheckpoint = 0;
+                if (isMonomorphizedRecord) {
+                    diagCheckpoint = diag_.beginBuffer();
+                }
                 std::string methodMangled = sd.name + "_" + m.name;
                 checker_.setCurrentFunction(methodMangled);
                 checker_.setCurrentRecord(recTy, m.isConst);
@@ -1222,6 +1227,37 @@ void Sema::checkFunctionBodies(ast::Program& prog) {
                 if (!retTy->isVoid() && !returnsOnAllPaths(*m.body)) {
                     diag_.report(m.loc, Severity::Error,
                                  "control reaches end of non-void method '" + m.name + "'");
+                }
+
+                if (isMonomorphizedRecord) {
+                    const auto& diags = diag_.getDiagnostics();
+                    bool hasErr = false;
+                    bool allCopyOnly = true;
+                    std::string firstErr;
+                    for (size_t di = diagCheckpoint; di < diags.size(); ++di) {
+                        if (diags[di].severity == Severity::Error) {
+                            hasErr = true;
+                            const std::string& msg = diags[di].message;
+                            if (firstErr.empty()) firstErr = msg;
+                            if (msg.find("cannot copy") == std::string::npos &&
+                                msg.find("cannot return non-owned resource expression") == std::string::npos &&
+                                msg.find("cannot pass resource-owning") == std::string::npos) {
+                                allCopyOnly = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (hasErr && allCopyOnly && !checker_.wasMethodCalled(sd.name, m.name)) {
+                        // Defer copy-only errors on uncalled monomorphized generic methods
+                        // (e.g., Vec<Vec<T>>::get) until a caller actually invokes the method.
+                        diag_.rollbackBuffer(diagCheckpoint);
+                        m.hasDeferredError = true;
+                        if (auto* mt = const_cast<MethodType*>(recTy->findMethod(m.name))) {
+                            mt->deferredError = firstErr;
+                        }
+                    } else {
+                        diag_.commitBuffer(diagCheckpoint);
+                    }
                 }
 
                 checker_.popScope();

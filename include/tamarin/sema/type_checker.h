@@ -240,6 +240,12 @@ public:
 
     /// Function and Method Effect Summaries
     void registerFunctionSummary(const std::string& name, FunctionBorrowSummary summary);
+    void recordCalledMethod(const std::string& structName, const std::string& methodName) {
+        calledMethods_.insert(structName + "::" + methodName);
+    }
+    [[nodiscard]] bool wasMethodCalled(const std::string& structName, const std::string& methodName) const {
+        return calledMethods_.count(structName + "::" + methodName) > 0;
+    }
     const FunctionBorrowSummary* getFunctionSummary(const std::string& name) const;
     void setCurrentFunction(const std::string& name) { currentFunctionName_ = name; }
     const std::string& currentFunction() const noexcept { return currentFunctionName_; }
@@ -332,6 +338,7 @@ public:
 private:
     std::vector<std::vector<ActiveBorrow>> activeBorrowsStack_;
     std::unordered_set<std::string> parallelLoopWrittenArrays_;
+    std::unordered_set<std::string> calledMethods_;
     std::unordered_set<std::string> parallelLoopReadArrays_;
     std::unordered_map<std::string, std::string> parallelLoopBaseReadOwner_;
     std::unordered_map<std::string, std::string> parallelLoopBaseWriteOwner_;

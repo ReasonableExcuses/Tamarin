@@ -42,7 +42,29 @@ void DiagnosticEngine::report(SourceLocation loc, Severity sev,
     }
 
     diagnostics_.push_back(diag);
-    emit(diag);
+    if (bufferDepth_ == 0) {
+        emit(diag);
+    }
+}
+
+void DiagnosticEngine::commitBuffer(size_t checkpoint) {
+    if (bufferDepth_ > 0) --bufferDepth_;
+    if (bufferDepth_ == 0) {
+        for (size_t i = checkpoint; i < diagnostics_.size(); ++i) {
+            emit(diagnostics_[i]);
+        }
+    }
+}
+
+void DiagnosticEngine::rollbackBuffer(size_t checkpoint) {
+    if (bufferDepth_ > 0) --bufferDepth_;
+    if (checkpoint <= diagnostics_.size()) {
+        for (size_t i = checkpoint; i < diagnostics_.size(); ++i) {
+            if (diagnostics_[i].severity == Severity::Error && errorCount_ > 0) --errorCount_;
+            else if (diagnostics_[i].severity == Severity::Warning && warningCount_ > 0) --warningCount_;
+        }
+        diagnostics_.resize(checkpoint);
+    }
 }
 
 void DiagnosticEngine::report(Severity sev, std::string message) {

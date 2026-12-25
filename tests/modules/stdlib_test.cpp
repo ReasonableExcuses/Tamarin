@@ -2374,3 +2374,65 @@ TAMARIN_TEST(Stdlib, UnsafeAuditEdgeCases) {
     EXPECT_EQ(ret, 0);
     return true;
 }
+
+TAMARIN_TEST(Stdlib, V120VecOfVecMoveAndDrop) {
+    auto tempDir = std::filesystem::temp_directory_path() / "tamarin_test_v120_vecvec";
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+    std::filesystem::create_directories(tempDir, ec);
+
+    const std::string code =
+        "import std.collections.vec as vec;\n"
+        "int early_ret() {\n"
+        "    vec::Vec<vec::Vec<int>> g;\n"
+        "    g.init();\n"
+        "    for (int i = 0; i < 6; ++i) {\n"
+        "        vec::Vec<int> r;\n"
+        "        r.init();\n"
+        "        r.push(i + 1);\n"
+        "        g.push(move(r));\n"
+        "    }\n"
+        "    return g.size();\n"
+        "}\n"
+        "int main() {\n"
+        "    vec::Vec<vec::Vec<int>> grid;\n"
+        "    grid.init();\n"
+        "    for (int i = 0; i < 20; ++i) {\n"
+        "        vec::Vec<int> row;\n"
+        "        row.init();\n"
+        "        row.push(i);\n"
+        "        row.push(i * 10);\n"
+        "        grid.push(move(row));\n"
+        "    }\n"
+        "    grid.get_ref(0).push(999);\n"
+        "    if (grid.get_ref(0).get(2) != 999) return 1;\n"
+        "    vec::Vec<int> repl;\n"
+        "    repl.init();\n"
+        "    repl.push(77);\n"
+        "    grid.set(1, move(repl));\n"
+        "    if (grid.get_ref(1).get(0) != 77) return 2;\n"
+        "    vec::Vec<int> last = grid.pop();\n"
+        "    if (last.get(1) != 190) return 3;\n"
+        "    grid.clear();\n"
+        "    if (grid.size() != 0) return 4;\n"
+        "    if (early_ret() != 6) return 5;\n"
+        "    vec::Vec<vec::Vec<vec::Vec<int>>> cube;\n"
+        "    cube.init();\n"
+        "    vec::Vec<vec::Vec<int>> plane;\n"
+        "    plane.init();\n"
+        "    vec::Vec<int> cell;\n"
+        "    cell.init();\n"
+        "    cell.push(42);\n"
+        "    plane.push(move(cell));\n"
+        "    cube.push(move(plane));\n"
+        "    if (cube.get_ref(0).get_ref(0).get(0) != 42) return 6;\n"
+        "    return 0;\n"
+        "}\n";
+
+    int ret = -1;
+    bool ok = compileAndRunStdlibSnippet(tempDir, "v120_vecvec", code, ret);
+    std::filesystem::remove_all(tempDir, ec);
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(ret, 0);
+    return true;
+}

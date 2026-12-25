@@ -79,10 +79,18 @@ public struct Vec<T> {
         }
     }
 
+    void trap_oob() {
+        int a[1];
+        a[0] = 0;
+        int neg = this.length;
+        if (neg >= 0) { neg = -1; }
+        a[0] = a[neg];
+    }
+
     void push(T val) {
         if (this.length >= this.capacity) {
             if (this.capacity >= 2147483647) {
-                T unused = this.buffer[-1];
+                this.buffer[-1] = move(val);
                 return;
             }
             int newCap = 4;
@@ -96,18 +104,20 @@ public struct Vec<T> {
             this.reserve(newCap);
         }
         // SAFETY: reserve() above ensures this.length < this.capacity.
-        unsafe { __builtin_set_unchecked<T>(this.buffer, this.length, val); }
+        unsafe { __builtin_set_unchecked<T>(this.buffer, this.length, move(val)); }
         this.length = this.length + 1;
     }
 
     unsafe void push_unchecked(T val) {
-        __builtin_set_unchecked<T>(this.buffer, this.length, val);
+        __builtin_set_unchecked<T>(this.buffer, this.length, move(val));
         this.length = this.length + 1;
     }
 
     T pop() {
         if (this.length <= 0) {
-            return this.buffer[-1];
+            this.trap_oob();
+            // SAFETY: unreachable; trap_oob() always aborts before returning.
+            unsafe { return __builtin_get_unchecked<T>(this.buffer, 0); }
         }
         this.length = this.length - 1;
         // SAFETY: prior guard proved old length > 0, so new length is in [0, capacity).
@@ -132,13 +142,31 @@ public struct Vec<T> {
         unsafe { return __builtin_get_unchecked<T>(this.buffer, idx); }
     }
 
+    T& get_ref(int idx) {
+        if (idx < 0 || idx >= this.length) {
+            return this.buffer[-1];
+        }
+        return this.buffer[idx];
+    }
+
+    T& at_ref(int idx) {
+        if (idx < 0 || idx >= this.length) {
+            return this.buffer[-1];
+        }
+        return this.buffer[idx];
+    }
+
     void set(int idx, T val) {
         if (idx < 0 || idx >= this.length) {
-            this.buffer[-1] = val;
+            this.buffer[-1] = move(val);
             return;
         }
-        // SAFETY: guard guarantees 0 <= idx < this.length <= this.capacity.
-        unsafe { __builtin_set_unchecked<T>(this.buffer, idx, val); }
+        // SAFETY: guard guarantees 0 <= idx < this.length <= this.capacity;
+        // drop existing element before move-overwriting to avoid leaking owning T.
+        unsafe {
+            __builtin_drop_at<T>(this.buffer, idx);
+            __builtin_set_unchecked<T>(this.buffer, idx, move(val));
+        }
     }
 
     unsafe T get_unchecked(int idx) {
@@ -177,6 +205,8 @@ public struct Vec<T> {
     }
 
     void clear() {
+        // SAFETY: [0, this.length) are live initialized elements; no-op for trivial T.
+        unsafe { __builtin_drop_slice<T>(this.buffer, this.length); }
         this.length = 0;
     }
 
@@ -187,8 +217,9 @@ public struct Vec<T> {
 
     void release() {
         if (this.capacity > 0) {
-            // SAFETY: capacity > 0 guarantees buffer is a live owned heap allocation.
+            // SAFETY: capacity > 0 guarantees live owned buffer; drop live elements before free.
             unsafe {
+                __builtin_drop_slice<T>(this.buffer, this.length);
                 __builtin_free(this.buffer);
                 this.buffer = __builtin_alloc<T>(0);
             }

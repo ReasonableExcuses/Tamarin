@@ -892,6 +892,7 @@ struct MethodDecl {
   SourceLocation loc;
   bool isAsync = false;
   bool isUnsafe = false;
+  bool hasDeferredError = false;
   std::vector<std::string> typeParams;
   std::vector<std::pair<std::string, std::string>> traitBounds;
 };

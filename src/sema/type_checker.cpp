@@ -6039,6 +6039,38 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
         }
         return tc_.getVoid();
     }
+    if (expr.callee == "__builtin_drop_at" || expr.callee == "__builtin_drop_slice") {
+        if (unsafeScopeDepth_ == 0) {
+            diag_.report(expr.loc, Severity::Error,
+                         "unsafe operation: call to '" + expr.callee +
+                         "' requires an 'unsafe { ... }' block or 'unsafe' function");
+        }
+        if (expr.typeArgs.empty()) {
+            diag_.report(expr.loc, Severity::Error, expr.callee + " requires a type argument");
+            return tc_.getVoid();
+        }
+        if (expr.args.size() != 2) {
+            diag_.report(expr.loc, Severity::Error, expr.callee + " takes exactly 2 arguments (slice, index_or_count)");
+            return tc_.getVoid();
+        }
+        auto elemTy = resolveType(*expr.typeArgs[0]);
+        auto sliceTy = checkExpr(*expr.args[0]);
+        auto iTy = checkExpr(*expr.args[1]);
+        if (!sliceTy || (!sliceTy->isArrayView() && !sliceTy->isArray())) {
+            diag_.report(expr.args[0]->loc, Severity::Error, expr.callee + " first argument must be an array or slice");
+        } else if (elemTy && sliceTy->elementType && *elemTy != *sliceTy->elementType) {
+            diag_.report(expr.loc, Severity::Error,
+                         expr.callee + " type argument '" + elemTy->toString() +
+                         "' does not match element type '" + sliceTy->elementType->toString() + "'");
+        }
+        if (iTy && !iTy->isInteger()) {
+            diag_.report(expr.args[1]->loc, Severity::Error, "index/count must be an integer, got " + iTy->toString());
+        }
+        if (parallelLoopScopeDepth_ > 0) {
+            diag_.report(expr.loc, Severity::Error, "data-race safety violation: " + expr.callee + " is disallowed inside parallel loop");
+        }
+        return tc_.getVoid();
+    }
     auto isAtomicTarget = [](const ast::Expr& e, const Type* ty) {
         if (!ty) return false;
         if (ty->isReference() || ty->isPointer()) return true;
@@ -7360,6 +7392,12 @@ const Type* TypeChecker::checkMethodCall(MethodCallExpr& expr) {
                      expr.methodName + "'");
         return tc_.getI32();
     }
+    if (!m->deferredError.empty()) {
+        diag_.report(expr.loc, Severity::Error,
+                     "cannot call '" + baseTy->structName + "." + expr.methodName +
+                     "': " + m->deferredError);
+    }
+    recordCalledMethod(baseTy->structName, expr.methodName);
 
     // Access control
     if (!canAccessMember(m->definingClass, m->access)) {
