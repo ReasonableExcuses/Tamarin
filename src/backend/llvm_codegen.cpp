@@ -4714,18 +4714,21 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
             os << "  call void @__tamarin_alloc_error()\n";
             os << "  unreachable\n";
             os << "alloc_ok_" << opId << ":\n";
+            os << "  %cnt_pos_" << opId << " = icmp ugt i64 %cnt64_alloc_" << opId << ", 0\n";
+            os << "  br i1 %cnt_pos_" << opId << ", label %alloc_nonzero_" << opId << ", label %alloc_done_" << opId << "\n";
+            os << "alloc_nonzero_" << opId << ":\n";
             os << "  %bytes_alloc_" << opId << " = mul i64 %cnt64_alloc_" << opId << ", " << elemSize << "\n";
             os << "  %ptr_alloc_" << opId << " = call ptr @malloc(i64 %bytes_alloc_" << opId << ")\n";
             os << "  %null_chk_" << opId << " = icmp eq ptr %ptr_alloc_" << opId << ", null\n";
-            os << "  %cnt_pos_" << opId << " = icmp ugt i64 %cnt64_alloc_" << opId << ", 0\n";
-            os << "  %null_failed_" << opId << " = and i1 %null_chk_" << opId << ", %cnt_pos_" << opId << "\n";
-            os << "  br i1 %null_failed_" << opId << ", label %alloc_null_" << opId << ", label %alloc_done_" << opId << "\n";
+            os << "  br i1 %null_chk_" << opId << ", label %alloc_null_" << opId << ", label %alloc_done_" << opId << "\n";
             os << "alloc_null_" << opId << ":\n";
             os << "  call void @__tamarin_alloc_error()\n";
             os << "  unreachable\n";
             os << "alloc_done_" << opId << ":\n";
             currentBlockEndLabel_ = "alloc_done_" + std::to_string(opId);
-            os << "  %v0_alloc_" << opId << " = insertvalue { ptr, i64 } undef, ptr %ptr_alloc_" << opId << ", 0\n";
+            os << "  %res_ptr_" << opId << " = phi ptr [ %ptr_alloc_" << opId << ", %alloc_nonzero_" << opId
+               << " ], [ null, %alloc_ok_" << opId << " ]\n";
+            os << "  %v0_alloc_" << opId << " = insertvalue { ptr, i64 } undef, ptr %res_ptr_" << opId << ", 0\n";
             os << "  %v" << inst.result << " = insertvalue { ptr, i64 } %v0_alloc_" << opId << ", i64 %cnt64_alloc_" << opId << ", 1\n";
             break;
         }
