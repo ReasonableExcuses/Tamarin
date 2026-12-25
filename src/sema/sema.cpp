@@ -1037,9 +1037,7 @@ void Sema::checkFunctionBodies(ast::Program& prog) {
 
             if (fn.body) {
                 if (fn.isUnsafe) checker_.enterUnsafeScope();
-                for (auto& stmt : fn.body->stmts) {
-                    checker_.checkStmt(*stmt, retTy);
-                }
+                checker_.checkBlockStatements(fn.body->stmts, retTy);
                 if (fn.isUnsafe) checker_.exitUnsafeScope();
 
                 FunctionBorrowSummary summary;
@@ -1257,9 +1255,7 @@ void Sema::checkFunctionBodies(ast::Program& prog) {
                 }
 
                 if (m.isUnsafe) checker_.enterUnsafeScope();
-                for (auto& s : m.body->stmts) {
-                    checker_.checkStmt(*s, retTy);
-                }
+                checker_.checkBlockStatements(m.body->stmts, retTy);
                 if (m.isUnsafe) checker_.exitUnsafeScope();
 
                 FunctionBorrowSummary mSummary;

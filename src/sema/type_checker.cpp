@@ -8831,6 +8831,285 @@ void TypeChecker::checkMatchStmt(ast::MatchStmt& stmt, const Type* currentFuncRe
 
 // Statement checking.
 
+// Computes per-variable last-use statement index within a single block and marks
+// variables that must remain pinned until lexical scope exit (defer, lambda capture,
+// address-taken, direct borrow-value alias/copy, or return-escaped borrows).
+static void computeNllBlockLiveness(const std::vector<ast::StmtPtr>& stmts,
+                                    std::unordered_map<std::string, size_t>& lastUse,
+                                    std::unordered_set<std::string>& pinned) {
+    struct Scanner {
+        std::unordered_map<std::string, size_t>& lastUse;
+        std::unordered_set<std::string>& pinned;
+        size_t curIdx = 0;
+
+        void recordUse(const std::string& name, bool pin) {
+            if (name.empty()) return;
+            auto it = lastUse.find(name);
+            if (it == lastUse.end() || curIdx > it->second) {
+                lastUse[name] = curIdx;
+            }
+            if (pin) pinned.insert(name);
+        }
+
+        void visitExpr(const ast::Expr* expr, bool inPinnedCtx, bool pinDirectIdent = false) {
+            if (!expr) return;
+            switch (expr->kind) {
+                case ExprKind::Identifier:
+                    recordUse(static_cast<const IdentifierExpr*>(expr)->name, inPinnedCtx || pinDirectIdent);
+                    break;
+                case ExprKind::Binary: {
+                    auto& b = static_cast<const BinaryExpr&>(*expr);
+                    visitExpr(b.lhs.get(), inPinnedCtx);
+                    visitExpr(b.rhs.get(), inPinnedCtx);
+                    break;
+                }
+                case ExprKind::Unary: {
+                    auto& u = static_cast<const UnaryExpr&>(*expr);
+                    bool pinOp = (u.op == UnaryOp::AddrOf);
+                    visitExpr(u.operand.get(), inPinnedCtx, pinOp);
+                    break;
+                }
+                case ExprKind::Assign: {
+                    auto& a = static_cast<const AssignExpr&>(*expr);
+                    visitExpr(a.target.get(), inPinnedCtx);
+                    // Pin a borrow identifier copied directly into another slot (e.g., q = p).
+                    visitExpr(a.value.get(), inPinnedCtx, /*pinDirectIdent=*/true);
+                    break;
+                }
+                case ExprKind::Call: {
+                    auto& c = static_cast<const CallExpr&>(*expr);
+                    for (const auto& arg : c.args) {
+                        // Direct identifier arg could alias/escape; deref (*p) or index (s[i]) only reads.
+                        visitExpr(arg.get(), inPinnedCtx, /*pinDirectIdent=*/true);
+                    }
+                    break;
+                }
+                case ExprKind::MethodCall: {
+                    auto& mc = static_cast<const MethodCallExpr&>(*expr);
+                    visitExpr(mc.object.get(), inPinnedCtx);
+                    for (const auto& arg : mc.args) {
+                        visitExpr(arg.get(), inPinnedCtx, /*pinDirectIdent=*/true);
+                    }
+                    break;
+                }
+                case ExprKind::Index: {
+                    auto& idx = static_cast<const IndexExpr&>(*expr);
+                    visitExpr(idx.array.get(), inPinnedCtx);
+                    visitExpr(idx.index.get(), inPinnedCtx);
+                    break;
+                }
+                case ExprKind::Field:
+                    visitExpr(static_cast<const FieldExpr*>(expr)->object.get(), inPinnedCtx);
+                    break;
+                case ExprKind::Cast:
+                    visitExpr(static_cast<const CastExpr*>(expr)->operand.get(), inPinnedCtx);
+                    break;
+                case ExprKind::ArrayInit: {
+                    for (const auto& el : static_cast<const ArrayInitExpr*>(expr)->elements) {
+                        visitExpr(el.get(), inPinnedCtx, /*pinDirectIdent=*/true);
+                    }
+                    break;
+                }
+                case ExprKind::CompoundInit: {
+                    for (const auto& f : static_cast<const CompoundInitExpr*>(expr)->fields) {
+                        visitExpr(f.value.get(), inPinnedCtx, /*pinDirectIdent=*/true);
+                    }
+                    break;
+                }
+                case ExprKind::Construct: {
+                    for (const auto& arg : static_cast<const ConstructExpr*>(expr)->args) {
+                        visitExpr(arg.get(), inPinnedCtx, /*pinDirectIdent=*/true);
+                    }
+                    break;
+                }
+                case ExprKind::Ternary: {
+                    auto& t = static_cast<const TernaryExpr&>(*expr);
+                    visitExpr(t.condition.get(), inPinnedCtx);
+                    visitExpr(t.thenExpr.get(), inPinnedCtx);
+                    visitExpr(t.elseExpr.get(), inPinnedCtx);
+                    break;
+                }
+                case ExprKind::Tuple: {
+                    for (const auto& el : static_cast<const TupleExpr*>(expr)->elements) {
+                        visitExpr(el.get(), inPinnedCtx, /*pinDirectIdent=*/true);
+                    }
+                    break;
+                }
+                case ExprKind::TupleIndex:
+                    visitExpr(static_cast<const TupleIndexExpr*>(expr)->tuple.get(), inPinnedCtx);
+                    break;
+                case ExprKind::Range: {
+                    auto& r = static_cast<const RangeExpr&>(*expr);
+                    visitExpr(r.start.get(), inPinnedCtx);
+                    visitExpr(r.end.get(), inPinnedCtx);
+                    break;
+                }
+                case ExprKind::Await:
+                    visitExpr(static_cast<const AwaitExpr*>(expr)->operand.get(), /*inPinnedCtx=*/true);
+                    break;
+                case ExprKind::Try:
+                    visitExpr(static_cast<const TryExpr*>(expr)->operand.get(), inPinnedCtx, /*pinDirectIdent=*/true);
+                    break;
+                case ExprKind::Lambda: {
+                    auto& l = static_cast<const LambdaExpr&>(*expr);
+                    if (l.exprBody) visitExpr(l.exprBody.get(), /*inPinnedCtx=*/true);
+                    if (l.blockBody) visitStmt(l.blockBody.get(), /*inPinnedCtx=*/true);
+                    break;
+                }
+                case ExprKind::Match: {
+                    auto& m = static_cast<const MatchExpr&>(*expr);
+                    visitExpr(m.expr.get(), inPinnedCtx);
+                    for (const auto& c : m.cases) {
+                        if (c.guard) visitExpr(c.guard.get(), inPinnedCtx);
+                        if (c.body) visitStmt(c.body.get(), inPinnedCtx);
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+
+        void visitStmt(const ast::Stmt* stmt, bool inPinnedCtx) {
+            if (!stmt) return;
+            switch (stmt->kind) {
+                case StmtKind::Block:
+                    for (const auto& s : static_cast<const BlockStmt*>(stmt)->stmts) {
+                        visitStmt(s.get(), inPinnedCtx);
+                    }
+                    break;
+                case StmtKind::VarDecl: {
+                    auto& v = static_cast<const VarDeclStmt&>(*stmt);
+                    if (v.initializer) visitExpr(v.initializer.get(), inPinnedCtx, /*pinDirectIdent=*/true);
+                    break;
+                }
+                case StmtKind::DestructureVarDecl: {
+                    auto& d = static_cast<const DestructureVarDeclStmt&>(*stmt);
+                    if (d.initializer) visitExpr(d.initializer.get(), inPinnedCtx, /*pinDirectIdent=*/true);
+                    break;
+                }
+                case StmtKind::Expr:
+                    visitExpr(static_cast<const ExprStmt*>(stmt)->expr.get(), inPinnedCtx);
+                    break;
+                case StmtKind::If: {
+                    auto& ifs = static_cast<const IfStmt&>(*stmt);
+                    visitExpr(ifs.condition.get(), inPinnedCtx);
+                    visitStmt(ifs.thenBlock.get(), inPinnedCtx);
+                    visitStmt(ifs.elseBlock.get(), inPinnedCtx);
+                    break;
+                }
+                case StmtKind::While: {
+                    auto& w = static_cast<const WhileStmt&>(*stmt);
+                    visitExpr(w.condition.get(), inPinnedCtx);
+                    visitStmt(w.body.get(), inPinnedCtx);
+                    break;
+                }
+                case StmtKind::For: {
+                    auto& f = static_cast<const ForStmt&>(*stmt);
+                    visitStmt(f.init.get(), inPinnedCtx);
+                    visitExpr(f.condition.get(), inPinnedCtx);
+                    visitExpr(f.increment.get(), inPinnedCtx);
+                    visitStmt(f.body.get(), inPinnedCtx);
+                    break;
+                }
+                case StmtKind::ParallelFor: {
+                    auto& pf = static_cast<const ParallelForStmt&>(*stmt);
+                    visitStmt(pf.init.get(), inPinnedCtx);
+                    visitExpr(pf.condition.get(), inPinnedCtx);
+                    visitExpr(pf.increment.get(), inPinnedCtx);
+                    visitStmt(pf.body.get(), /*inPinnedCtx=*/true);
+                    break;
+                }
+                case StmtKind::Return: {
+                    auto& r = static_cast<const ReturnStmt&>(*stmt);
+                    visitExpr(r.value.get(), inPinnedCtx, /*pinDirectIdent=*/true);
+                    break;
+                }
+                case StmtKind::Defer: {
+                    auto& d = static_cast<const DeferStmt&>(*stmt);
+                    visitStmt(d.body.get(), /*inPinnedCtx=*/true);
+                    break;
+                }
+                case StmtKind::Switch: {
+                    auto& sw = static_cast<const SwitchStmt&>(*stmt);
+                    visitExpr(sw.condition.get(), inPinnedCtx);
+                    for (const auto& c : sw.cases) {
+                        for (const auto& st : c.body) visitStmt(st.get(), inPinnedCtx);
+                    }
+                    break;
+                }
+                case StmtKind::Match: {
+                    auto& ms = static_cast<const MatchStmt&>(*stmt);
+                    visitExpr(ms.expr.get(), inPinnedCtx);
+                    for (const auto& c : ms.cases) {
+                        if (c.guard) visitExpr(c.guard.get(), inPinnedCtx);
+                        visitStmt(c.body.get(), inPinnedCtx);
+                    }
+                    break;
+                }
+                case StmtKind::Region:
+                    visitStmt(static_cast<const RegionStmt*>(stmt)->body.get(), /*inPinnedCtx=*/true);
+                    break;
+                case StmtKind::Spawn:
+                    visitStmt(static_cast<const SpawnStmt*>(stmt)->body.get(), /*inPinnedCtx=*/true);
+                    break;
+                case StmtKind::TaskScope:
+                    visitStmt(static_cast<const TaskScopeStmt*>(stmt)->body.get(), /*inPinnedCtx=*/true);
+                    break;
+                case StmtKind::Select: {
+                    auto& sel = static_cast<const SelectStmt&>(*stmt);
+                    for (const auto& c : sel.cases) {
+                        visitExpr(c.condition.get(), /*inPinnedCtx=*/true);
+                        for (const auto& st : c.body) visitStmt(st.get(), /*inPinnedCtx=*/true);
+                    }
+                    for (const auto& st : sel.defaultBody) visitStmt(st.get(), /*inPinnedCtx=*/true);
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+    };
+
+    Scanner scanner{lastUse, pinned, 0};
+    for (size_t i = 0; i < stmts.size(); ++i) {
+        scanner.curIdx = i;
+        scanner.visitStmt(stmts[i].get(), /*inPinnedCtx=*/false);
+    }
+}
+
+void TypeChecker::checkBlockStatements(std::vector<ast::StmtPtr>& stmts, const Type* currentFuncReturnType) {
+    std::unordered_map<std::string, size_t> lastUse;
+    std::unordered_set<std::string> pinned;
+    computeNllBlockLiveness(stmts, lastUse, pinned);
+
+    for (size_t i = 0; i < stmts.size(); ++i) {
+        // Expire non-lexical borrows declared in THIS block frame whose last use
+        // strictly precedes statement `i`. Outer-frame borrows (including loop-carried
+        // borrows) are never expired here, preserving loop and nested-block soundness.
+        if (!activeBorrowsStack_.empty()) {
+            auto& curFrame = activeBorrowsStack_.back();
+            curFrame.erase(std::remove_if(curFrame.begin(), curFrame.end(),
+                [&](const ActiveBorrow& b) {
+                    if (b.borrower.empty()) return false;
+                    if (pinned.count(b.borrower)) return false;
+                    auto sym = syms_.lookup(b.borrower);
+                    if (!sym || !sym->type) return false;
+                    // Only expire pure pointer/ref/slice locals; owning structs (e.g. JsonDocument)
+                    // and closures remain live until release() or lexical scope exit.
+                    if (!sym->type->isPointer() && !sym->type->isRef() && !sym->type->isArrayView()) {
+                        return false;
+                    }
+                    // Only expire borrows that were actually used and whose last use precedes `i`;
+                    // completely unused borrows stay lexically live so accidental alias declarations still diagnose.
+                    auto it = lastUse.find(b.borrower);
+                    return (it != lastUse.end()) && (it->second < i);
+                }), curFrame.end());
+        }
+        checkStmt(*stmts[i], currentFuncReturnType);
+    }
+}
+
 void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) {
     if (++stmtDepth_ > MAX_STMT_DEPTH) {
         diag_.report(stmt.loc, Severity::Error,
@@ -8851,7 +9130,7 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
             pushScope();
             syms_.pushScope();
             if (b.isUnsafe) enterUnsafeScope();
-            for (auto& s : b.stmts) checkStmt(*s, currentFuncReturnType);
+            checkBlockStatements(b.stmts, currentFuncReturnType);
             if (b.isUnsafe) exitUnsafeScope();
             syms_.popScope();
             popScope();

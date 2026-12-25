@@ -4486,6 +4486,86 @@ TAMARIN_TEST(Sema, V120StoredParamBorrowProvenance) {
     return true;
 }
 
+TAMARIN_TEST(Sema, V120LoopAwareNll) {
+    // Textbook NLL: borrow ends after last use `*p`, allowing subsequent mutation of `x`.
+    EXPECT_TRUE(expectSemaPasses(
+        "int main() {\n"
+        "    int x = 1;\n"
+        "    int* p = &x;\n"
+        "    int y = *p;\n"
+        "    x = 2;\n"
+        "    return x + y;\n"
+        "}\n"));
+    // Borrow declared & finished inside one loop iteration allows mutation after last use.
+    EXPECT_TRUE(expectSemaPasses(
+        "int main() {\n"
+        "    int x = 1;\n"
+        "    for (int i = 0; i < 4; ++i) {\n"
+        "        int* p = &x;\n"
+        "        int y = *p;\n"
+        "        x = x + y;\n"
+        "    }\n"
+        "    return x;\n"
+        "}\n"));
+    // Loop-carried borrow: mutation inside loop before read on next iteration must be rejected.
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    int x = 1;\n"
+        "    int* p = &x;\n"
+        "    int acc = 0;\n"
+        "    for (int i = 0; i < 4; ++i) {\n"
+        "        x = 2;\n"
+        "        acc = acc + *p;\n"
+        "    }\n"
+        "    return acc;\n"
+        "}\n",
+        "cannot mutate"));
+    // Even if read comes textually before mutation inside a loop, outer borrow stays live.
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    int x = 1;\n"
+        "    int* p = &x;\n"
+        "    int acc = 0;\n"
+        "    for (int i = 0; i < 4; ++i) {\n"
+        "        acc = acc + *p;\n"
+        "        x = 2;\n"
+        "    }\n"
+        "    return acc;\n"
+        "}\n",
+        "cannot mutate"));
+    // Re-mutating `x` before `return *p;` must be rejected.
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    int x = 1;\n"
+        "    int* p = &x;\n"
+        "    x = 2;\n"
+        "    return *p;\n"
+        "}\n",
+        "cannot mutate"));
+    // Re-mutating `x` before a `defer` reading `*p` must be rejected.
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    int x = 1;\n"
+        "    int sink = 0;\n"
+        "    int* p = &x;\n"
+        "    defer { sink = *p; };\n"
+        "    x = 2;\n"
+        "    return sink;\n"
+        "}\n",
+        "cannot mutate"));
+    // Alias copy `int* q = p;` must keep `x` borrowed while `q` is live.
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    int x = 1;\n"
+        "    int* p = &x;\n"
+        "    int* q = p;\n"
+        "    x = 2;\n"
+        "    return *q;\n"
+        "}\n",
+        "cannot mutate"));
+    return true;
+}
+
 
 
 

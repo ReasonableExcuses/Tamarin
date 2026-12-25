@@ -54,6 +54,8 @@ public:
 
     /// Check a statement.
     void checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType);
+    /// Check a sequence of statements in the current block scope with loop-aware NLL borrow expiry.
+    void checkBlockStatements(std::vector<ast::StmtPtr>& stmts, const Type* currentFuncReturnType);
 
     /// Get the resolved type for an expression node.
     [[nodiscard]] const Type* getExprType(const ast::Expr* expr) const;

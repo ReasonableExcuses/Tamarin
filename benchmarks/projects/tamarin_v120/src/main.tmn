@@ -1,5 +1,7 @@
-// tamarin_v120 - Messy non-particle ergonomics app (Phase A working subset).
-// Exercises HashMap, Vec, JsonDocument, tagged error enum/match, and --strict-ffi.
+// tamarin_v120 - Messy non-particle ergonomics app exercising v1.2.0 features:
+// Vec<Vec<T>> (move-only push, get_ref, realloc, drop), swap(int&, int&) on
+// disjoint locals/fields/const indices, struct-field .init(), NLL, HashMap,
+// JsonDocument with tracked source lifetime, nested error enums, and --strict-ffi.
 import std.collections.vec as vec;
 import std.collections.hash_map as hm;
 import std.json as json;
@@ -14,6 +16,18 @@ enum ParseErr {
 enum ParseOutcome {
     Ok(int),
     Err(ParseErr)
+}
+
+struct Bucket {
+    vec::Vec<int> items;
+    int left;
+    int right;
+}
+
+void swap_int(int& a, int& b) {
+    int tmp = a;
+    a = b;
+    b = tmp;
 }
 
 ParseOutcome parse_score(json::JsonDocument& doc, const char src[]) {
@@ -32,11 +46,36 @@ int main() {
     hm::HashMap<int, int> totals;
     totals.init();
 
-    vec::Vec<int> ids;
-    ids.init();
-    ids.push(101);
-    ids.push(102);
-    ids.push(101);
+    // Struct-field .init() on uninitialized RAII member
+    Bucket b;
+    b.items.init();
+    b.left = 101;
+    b.right = 102;
+    swap_int(b.left, b.right); // 102, 101
+    b.items.push(b.left);
+    b.items.push(b.right);
+    b.items.push(101);
+
+    // Disjoint const-index array swap
+    int pair[2] = { 10, 20 };
+    swap_int(pair[0], pair[1]); // 20, 10
+
+    // Textbook NLL: borrow ends after last use `*p`, allowing mutation of `bonus`
+    int bonus = pair[0]; // 20
+    int* p = &bonus;
+    int seen = *p;
+    bonus = seen - 20; // 0
+
+    // Vec<Vec<int>> with move-only push across growth + get_ref mutation
+    vec::Vec<vec::Vec<int>> grid;
+    grid.init();
+    for (int i = 0; i < 6; ++i) {
+        vec::Vec<int> row;
+        row.init();
+        row.push(i + 1);
+        grid.push(move(row));
+    }
+    grid.get_ref(0).push(bonus + pair[1]); // 10
 
     str::String payload;
     payload.init();
@@ -50,14 +89,17 @@ int main() {
         ParseOutcome::Ok(v) => { score = v; }
         ParseOutcome::Err(e) => {
             match (e) {
-                ParseErr::BadJson => { return 2; }
-                ParseErr::MissingField => { return 3; }
+                ParseErr::BadJson => { doc.release(); payload.release(); return 2; }
+                ParseErr::MissingField => { doc.release(); payload.release(); return 3; }
             }
         }
     }
+    // Release borrowing JsonDocument before releasing payload buffer.
+    doc.release();
+    payload.release();
 
-    for (int i = 0; i < ids.size(); ++i) {
-        int id = ids.get(i);
+    for (int i = 0; i < b.items.size(); ++i) {
+        int id = b.items.get(i);
         int cur = 0;
         if (totals.contains(id)) {
             cur = totals.get(id);
@@ -65,8 +107,8 @@ int main() {
         totals.insert(id, cur + score);
     }
 
-    int sum = totals.get(101) + totals.get(102);
+    int sum = totals.get(101) + totals.get(102) + grid.get_ref(0).get(1); // 126 + 10 = 136
     io::print("tamarin_v120: sum=");
     io::printlnInt(sum);
-    return sum == 126 ? 0 : 1;
+    return sum == 136 ? 0 : 1;
 }

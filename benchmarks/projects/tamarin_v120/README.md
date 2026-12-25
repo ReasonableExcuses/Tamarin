@@ -1,12 +1,13 @@
-# tamarin_v120
+# `tamarin_v120`
 
-Non-particle ergonomics test app for the `v1.2.0` roadmap.
+A small, messy non-particle ergonomics app exercising Tamarin `v1.2.0` features under `--strict-ffi` with zero `unsafe`:
 
-- **`src/main.tmn`** (passes `tamarin check --strict-ffi` and runs today): exercises `HashMap<int, int>`, `Vec<int>`, `std.json::JsonDocument`, `std.string::String`, nested tagged error enums + exhaustive `match`.
-- **Phase B targets (not yet compiling — tracked in design note before editing `type_checker.cpp`):**
-  - `Vec<Vec<T>>` (move-only generic elements inside `Vec::push`)
-  - `swap(int&, int&)` (alias assumptions for distinct `&` params)
-  - Disjoint array element mutable borrows (`&arr[0]`, `&arr[1]`)
-  - `struct Holder { Vec<int> v; }; h.v.init();`
-  - Full CFG Non-Lexical Lifetimes (`FP5_nll`)
-  - `V1` (`return v.as_slice()` of local `Vec`), `V2` (mutating helper `grow(v)` while slice is live), and `JsonDocument` source-lifetime tracking
+- `Vec<Vec<int>>` with move-only `push(move(row))`, growth across reallocations, `get_ref()`, and recursive drop
+- `swap_int(int&, int&)` across distinct struct fields (`b.left`, `b.right`) and disjoint constant array indices (`pair[0]`, `pair[1]`)
+- Scoped struct-field `.init()` (`b.items.init()`) with automatic member destruction
+- Loop-aware NLL (mutating `bonus` after last use of `*p`)
+- `HashMap<int, int>` aggregation
+- `JsonDocument` with source-lifetime provenance (`doc.release()` before `payload.release()`)
+- Nested tagged error enums (`ParseOutcome` / `ParseErr`) with exhaustive `match`
+
+Expected output: `tamarin_v120: sum=136` (exit code `0`).
