@@ -7789,6 +7789,88 @@ TAMARIN_TEST(CodeGen, NullPointerStoreAndLoadTraps) {
     return true;
 }
 
+TAMARIN_TEST(CodeGen, V121SaturatingFloatToIntCasts) {
+    SourceManager sm;
+    std::ostringstream errs;
+    DiagnosticEngine diag(sm, errs);
+    sema::TypeContext ctx;
+    ir::IRModule mod("sat_casts");
+
+    auto* fn = mod.createFunction("f64_to_i32", ctx.getI32());
+    fn->params.push_back({"x", ctx.getF64(), 0});
+    auto* entry = fn->createBlock("entry");
+    ir::Instruction c; c.opcode = ir::Opcode::Cast; c.result = 1; c.op1 = 0; c.type = ctx.getI32();
+    ir::Instruction r; r.opcode = ir::Opcode::Return; r.op1 = 1; r.type = ctx.getI32();
+    entry->instructions = {c, r};
+
+    auto* fn2 = mod.createFunction("f32_to_u64", ctx.getU64());
+    fn2->params.push_back({"y", ctx.getF32(), 0});
+    auto* entry2 = fn2->createBlock("entry");
+    ir::Instruction c2; c2.opcode = ir::Opcode::Cast; c2.result = 1; c2.op1 = 0; c2.type = ctx.getU64();
+    ir::Instruction r2; r2.opcode = ir::Opcode::Return; r2.op1 = 1; r2.type = ctx.getU64();
+    entry2->instructions = {c2, r2};
+
+    backend::LLVMCodeGen cg(mod, diag);
+    std::ostringstream oss;
+    EXPECT_TRUE(cg.emitLLVMIR(oss));
+    std::string irText = oss.str();
+
+    EXPECT_TRUE(irText.find("call i32 @llvm.fptosi.sat.i32.f64(double") != std::string::npos);
+    EXPECT_TRUE(irText.find("call i64 @llvm.fptoui.sat.i64.f32(float") != std::string::npos);
+    EXPECT_TRUE(irText.find(" = fptosi ") == std::string::npos);
+    EXPECT_TRUE(irText.find(" = fptoui ") == std::string::npos);
+    EXPECT_TRUE(backend::LLVMVerifier::instance().verifyIR(irText).ok);
+    return true;
+}
+
+TAMARIN_TEST(CodeGen, V121NullGepTraps) {
+    SourceManager sm;
+    std::ostringstream errs;
+    DiagnosticEngine diag(sm, errs);
+    sema::TypeContext ctx;
+    ir::IRModule mod("null_gep_traps");
+
+    auto* pairTy = ctx.getStruct("Pair", {
+        {"a", ctx.getI32(), 0, 4, 4},
+        {"b", ctx.getI32(), 4, 4, 4}
+    }, 0);
+    mod.recordTypes.push_back(pairTy);
+    auto* ptrTy = ctx.getReference(pairTy, false, /*isPointer=*/true);
+
+    auto* fn = mod.createFunction("read_field", ctx.getI32());
+    fn->params.push_back(ir::IRParam{"p", ptrTy, 0});
+    auto* entry = fn->createBlock("entry");
+    ir::Instruction gep; gep.opcode = ir::Opcode::GetFieldPtr; gep.result = 1; gep.op1 = 0; gep.intImm = 1; gep.strImm = "Pair"; gep.type = ctx.getReference(ctx.getI32(), false, /*isPointer=*/true);
+    ir::Instruction ld; ld.opcode = ir::Opcode::Load; ld.result = 2; ld.op1 = 1; ld.type = ctx.getI32();
+    ir::Instruction ret; ret.opcode = ir::Opcode::Return; ret.op1 = 2; ret.type = ctx.getI32();
+    entry->instructions = {gep, ld, ret};
+
+    auto* iptrTy = ctx.getReference(ctx.getI32(), false, /*isPointer=*/true);
+    auto* fn2 = mod.createFunction("read_elem", ctx.getI32());
+    fn2->params.push_back({"q", iptrTy, 0});
+    auto* entry2 = fn2->createBlock("entry");
+    ir::Instruction c1; c1.opcode = ir::Opcode::IConst; c1.result = 1; c1.intImm = 1; c1.type = ctx.getI64();
+    ir::Instruction agep; agep.opcode = ir::Opcode::GetArrayElemPtr; agep.result = 2; agep.op1 = 0; agep.op2 = 1; agep.type = iptrTy;
+    ir::Instruction ld2; ld2.opcode = ir::Opcode::Load; ld2.result = 3; ld2.op1 = 2; ld2.type = ctx.getI32();
+    ir::Instruction ret2; ret2.opcode = ir::Opcode::Return; ret2.op1 = 3; ret2.type = ctx.getI32();
+    entry2->instructions = {c1, agep, ld2, ret2};
+
+    backend::LLVMCodeGen cg(mod, diag);
+    std::ostringstream oss;
+    EXPECT_TRUE(cg.emitLLVMIR(oss));
+    std::string irText = oss.str();
+
+    EXPECT_TRUE(irText.find("%null_gfp_") != std::string::npos);
+    EXPECT_TRUE(irText.find("%null_agep_") != std::string::npos);
+    EXPECT_TRUE(irText.find("%null_deref_") != std::string::npos);
+    auto vr = backend::LLVMVerifier::instance().verifyIR(irText);
+    if (!vr.ok) {
+        std::cerr << "V121NullGepTraps verifyIR error: " << vr.errorMessage << "\n" << irText << "\n";
+    }
+    EXPECT_TRUE(vr.ok);
+    return true;
+}
+
 
 
 

@@ -68,6 +68,7 @@ int main() {
 - **Slices / views:** `T[]` and `const T[]` fat pointers exposing `.len` / `.length` and `.ptr`.
 - **Safe references:** `T&` (mutable exclusive borrow) and `const T&` (shared immutable borrow).
 - **Raw pointers (FFI):** `*T` and `*const T`. Passing safe stack buffers to strictly verified non-escaping libc/runtime shims (`snprintf`, `memcpy`, `memcmp`, `tamarin_fs_*`, `tamarin_tcp_*`, etc.) is permitted without `unsafe`.
+- **Float-to-integer casts:** Converting `f32`/`f64` to signed or unsigned integers (`i8`/`i16`/`i32`/`i64`/`u8`/`u16`/`u32`/`u64`) uses saturating LLVM intrinsics (`@llvm.fptosi.sat` / `@llvm.fptoui.sat`): `NaN` evaluates to `0`, and out-of-range values clamp to the target type's minimum or maximum value (no UB).
 
 ### 2.4 Compile-Time `sizeof`
 `sizeof(Type)` and `sizeof(expr)` evaluate at compile time to `u64` matching target ABI layout and `@c_layout` padding. They are valid inside constant expressions such as array dimensions:

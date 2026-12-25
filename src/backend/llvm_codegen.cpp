@@ -684,6 +684,13 @@ void LLVMCodeGen::emitRuntimeHelpers(std::ostream& os) {
     os << "declare double @llvm.sqrt.f64(double)\n";
     os << "declare float @llvm.fmuladd.f32(float, float, float)\n";
     os << "declare double @llvm.fmuladd.f64(double, double, double)\n";
+    for (const char* iTy : {"i8", "i16", "i32", "i64"}) {
+        for (const char* fTy : {"float", "double"}) {
+            const char* fTag = (fTy[0] == 'f') ? "f32" : "f64";
+            os << "declare " << iTy << " @llvm.fptosi.sat." << iTy << "." << fTag << "(" << fTy << ")\n";
+            os << "declare " << iTy << " @llvm.fptoui.sat." << iTy << "." << fTag << "(" << fTy << ")\n";
+        }
+    }
     if (getClangMajorVersion() >= 22) {
         os << "declare void @llvm.lifetime.start.p0(ptr nocapture)\n";
         os << "declare void @llvm.lifetime.end.p0(ptr nocapture)\n";
@@ -3522,24 +3529,52 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
         }
 
         case ir::Opcode::Load: {
-            bool knownNonNull = false;
-            if (currentFn_) {
-                for (const auto& b : currentFn_->blocks) {
-                    for (const auto& bi : b->instructions) {
-                        if (bi.result == inst.op1) {
-                            if (bi.opcode == ir::Opcode::Alloca ||
-                                bi.opcode == ir::Opcode::GetFieldPtr ||
-                                bi.opcode == ir::Opcode::GetArrayElemPtr ||
-                                bi.opcode == ir::Opcode::SoAGetFieldPtr ||
-                                bi.opcode == ir::Opcode::GetVTablePtr) {
-                                knownNonNull = true;
-                            }
-                            break;
+            auto isProvenNonNull = [&](ir::ValueId startVal) {
+                std::unordered_set<ir::ValueId> visited;
+                ir::ValueId cur = startVal;
+                for (int depth = 0; depth < 16; ++depth) {
+                    if (cur == ir::InvalidValue || !visited.insert(cur).second) return false;
+                    if (!currentFn_) return false;
+                    // Reference parameters (T&) are non-null by language contract; raw pointers (T*) are nullable.
+                    for (const auto& p : currentFn_->params) {
+                        if (p.valueId == cur) {
+                            return p.type && p.type->isRef();
                         }
                     }
-                    if (knownNonNull) break;
+                    bool foundDef = false;
+                    for (const auto& b : currentFn_->blocks) {
+                        for (const auto& bi : b->instructions) {
+                            if (bi.result == cur) {
+                                foundDef = true;
+                                if (bi.opcode == ir::Opcode::Alloca ||
+                                    bi.opcode == ir::Opcode::GlobalPtr ||
+                                    bi.opcode == ir::Opcode::ArrayAlloc ||
+                                    bi.opcode == ir::Opcode::SoAArrayAlloc ||
+                                    bi.opcode == ir::Opcode::SoAGetFieldPtr ||
+                                    bi.opcode == ir::Opcode::RegionAlloc) {
+                                    return true;
+                                }
+                                if (bi.opcode == ir::Opcode::GetFieldPtr ||
+                                    bi.opcode == ir::Opcode::GetArrayElemPtr ||
+                                    bi.opcode == ir::Opcode::VariantPayloadPtr ||
+                                    bi.opcode == ir::Opcode::GetVTablePtr) {
+                                    if (bi.opcode == ir::Opcode::GetArrayElemPtr) {
+                                        auto bt = getValueType(bi.op1);
+                                        if (bt && bt->isArrayView()) return true;
+                                    }
+                                    cur = bi.op1;
+                                    break;
+                                }
+                                return false;
+                            }
+                        }
+                        if (foundDef) break;
+                    }
+                    if (!foundDef) return false;
                 }
-            }
+                return false;
+            };
+            bool knownNonNull = isProvenNonNull(inst.op1);
             if (!knownNonNull) {
                 uint32_t chkId = memOpId_++;
                 os << "  %null_deref_" << chkId << " = icmp eq ptr %v" << inst.op1 << ", null\n";
@@ -3559,24 +3594,51 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
         }
 
         case ir::Opcode::Store: {
-            bool knownNonNullDst = false;
-            if (currentFn_) {
-                for (const auto& b : currentFn_->blocks) {
-                    for (const auto& bi : b->instructions) {
-                        if (bi.result == inst.op1) {
-                            if (bi.opcode == ir::Opcode::Alloca ||
-                                bi.opcode == ir::Opcode::GetFieldPtr ||
-                                bi.opcode == ir::Opcode::GetArrayElemPtr ||
-                                bi.opcode == ir::Opcode::SoAGetFieldPtr ||
-                                bi.opcode == ir::Opcode::GetVTablePtr) {
-                                knownNonNullDst = true;
-                            }
-                            break;
+            auto isProvenNonNullDst = [&](ir::ValueId startVal) {
+                std::unordered_set<ir::ValueId> visited;
+                ir::ValueId cur = startVal;
+                for (int depth = 0; depth < 16; ++depth) {
+                    if (cur == ir::InvalidValue || !visited.insert(cur).second) return false;
+                    if (!currentFn_) return false;
+                    for (const auto& p : currentFn_->params) {
+                        if (p.valueId == cur) {
+                            return p.type && p.type->isRef();
                         }
                     }
-                    if (knownNonNullDst) break;
+                    bool foundDef = false;
+                    for (const auto& b : currentFn_->blocks) {
+                        for (const auto& bi : b->instructions) {
+                            if (bi.result == cur) {
+                                foundDef = true;
+                                if (bi.opcode == ir::Opcode::Alloca ||
+                                    bi.opcode == ir::Opcode::GlobalPtr ||
+                                    bi.opcode == ir::Opcode::ArrayAlloc ||
+                                    bi.opcode == ir::Opcode::SoAArrayAlloc ||
+                                    bi.opcode == ir::Opcode::SoAGetFieldPtr ||
+                                    bi.opcode == ir::Opcode::RegionAlloc) {
+                                    return true;
+                                }
+                                if (bi.opcode == ir::Opcode::GetFieldPtr ||
+                                    bi.opcode == ir::Opcode::GetArrayElemPtr ||
+                                    bi.opcode == ir::Opcode::VariantPayloadPtr ||
+                                    bi.opcode == ir::Opcode::GetVTablePtr) {
+                                    if (bi.opcode == ir::Opcode::GetArrayElemPtr) {
+                                        auto bt = getValueType(bi.op1);
+                                        if (bt && bt->isArrayView()) return true;
+                                    }
+                                    cur = bi.op1;
+                                    break;
+                                }
+                                return false;
+                            }
+                        }
+                        if (foundDef) break;
+                    }
+                    if (!foundDef) return false;
                 }
-            }
+                return false;
+            };
+            bool knownNonNullDst = isProvenNonNullDst(inst.op1);
             if (!knownNonNullDst) {
                 uint32_t chkId = memOpId_++;
                 os << "  %null_store_" << chkId << " = icmp eq ptr %v" << inst.op1 << ", null\n";
@@ -3667,6 +3729,18 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
 
         case ir::Opcode::GetFieldPtr: {
             auto baseTy = getValueType(inst.op1);
+            // Guard field GEP on nullable raw pointers before `inbounds` offset produces poison or raw AV.
+            if (baseTy && baseTy->isPointer()) {
+                uint32_t chkId = memOpId_++;
+                os << "  %null_gfp_" << chkId << " = icmp eq ptr %v" << inst.op1 << ", null\n";
+                os << "  br i1 %null_gfp_" << chkId << ", label %null_gbad_" << chkId
+                   << ", label %null_gok_" << chkId << "\n";
+                os << "null_gbad_" << chkId << ":\n";
+                os << "  call void @__tamarin_null_error()\n";
+                os << "  unreachable\n";
+                os << "null_gok_" << chkId << ":\n";
+                currentBlockEndLabel_ = "null_gok_" + std::to_string(chkId);
+            }
             if (baseTy && baseTy->isReference()) baseTy = baseTy->elementType;
             if (baseTy && baseTy->isTuple()) {
                 os << "  %v" << inst.result << " = getelementptr inbounds " << llvmType(baseTy)
@@ -4127,6 +4201,17 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
                 os << "  %v" << inst.result << " = getelementptr inbounds " << elemStr << ", ptr %arr_ptr_gep_"
                    << inst.result << ", " << idxTyStr << " " << formatOperand(inst.op2, idxTy) << "\n";
             } else {
+                if (arrTy && arrTy->isPointer()) {
+                    uint32_t chkId = memOpId_++;
+                    os << "  %null_agep_" << chkId << " = icmp eq ptr %v" << inst.op1 << ", null\n";
+                    os << "  br i1 %null_agep_" << chkId << ", label %null_abad_" << chkId
+                       << ", label %null_aok_" << chkId << "\n";
+                    os << "null_abad_" << chkId << ":\n";
+                    os << "  call void @__tamarin_null_error()\n";
+                    os << "  unreachable\n";
+                    os << "null_aok_" << chkId << ":\n";
+                    currentBlockEndLabel_ = "null_aok_" + std::to_string(chkId);
+                }
                 os << "  %v" << inst.result << " = getelementptr inbounds " << elemStr << ", ptr %v"
                    << inst.op1 << ", " << idxTyStr << " " << formatOperand(inst.op2, idxTy) << "\n";
             }
@@ -4382,7 +4467,13 @@ void LLVMCodeGen::emitInstruction(const ir::Instruction& inst, std::ostream& os)
                     os << "  %v" << inst.result << " = uitofp " << fromTyStr << " " << opStr << " to " << toTyStr << "\n";
                 }
             } else if (fromTy && fromTy->isFloat() && toTy && toTy->isInteger()) {
-                if (toTy->isSignedInteger()) {
+                const char* fTag = (fromTyStr == "float") ? "f32" : "f64";
+                const char* intr = toTy->isSignedInteger() ? "llvm.fptosi.sat" : "llvm.fptoui.sat";
+                if ((fromTyStr == "float" || fromTyStr == "double") &&
+                    (toTyStr == "i8" || toTyStr == "i16" || toTyStr == "i32" || toTyStr == "i64")) {
+                    os << "  %v" << inst.result << " = call " << toTyStr << " @" << intr << "."
+                       << toTyStr << "." << fTag << "(" << fromTyStr << " " << opStr << ")\n";
+                } else if (toTy->isSignedInteger()) {
                     os << "  %v" << inst.result << " = fptosi " << fromTyStr << " " << opStr << " to " << toTyStr << "\n";
                 } else {
                     os << "  %v" << inst.result << " = fptoui " << fromTyStr << " " << opStr << " to " << toTyStr << "\n";
