@@ -4154,6 +4154,104 @@ TAMARIN_TEST(Sema, V120ProvenanceV1V2) {
     return true;
 }
 
+TAMARIN_TEST(Sema, V120DisjointIndexBorrows) {
+    // Disjoint constant integer indices on the same array are allowed.
+    EXPECT_TRUE(expectSemaPasses(
+        "int main() {\n"
+        "    int arr[4] = {1, 2, 3, 4};\n"
+        "    int* p = &arr[0];\n"
+        "    int* q = &arr[1];\n"
+        "    *p = 10;\n"
+        "    *q = 20;\n"
+        "    return *p + *q;\n"
+        "}\n"));
+    // Mutating a different constant index while another index is borrowed is allowed.
+    EXPECT_TRUE(expectSemaPasses(
+        "int main() {\n"
+        "    int arr[4] = {1, 2, 3, 4};\n"
+        "    int* p = &arr[0];\n"
+        "    arr[1] = 99;\n"
+        "    return *p + arr[1];\n"
+        "}\n"));
+    // Same constant index must still be rejected.
+    EXPECT_TRUE(expectSemaRejects(
+        "int main() {\n"
+        "    int arr[4] = {1, 2, 3, 4};\n"
+        "    int* p = &arr[0];\n"
+        "    int* q = &arr[0];\n"
+        "    return *p + *q;\n"
+        "}\n",
+        "already borrowed"));
+    // Dynamic indices must still be rejected conservatively.
+    EXPECT_TRUE(expectSemaRejects(
+        "int bad(int i, int j) {\n"
+        "    int arr[4] = {1, 2, 3, 4};\n"
+        "    int* p = &arr[i];\n"
+        "    int* q = &arr[j];\n"
+        "    return *p + *q;\n"
+        "}\n"
+        "int main() { return bad(0, 1); }\n",
+        "already borrowed"));
+    // Mixed constant + dynamic index must still be rejected conservatively.
+    EXPECT_TRUE(expectSemaRejects(
+        "int bad(int i) {\n"
+        "    int arr[4] = {1, 2, 3, 4};\n"
+        "    int* p = &arr[0];\n"
+        "    int* q = &arr[i];\n"
+        "    return *p + *q;\n"
+        "}\n"
+        "int main() { return bad(1); }\n",
+        "already borrowed"));
+    return true;
+}
+
+TAMARIN_TEST(Sema, V120SwapDisjointness) {
+    // Valid swap patterns: distinct locals, distinct struct fields, distinct const indices.
+    EXPECT_TRUE(expectSemaPasses(
+        "struct Pair { int a; int b; };\n"
+        "void swap(int& a, int& b) { int tmp = a; a = b; b = tmp; }\n"
+        "int main() {\n"
+        "    int x = 1;\n"
+        "    int y = 2;\n"
+        "    swap(x, y);\n"
+        "    Pair p = { 3, 4 };\n"
+        "    swap(p.a, p.b);\n"
+        "    int arr[4] = { 10, 20, 30, 40 };\n"
+        "    swap(arr[0], arr[1]);\n"
+        "    return x + y + p.a + arr[0];\n"
+        "}\n"));
+    // Reject swap(x, x)
+    EXPECT_TRUE(expectSemaRejects(
+        "void swap(int& a, int& b) { int tmp = a; a = b; b = tmp; }\n"
+        "int main() { int x = 1; swap(x, x); return x; }\n",
+        "more than once"));
+    // Reject swap(s.a, s.a)
+    EXPECT_TRUE(expectSemaRejects(
+        "struct Pair { int a; int b; };\n"
+        "void swap(int& a, int& b) { int tmp = a; a = b; b = tmp; }\n"
+        "int main() { Pair s = { 1, 2 }; swap(s.a, s.a); return s.a; }\n",
+        "more than once"));
+    // Reject swap(arr[i], arr[j]) (dynamic indices)
+    EXPECT_TRUE(expectSemaRejects(
+        "void swap(int& a, int& b) { int tmp = a; a = b; b = tmp; }\n"
+        "int bad(int i, int j) { int arr[4] = {1,2,3,4}; swap(arr[i], arr[j]); return arr[0]; }\n"
+        "int main() { return bad(0, 1); }\n",
+        "more than once"));
+    // Reject swap(a[0], b[0]) where slices a and b share base storage `data`
+    EXPECT_TRUE(expectSemaRejects(
+        "void swap(int& a, int& b) { int tmp = a; a = b; b = tmp; }\n"
+        "int main() {\n"
+        "    int data[16];\n"
+        "    for (int i = 0; i < 16; ++i) data[i] = i;\n"
+        "    int a[] = data[0..8];\n"
+        "    int b[] = data[1..9];\n"
+        "    swap(a[0], b[0]);\n"
+        "    return data[0];\n"
+        "}\n",
+        "more than once"));
+    return true;
+}
+
 
 
 

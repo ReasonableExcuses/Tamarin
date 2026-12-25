@@ -2763,18 +2763,83 @@ static std::pair<std::string, std::string> extractBorrowTargetImpl(
     return {"", ""};
 }
 
+static bool isPureDigits(const std::string& s) {
+    if (s.empty()) return false;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+    }
+    return true;
+}
+
+static std::vector<std::string> splitBorrowPath(const std::string& path) {
+    std::vector<std::string> segs;
+    size_t i = 0;
+    while (i < path.size()) {
+        if (path[i] == '.') {
+            ++i;
+            size_t start = i;
+            while (i < path.size() && path[i] != '.' && path[i] != '[') ++i;
+            if (i > start) segs.push_back("." + path.substr(start, i - start));
+        } else if (path[i] == '[') {
+            size_t close = path.find(']', i + 1);
+            if (close == std::string::npos) {
+                segs.push_back(path.substr(i));
+                break;
+            }
+            segs.push_back(path.substr(i, close - i + 1));
+            i = close + 1;
+        } else {
+            size_t start = i;
+            while (i < path.size() && path[i] != '.' && path[i] != '[') ++i;
+            if (i > start) segs.push_back(path.substr(start, i - start));
+        }
+    }
+    return segs;
+}
+
+// Returns true if two borrow targets on potentially overlapping storage may alias.
+// Distinct field names (.a vs .b) and distinct constant integer indices ([0] vs [1])
+// under the same root are disjoint; dynamic indices ([i], [?]) or prefix overlaps conflict.
+static bool borrowTargetsConflict(const std::string& targetA, const std::string& rootA,
+                                  const std::string& targetB, const std::string& rootB) {
+    if (targetA.empty() && rootA.empty()) return false;
+    if (targetB.empty() && rootB.empty()) return false;
+    if (!targetA.empty() && targetA == targetB) return true;
+    if (!targetA.empty() && targetA == rootB) return true;
+    if (!targetB.empty() && targetB == rootA) return true;
+    if (rootA.empty() || rootB.empty() || rootA != rootB) return false;
+
+    auto segA = splitBorrowPath(targetA);
+    auto segB = splitBorrowPath(targetB);
+    size_t minLen = std::min(segA.size(), segB.size());
+    for (size_t i = 0; i < minLen; ++i) {
+        if (segA[i] == segB[i]) continue;
+        if (!segA[i].empty() && segA[i][0] == '.' && !segB[i].empty() && segB[i][0] == '.') {
+            return false;
+        }
+        if (segA[i].size() >= 3 && segA[i].front() == '[' && segA[i].back() == ']' &&
+            segB[i].size() >= 3 && segB[i].front() == '[' && segB[i].back() == ']') {
+            std::string idxA = segA[i].substr(1, segA[i].size() - 2);
+            std::string idxB = segB[i].substr(1, segB[i].size() - 2);
+            if (isPureDigits(idxA) && isPureDigits(idxB)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return true;
+}
+
 bool TypeChecker::registerBorrow(const std::string& borrower, const std::string& target, const std::string& rootTarget,
                                  bool isMutable, size_t scopeDepth, SourceLocation loc) {
     if (activeBorrowsStack_.empty()) return true;
 
     // Enforce aliasing rules: reject overlapping (mut, mut), (mut, imm), and (imm, mut)
-    // borrows; element-indexed targets conflict conservatively on shared rootTarget.
+    // borrows; distinct field paths and distinct constant integer indices are disjoint.
     for (const auto& frame : activeBorrowsStack_) {
         for (const auto& b : frame) {
             if (b.borrower == borrower) continue;
-            bool targetMatch = (b.target == target || (!b.target.empty() && b.target == rootTarget) ||
-                                (!target.empty() && b.rootTarget == target) ||
-                                (!b.rootTarget.empty() && !rootTarget.empty() && b.rootTarget == rootTarget && (b.target == target || target.find('[') != std::string::npos)));
+            bool targetMatch = borrowTargetsConflict(b.target, b.rootTarget, target, rootTarget);
             if (targetMatch) {
                 if (isMutable && b.isMutable) {
                     diag_.report(loc, Severity::Error,
@@ -2850,7 +2915,22 @@ void TypeChecker::checkCallSiteBorrowSafety(const std::string& calleeName,
         }
     }
 
-    std::vector<std::pair<std::string, std::string>> callMutBorrows;
+    struct CallMutBorrow {
+        std::string target;
+        std::string root;
+        std::string baseStorage;
+    };
+    auto resolveBaseStorage = [&](const std::string& root) -> std::string {
+        if (root.empty()) return "";
+        ProvenanceSet p = getVarProvenance(root);
+        for (const auto& o : p.origins) {
+            if (o.isStack() && !o.detail.empty() && o.detail != root) {
+                return o.detail;
+            }
+        }
+        return root;
+    };
+    std::vector<CallMutBorrow> callMutBorrows;
     for (size_t i = 0; i < args.size(); ++i) {
         if (i < paramTypes.size() && paramTypes[i]) {
             auto paramTy = paramTypes[i];
@@ -2890,6 +2970,10 @@ void TypeChecker::checkCallSiteBorrowSafety(const std::string& calleeName,
                         tStr = idName;
                         rTarget = idName;
                     }
+                } else if (argRoot && (argRoot->kind == ExprKind::Field || argRoot->kind == ExprKind::Index ||
+                                       (argRoot->kind == ExprKind::Unary &&
+                                        static_cast<const UnaryExpr&>(*argRoot).op == UnaryOp::Deref))) {
+                    std::tie(tStr, rTarget) = extractBorrowTargetImpl(argRoot, syms_, &activeBorrowsStack_);
                 } else if (argRoot) {
                     ProvenanceSet argProv = getExprProvenance(argRoot);
                     for (const auto& o : argProv.origins) {
@@ -2913,9 +2997,15 @@ void TypeChecker::checkCallSiteBorrowSafety(const std::string& calleeName,
                         }
                     }
 
-                    // Reject aliasing mutable arguments within the same call.
-                    for (const auto& [prevT, prevR] : callMutBorrows) {
-                        if (prevR == rTarget) {
+                    // Reject aliasing mutable arguments within the same call, while allowing
+                    // provably disjoint field paths (s.a, s.b) and constant indices (arr[0], arr[1]).
+                    // Two distinct slices sharing a base storage root conflict conservatively.
+                    std::string baseStorage = resolveBaseStorage(rTarget);
+                    for (const auto& prev : callMutBorrows) {
+                        bool sameRootConflict = borrowTargetsConflict(prev.target, prev.root, tStr, rTarget);
+                        bool sharedSliceBaseConflict = (prev.root != rTarget &&
+                                                        !baseStorage.empty() && baseStorage == prev.baseStorage);
+                        if (sameRootConflict || sharedSliceBaseConflict) {
                             diag_.report(args[i]->loc, Severity::Error,
                                          "cannot borrow '" + rTarget + "' as mutable more than once at a time in call to '" +
                                          calleeName + "'");
@@ -2930,7 +3020,7 @@ void TypeChecker::checkCallSiteBorrowSafety(const std::string& calleeName,
                                 static_cast<const IdentifierExpr&>(*args[i]).name == b.borrower) {
                                 continue;
                             }
-                            if (b.rootTarget == rTarget || b.target == tStr) {
+                            if (borrowTargetsConflict(b.target, b.rootTarget, tStr, rTarget)) {
                                 if (b.isMutable) {
                                     diag_.report(args[i]->loc, Severity::Error,
                                                  "cannot borrow '" + rTarget + "' as mutable more than once at a time; already borrowed by '" +
@@ -2945,7 +3035,7 @@ void TypeChecker::checkCallSiteBorrowSafety(const std::string& calleeName,
                         }
                     }
 
-                    callMutBorrows.push_back({tStr, rTarget});
+                    callMutBorrows.push_back({tStr, rTarget, baseStorage});
                 }
             }
         }
@@ -2961,8 +3051,8 @@ void TypeChecker::checkCallSiteBorrowSafety(const std::string& calleeName,
                                          "data-race safety violation: closure with mutable captures cannot be used inside parallel loop; outer variable '" +
                                          cap.name + "' is captured as mutable");
                         }
-                        for (const auto& [prevT, prevR] : callMutBorrows) {
-                            if (prevR == cap.name) {
+                        for (const auto& prev : callMutBorrows) {
+                            if (borrowTargetsConflict(prev.target, prev.root, cap.name, cap.name)) {
                                 diag_.report(args[i]->loc, Severity::Error,
                                              "cannot borrow '" + cap.name + "' as mutable more than once at a time in call to '" +
                                              calleeName + "'");
@@ -2972,7 +3062,7 @@ void TypeChecker::checkCallSiteBorrowSafety(const std::string& calleeName,
                         for (const auto& frame : activeBorrowsStack_) {
                             for (const auto& b : frame) {
                                 if (b.borrower == "closure_arg") continue;
-                                if (b.isMutable && (b.rootTarget == cap.name || b.target == cap.name)) {
+                                if (b.isMutable && borrowTargetsConflict(b.target, b.rootTarget, cap.name, cap.name)) {
                                     diag_.report(args[i]->loc, Severity::Error,
                                                  "cannot borrow '" + cap.name + "' as mutable more than once at a time; already borrowed by '" +
                                                  b.borrower + "'");
@@ -2980,7 +3070,7 @@ void TypeChecker::checkCallSiteBorrowSafety(const std::string& calleeName,
                                 }
                             }
                         }
-                        callMutBorrows.push_back({cap.name, cap.name});
+                        callMutBorrows.push_back({cap.name, cap.name, resolveBaseStorage(cap.name)});
                     }
                 }
             }
@@ -2997,15 +3087,15 @@ void TypeChecker::checkCallSiteBorrowSafety(const std::string& calleeName,
                                              b.rootTarget + "' is captured as mutable");
                             }
                         }
-                        for (const auto& [prevT, prevR] : callMutBorrows) {
-                            if (prevR == b.rootTarget) {
+                        for (const auto& prev : callMutBorrows) {
+                            if (borrowTargetsConflict(prev.target, prev.root, b.target, b.rootTarget)) {
                                 diag_.report(args[i]->loc, Severity::Error,
                                              "cannot borrow '" + b.rootTarget + "' as mutable more than once at a time in call to '" +
                                              calleeName + "'");
                                 break;
                             }
                         }
-                        callMutBorrows.push_back({b.target, b.rootTarget});
+                        callMutBorrows.push_back({b.target, b.rootTarget, resolveBaseStorage(b.rootTarget)});
                     }
                 }
             }
@@ -3025,11 +3115,12 @@ void TypeChecker::checkCallSiteBorrowSafety(const std::string& calleeName,
 
 bool TypeChecker::checkBorrowMutation(const std::string& targetOrRoot, const std::string& targetExprStr,
                                       SourceLocation loc, const std::string& exemptBorrower) {
+    const std::string& effTarget = targetExprStr.empty() ? targetOrRoot : targetExprStr;
     for (const auto& frame : activeBorrowsStack_) {
         for (const auto& b : frame) {
             if (b.borrower == targetOrRoot) continue;
             if (!exemptBorrower.empty() && b.borrower == exemptBorrower) continue;
-            if (b.rootTarget == targetOrRoot || b.target == targetOrRoot || (!targetExprStr.empty() && b.target == targetExprStr)) {
+            if (borrowTargetsConflict(b.target, b.rootTarget, effTarget, targetOrRoot)) {
                 diag_.report(loc, Severity::Error,
                              "cannot mutate '" + targetOrRoot + "' while active pointer '" + b.borrower + "' borrows it");
                 return false;
@@ -4842,7 +4933,20 @@ const Type* TypeChecker::checkAssign(AssignExpr& expr) {
         borrower = tStrMut;
     }
 
-    if (targetIsReference && expr.value) {
+    bool targetIsPointer = false;
+    if (expr.target->kind == ExprKind::Identifier) {
+        auto& id = static_cast<IdentifierExpr&>(*expr.target);
+        auto sym = syms_.lookup(id.name);
+        if (sym && sym->type->isPointer()) {
+            targetIsPointer = true;
+        }
+    } else if (targetTy && targetTy->isPointer()) {
+        targetIsPointer = true;
+    }
+
+    // Only pointer slots (T*) can be rebound to a new borrow target on assignment;
+    // T& references auto-deref to mutate the pointee value (e.g., `a = b;` inside swap).
+    if (targetIsPointer && expr.value) {
         std::string tStr, rTarget;
         if (expr.value->kind == ExprKind::Unary &&
             static_cast<UnaryExpr&>(*expr.value).op == UnaryOp::AddrOf) {
