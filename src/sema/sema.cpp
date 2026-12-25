@@ -80,6 +80,64 @@ static bool returnsOnAllPaths(const ast::Stmt& stmt) {
     }
 }
 
+static void collectStoredParamBorrows(const ast::Stmt& stmt, const TypeChecker& checker,
+                                      std::vector<int>& out) {
+    auto recordProv = [&](const ProvenanceSet& prov) {
+        for (const auto& o : prov.origins) {
+            if (o.kind == ProvenanceKind::ParameterBorrow) {
+                int idx = static_cast<int>(o.identity);
+                if (std::find(out.begin(), out.end(), idx) == out.end()) {
+                    out.push_back(idx);
+                }
+            }
+        }
+    };
+    auto visitExpr = [&](const ast::Expr* e) {
+        if (!e) return;
+        if (e->kind == ExprKind::Assign) {
+            auto& ae = static_cast<const AssignExpr&>(*e);
+            if (ae.target && ae.target->kind == ExprKind::Field) {
+                auto& fe = static_cast<const FieldExpr&>(*ae.target);
+                if (fe.object &&
+                    (fe.object->kind == ExprKind::This ||
+                     (fe.object->kind == ExprKind::Identifier &&
+                      static_cast<const IdentifierExpr&>(*fe.object).name == "this")) &&
+                    ae.value) {
+                    recordProv(checker.getExprProvenance(ae.value.get()));
+                }
+            }
+        }
+    };
+    switch (stmt.kind) {
+        case StmtKind::Block:
+            for (const auto& s : static_cast<const BlockStmt&>(stmt).stmts) {
+                collectStoredParamBorrows(*s, checker, out);
+            }
+            break;
+        case StmtKind::Expr:
+            visitExpr(static_cast<const ExprStmt&>(stmt).expr.get());
+            break;
+        case StmtKind::If: {
+            const auto& ifs = static_cast<const IfStmt&>(stmt);
+            if (ifs.thenBlock) collectStoredParamBorrows(*ifs.thenBlock, checker, out);
+            if (ifs.elseBlock) collectStoredParamBorrows(*ifs.elseBlock, checker, out);
+            break;
+        }
+        case StmtKind::While: {
+            const auto& ws = static_cast<const WhileStmt&>(stmt);
+            if (ws.body) collectStoredParamBorrows(*ws.body, checker, out);
+            break;
+        }
+        case StmtKind::For: {
+            const auto& fs = static_cast<const ForStmt&>(stmt);
+            if (fs.body) collectStoredParamBorrows(*fs.body, checker, out);
+            break;
+        }
+        default:
+            break;
+    }
+}
+
 static void collectReturnProvenances(const ast::Stmt& stmt, const TypeChecker& checker, ProvenanceSet& outProv) {
     if (stmt.kind == StmtKind::Return) {
         auto& r = static_cast<const ReturnStmt&>(stmt);
@@ -1220,6 +1278,9 @@ void Sema::checkFunctionBodies(ast::Program& prog) {
                     } else if (o.kind == ProvenanceKind::ThisBorrow) {
                         mSummary.returnBorrowsFromThis = true;
                     }
+                }
+                if (!m.isConst) {
+                    collectStoredParamBorrows(*m.body, checker_, mSummary.paramBorrowsStoredInThis);
                 }
                 checker_.registerFunctionSummary(methodMangled, mSummary);
                 checker_.registerFunctionSummary(m.name, mSummary);

@@ -192,6 +192,7 @@ struct FunctionBorrowSummary {
     std::vector<BorrowEffect> parameterEffects;
     BorrowEffect receiverEffect = BorrowEffect::NoEscape;
     std::vector<int> returnBorrowsFromParam; // indices of params returned by borrow
+    std::vector<int> paramBorrowsStoredInThis; // indices of params stored into `this.<field>`
     bool returnBorrowsFromThis = false;
     bool hasBody = false;
     bool isExternal = false;

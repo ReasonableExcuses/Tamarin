@@ -4405,6 +4405,87 @@ TAMARIN_TEST(Sema, V120VecOfVecMoveOnly) {
     return true;
 }
 
+TAMARIN_TEST(Sema, V120StoredParamBorrowProvenance) {
+    // Reject mutating/releasing source buffer while doc still borrows it.
+    EXPECT_TRUE(expectSemaRejects(
+        "struct ViewDoc {\n"
+        "    const char source[];\n"
+        "    void parse(const char input[]) { this.source = input; }\n"
+        "    void release() {}\n"
+        "};\n"
+        "struct Buf {\n"
+        "    char data[8];\n"
+        "    const char[] view() { return this.data[0..8]; }\n"
+        "    void release() {}\n"
+        "    ~Buf() { this.release(); }\n"
+        "};\n"
+        "int main() {\n"
+        "    Buf s;\n"
+        "    ViewDoc doc;\n"
+        "    doc.parse(s.view());\n"
+        "    s.release();\n"
+        "    doc.release();\n"
+        "    return 0;\n"
+        "}\n",
+        "while active borrow"));
+    // Reject storing borrow of a shorter-lived inner-block buffer in outer doc.
+    EXPECT_TRUE(expectSemaRejects(
+        "struct ViewDoc {\n"
+        "    const char source[];\n"
+        "    void parse(const char input[]) { this.source = input; }\n"
+        "    void release() {}\n"
+        "};\n"
+        "int main() {\n"
+        "    ViewDoc doc;\n"
+        "    if (true) {\n"
+        "        char tmp[8] = {1,2,3,4,5,6,7,8};\n"
+        "        doc.parse(tmp[0..8]);\n"
+        "    }\n"
+        "    doc.release();\n"
+        "    return 0;\n"
+        "}\n",
+        "shorter-lived variable"));
+    // Reject returning a view derived from doc after parsing a local buffer.
+    EXPECT_TRUE(expectSemaRejects(
+        "struct ViewDoc {\n"
+        "    const char source[];\n"
+        "    void parse(const char input[]) { this.source = input; }\n"
+        "    const char[] get_view() { return this.source; }\n"
+        "};\n"
+        "const char[] leak_doc_view() {\n"
+        "    char buf[4] = {65,66,67,68};\n"
+        "    ViewDoc doc;\n"
+        "    doc.parse(buf[0..4]);\n"
+        "    return doc.get_view();\n"
+        "}\n"
+        "int main() { return 0; }\n",
+        "cannot return pointer or reference to local stack variable"));
+    // Allow doc.release() BEFORE s.release() and allow parsing string literals.
+    EXPECT_TRUE(expectSemaPasses(
+        "struct ViewDoc {\n"
+        "    const char source[];\n"
+        "    void parse(const char input[]) { this.source = input; }\n"
+        "    void release() {}\n"
+        "};\n"
+        "struct Buf {\n"
+        "    char data[8];\n"
+        "    const char[] view() { return this.data[0..8]; }\n"
+        "    void release() {}\n"
+        "    ~Buf() { this.release(); }\n"
+        "};\n"
+        "int main() {\n"
+        "    Buf s;\n"
+        "    ViewDoc doc;\n"
+        "    doc.parse(s.view());\n"
+        "    doc.release();\n"
+        "    s.release();\n"
+        "    doc.parse(\"{\\\"ok\\\":1}\");\n"
+        "    doc.release();\n"
+        "    return 0;\n"
+        "}\n"));
+    return true;
+}
+
 
 
 

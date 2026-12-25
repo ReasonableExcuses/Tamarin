@@ -82,6 +82,7 @@ struct MethodType {
     int vtableSlot = -1; // -1 if non-virtual
     int access = 0;      // 0 = Public, 1 = Private, 2 = Protected
     std::string deferredError; // Non-empty for monomorphized copy-only methods on move-only T
+    std::vector<int> paramBorrowsStoredInThis; // Param indices syntactically stored into `this.<field>`
 };
 
 /// Constructor overload metadata for a class or struct.

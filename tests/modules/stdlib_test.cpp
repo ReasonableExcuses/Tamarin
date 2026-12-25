@@ -2362,8 +2362,8 @@ TAMARIN_TEST(Stdlib, UnsafeAuditEdgeCases) {
         "    for (int i = 0; i < 300; ++i) { deep.push_char(91); }\n"
         "    for (int i = 0; i < 300; ++i) { deep.push_char(93); }\n"
         "    if (jd.parse(deep.view())) return 19;\n"
-        "    deep.release();\n"
         "    jd.release(); jd.release();\n"
+        "    deep.release();\n"
         "    return 0;\n"
         "}\n";
 

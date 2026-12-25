@@ -476,6 +476,61 @@ const Type* TypeChecker::finalizeRecordType(ast::StructDecl& sd) {
             thisTy->vtable[vSlot] = m.isPureVirtual ? "" : mangleMethodName(sd.name, m.name, m.params.size());
         }
 
+        std::vector<int> storedBorrowParams;
+        if (!m.isConst && m.body) {
+            std::function<void(const ast::Stmt&)> scanStored = [&](const ast::Stmt& st) {
+                if (st.kind == StmtKind::Block) {
+                    for (const auto& ch : static_cast<const BlockStmt&>(st).stmts) scanStored(*ch);
+                } else if (st.kind == StmtKind::If) {
+                    const auto& ifs = static_cast<const IfStmt&>(st);
+                    if (ifs.thenBlock) scanStored(*ifs.thenBlock);
+                    if (ifs.elseBlock) scanStored(*ifs.elseBlock);
+                } else if (st.kind == StmtKind::While) {
+                    const auto& ws = static_cast<const WhileStmt&>(st);
+                    if (ws.body) scanStored(*ws.body);
+                } else if (st.kind == StmtKind::For) {
+                    const auto& fs = static_cast<const ForStmt&>(st);
+                    if (fs.body) scanStored(*fs.body);
+                } else if (st.kind == StmtKind::Expr) {
+                    const auto* e = static_cast<const ExprStmt&>(st).expr.get();
+                    if (e && e->kind == ExprKind::Assign) {
+                        const auto& ae = static_cast<const AssignExpr&>(*e);
+                        if (ae.target && ae.target->kind == ExprKind::Field) {
+                            const auto& fe = static_cast<const FieldExpr&>(*ae.target);
+                            if (fe.object &&
+                                (fe.object->kind == ExprKind::This ||
+                                 (fe.object->kind == ExprKind::Identifier &&
+                                  static_cast<const IdentifierExpr&>(*fe.object).name == "this")) &&
+                                ae.value) {
+                                const ast::Expr* rhs = ae.value.get();
+                                if (rhs->kind == ExprKind::Index) {
+                                    rhs = static_cast<const IndexExpr*>(rhs)->array.get();
+                                } else if (rhs->kind == ExprKind::Unary &&
+                                           static_cast<const UnaryExpr*>(rhs)->op == UnaryOp::AddrOf) {
+                                    rhs = static_cast<const UnaryExpr*>(rhs)->operand.get();
+                                }
+                                if (rhs && rhs->kind == ExprKind::Identifier) {
+                                    const std::string& rName = static_cast<const IdentifierExpr&>(*rhs).name;
+                                    for (size_t pi = 0; pi < paramNames.size(); ++pi) {
+                                        if (paramNames[pi] == rName) {
+                                            const Type* pTy = (pi < paramTypes.size()) ? paramTypes[pi] : nullptr;
+                                            if (pTy && (pTy->isReference() || pTy->isArrayView() || pTy->isPointer() || pTy->canContainBorrow())) {
+                                                if (std::find(storedBorrowParams.begin(), storedBorrowParams.end(), static_cast<int>(pi)) == storedBorrowParams.end()) {
+                                                    storedBorrowParams.push_back(static_cast<int>(pi));
+                                                }
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            scanStored(*m.body);
+        }
+
         thisTy->methods.push_back(MethodType{
             .name = m.name,
             .definingClass = sd.name,
@@ -491,6 +546,7 @@ const Type* TypeChecker::finalizeRecordType(ast::StructDecl& sd) {
             .isUnsafe = m.isUnsafe,
             .vtableSlot = vSlot,
             .access = static_cast<int>(m.access),
+            .paramBorrowsStoredInThis = std::move(storedBorrowParams),
         });
     }
 
@@ -2960,15 +3016,18 @@ void TypeChecker::checkCallSiteBorrowSafety(const std::string& calleeName,
                     std::tie(tStr, rTarget) = extractBorrowTargetImpl(un.operand.get(), syms_, &activeBorrowsStack_);
                 } else if (argRoot && argRoot->kind == ExprKind::Identifier) {
                     auto idName = static_cast<const IdentifierExpr&>(*argRoot).name;
-                    for (const auto& frame : activeBorrowsStack_) {
-                        for (const auto& b : frame) {
-                            if (b.borrower == idName) {
-                                tStr = b.target;
-                                rTarget = b.rootTarget;
-                                break;
+                    auto idSym = syms_.lookup(idName);
+                    if (idSym && idSym->type && (idSym->type->isReference() || idSym->type->isArrayView())) {
+                        for (const auto& frame : activeBorrowsStack_) {
+                            for (const auto& b : frame) {
+                                if (b.borrower == idName) {
+                                    tStr = b.target;
+                                    rTarget = b.rootTarget;
+                                    break;
+                                }
                             }
+                            if (!tStr.empty()) break;
                         }
-                        if (!tStr.empty()) break;
                     }
                     if (tStr.empty()) {
                         tStr = idName;
@@ -7601,6 +7660,91 @@ const Type* TypeChecker::checkMethodCall(MethodCallExpr& expr) {
                              std::to_string(i + 1) + " of method '" + expr.methodName +
                              "' which escapes to global storage");
             }
+        }
+    }
+
+    // Track borrows stored into receiver fields (e.g., JsonDocument::parse(src) storing `this.source = src`).
+    const std::vector<int>* storedBorrowIndices = nullptr;
+    if (!m->paramBorrowsStoredInThis.empty()) {
+        storedBorrowIndices = &m->paramBorrowsStoredInThis;
+    } else if (summary && !summary->paramBorrowsStoredInThis.empty()) {
+        storedBorrowIndices = &summary->paramBorrowsStoredInThis;
+    }
+    if (storedBorrowIndices) {
+        std::string docName;
+        const ast::Expr* docRoot = expr.object.get();
+        while (docRoot) {
+            if (docRoot->kind == ExprKind::Field) docRoot = static_cast<const FieldExpr*>(docRoot)->object.get();
+            else if (docRoot->kind == ExprKind::Index) docRoot = static_cast<const IndexExpr*>(docRoot)->array.get();
+            else break;
+        }
+        if (docRoot && docRoot->kind == ExprKind::Identifier) {
+            docName = static_cast<const IdentifierExpr&>(*docRoot).name;
+        }
+        size_t docDepth = !docName.empty() ? syms_.lookupScopeDepth(docName) : 0;
+        for (int pIdx : *storedBorrowIndices) {
+            if (pIdx < 0 || pIdx >= static_cast<int>(expr.args.size())) continue;
+            const ast::Expr* arg = expr.args[pIdx].get();
+            ProvenanceSet aProv = getExprProvenance(arg);
+            std::string argT, argRoot;
+            if (arg->kind == ExprKind::MethodCall) {
+                auto& mc = static_cast<const MethodCallExpr&>(*arg);
+                std::tie(argT, argRoot) = extractBorrowTargetImpl(mc.object.get(), syms_, &activeBorrowsStack_);
+            } else {
+                std::tie(argT, argRoot) = extractBorrowTargetImpl(arg, syms_, &activeBorrowsStack_);
+            }
+            if (argRoot.empty()) {
+                for (const auto& o : aProv.origins) {
+                    if (o.isStack() && !o.detail.empty()) {
+                        argT = o.detail;
+                        argRoot = o.detail;
+                        break;
+                    }
+                }
+            }
+            if (docDepth > 0) {
+                for (const auto& o : aProv.origins) {
+                    if (o.kind == ProvenanceKind::LocalStack && o.identity > docDepth) {
+                        diag_.report(expr.loc, Severity::Error,
+                                     "cannot store borrow of shorter-lived variable '" + o.detail +
+                                     "' in '" + docName + "'");
+                    }
+                }
+                if (!argRoot.empty()) {
+                    size_t argDepth = syms_.lookupScopeDepth(argRoot);
+                    if (argDepth > docDepth) {
+                        diag_.report(expr.loc, Severity::Error,
+                                     "cannot store borrow of shorter-lived variable '" + argRoot +
+                                     "' in '" + docName + "'");
+                    }
+                }
+            }
+            if (!docName.empty()) {
+                if (!aProv.empty()) {
+                    ProvenanceSet merged = getVarProvenance(docName);
+                    merged.merge(aProv);
+                    setVarProvenance(docName, merged);
+                }
+                if (!argRoot.empty() && argRoot != docName) {
+                    auto argSym = syms_.lookup(argRoot);
+                    if (argSym && !argSym->isGlobal) {
+                        if (aProv.empty() && !argSym->isParameter) {
+                            ProvenanceSet merged = getVarProvenance(docName);
+                            size_t argDepth = syms_.lookupScopeDepth(argRoot);
+                            merged.add(ProvenanceOrigin{ProvenanceKind::LocalStack, argDepth > 0 ? argDepth : syms_.depth(), argRoot});
+                            setVarProvenance(docName, merged);
+                        }
+                        registerBorrow(docName, argT.empty() ? argRoot : argT, argRoot,
+                                       /*isMutable=*/false, docDepth > 0 ? docDepth : syms_.depth(), expr.loc);
+                    }
+                }
+            }
+        }
+    } else if (expr.methodName == "release" && expr.object->kind == ExprKind::Identifier) {
+        std::string docName = static_cast<const IdentifierExpr&>(*expr.object).name;
+        for (auto& frame : activeBorrowsStack_) {
+            frame.erase(std::remove_if(frame.begin(), frame.end(),
+                [&](const ActiveBorrow& b) { return b.borrower == docName; }), frame.end());
         }
     }
 
