@@ -198,6 +198,14 @@ struct FunctionBorrowSummary {
     bool isExternal = false;
     bool isBuiltin = false;
 
+    // Interprocedural effect and disjointness summaries (Pass 4.5 fixed-point).
+    bool effectsComputed = false;
+    bool writesGlobals = false;
+    bool callsUnknownExternal = false;
+    std::vector<int> mutatesParams;
+    std::vector<int> readsSliceParams;
+    std::vector<std::pair<int, int>> requiresDisjointParams;
+
     [[nodiscard]] bool paramEscapes(size_t i) const noexcept {
         if (i >= parameterEffects.size()) return false;
         return parameterEffects[i] == BorrowEffect::Escapes;

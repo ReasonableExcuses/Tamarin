@@ -344,6 +344,8 @@ private:
     std::unordered_set<std::string> parallelLoopReadArrays_;
     std::unordered_map<std::string, std::string> parallelLoopBaseReadOwner_;
     std::unordered_map<std::string, std::string> parallelLoopBaseWriteOwner_;
+    std::unordered_map<std::string, std::string> parallelLoopDisjointSliceRoot_;
+    bool isDisjointParallelSliceRange(const ast::Expr* rangeExpr) const;
 
     struct SpawnEffects {
         std::unordered_map<uint64_t, std::string> reads;

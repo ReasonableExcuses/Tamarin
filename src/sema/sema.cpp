@@ -5,6 +5,7 @@
 #include "tamarin/sema/monomorphizer.h"
 #include "tamarin/driver/module_graph.h"
 #include <algorithm>
+#include <set>
 
 namespace tamarin::sema {
 
@@ -933,6 +934,437 @@ bool Sema::analyzeModules(const std::vector<std::shared_ptr<driver::Module>>& mo
 
     if (entryMod && entryMod->ast) {
         checker_.flushMonomorphizedDecls(*entryMod->ast);
+    }
+
+    // Pass 4.5: Transitive fixed-point interprocedural effect & disjointness analysis
+    // across all modules (Bugs #8, #10, #11). Runs before checkFunctionBodies so forward
+    // references, helpers, and recursive cycles converge fail-closed.
+    {
+        struct CallableInfo {
+            std::string key;
+            std::string altKey;
+            const FunctionDecl* fn = nullptr;
+            std::vector<std::string> paramNames;
+            std::vector<const Type*> paramTypes;
+            const std::unordered_set<std::string>* globals = nullptr;
+            bool isExtern = false;
+            bool writesGlobals = false;
+            bool callsUnknownExternal = false;
+            std::set<int> mutatesParams;
+            std::set<int> readsSliceParams;
+            std::set<std::pair<int, int>> requiresDisjointParams;
+        };
+
+        auto isPureEffectFn = [](const std::string& n) {
+            size_t pos = n.rfind("::");
+            std::string base = (pos == std::string::npos) ? n : n.substr(pos + 2);
+            static const std::unordered_set<std::string> kPure = {
+                "sqrt", "sqrtf", "sin", "sinf", "cos", "cosf", "tan", "tanf",
+                "asin", "asinf", "acos", "acosf", "atan", "atanf", "atan2", "atan2f",
+                "pow", "powf", "exp", "expf", "log", "logf", "log10", "log10f",
+                "floor", "floorf", "ceil", "ceilf", "round", "roundf", "trunc", "truncf",
+                "fabs", "fabsf", "fabsd", "fma", "fmaf", "min", "max", "fmin", "fmax", "abs",
+                "ctz", "__builtin_ctz", "clz", "__builtin_clz", "popcount", "popcnt",
+                "bitrev", "bitreverse", "bswap", "__builtin_hash", "hash",
+                "reduce_add", "dot_product", "len", "length", "move"
+            };
+            return kPure.count(base) > 0;
+        };
+
+        std::unordered_map<std::string, std::unordered_set<std::string>> modGlobals;
+        std::vector<CallableInfo> callables;
+        std::unordered_map<std::string, size_t> nameToIdx;
+
+        for (const auto& mod : modules) {
+            if (!mod || !mod->ast) continue;
+            auto* modScope = moduleScopes_[mod->id.logicalName].get();
+            auto& gSet = modGlobals[mod->id.logicalName];
+            for (const auto& decl : mod->ast->decls) {
+                if (decl->kind == DeclKind::Var) {
+                    const auto& gv = static_cast<const GlobalVarDecl&>(*decl);
+                    if (!gv.isConst) gSet.insert(gv.name);
+                }
+            }
+            for (const auto& decl : mod->ast->decls) {
+                if (decl->kind != DeclKind::Function) continue;
+                const auto& fn = static_cast<const FunctionDecl&>(*decl);
+                if (!fn.typeParams.empty()) continue;
+                CallableInfo ci;
+                ci.key = fn.name;
+                auto sit = modScope->symbols.find(fn.name);
+                if (sit != modScope->symbols.end() && sit->second.type) {
+                    ci.paramTypes = sit->second.type->paramTypes;
+                    if (!sit->second.mangledName.empty()) ci.altKey = sit->second.mangledName;
+                }
+                for (const auto& p : fn.params) ci.paramNames.push_back(p.name);
+                ci.fn = &fn;
+                ci.globals = &gSet;
+                ci.isExtern = fn.isExtern || !fn.body;
+                // Direct mutual-exclusion contract for any function with >= 2 mutable ref params.
+                for (size_t i = 0; i < ci.paramTypes.size(); ++i) {
+                    if (!ci.paramTypes[i] || !ci.paramTypes[i]->isReference() || ci.paramTypes[i]->isConstRef) continue;
+                    for (size_t j = i + 1; j < ci.paramTypes.size(); ++j) {
+                        if (ci.paramTypes[j] && ci.paramTypes[j]->isReference() && !ci.paramTypes[j]->isConstRef) {
+                            ci.requiresDisjointParams.insert({static_cast<int>(i), static_cast<int>(j)});
+                        }
+                    }
+                }
+                size_t idx = callables.size();
+                if (!ci.altKey.empty()) nameToIdx[ci.altKey] = idx;
+                if (!nameToIdx.count(ci.key)) nameToIdx[ci.key] = idx;
+                callables.push_back(std::move(ci));
+            }
+        }
+
+        auto resolveCallee = [&](const std::string& rawName) -> int {
+            auto it = nameToIdx.find(rawName);
+            if (it != nameToIdx.end()) return static_cast<int>(it->second);
+            size_t pos = rawName.rfind("::");
+            if (pos != std::string::npos) {
+                std::string tail = rawName.substr(pos + 2);
+                auto it2 = nameToIdx.find(tail);
+                if (it2 != nameToIdx.end()) return static_cast<int>(it2->second);
+            }
+            return -1;
+        };
+
+        bool changed = true;
+        int outerIters = 0;
+        while (changed && outerIters++ < 64) {
+            changed = false;
+            for (size_t ciIdx = 0; ciIdx < callables.size(); ++ciIdx) {
+                auto& ci = callables[ciIdx];
+                if (ci.isExtern || !ci.fn || !ci.fn->body) continue;
+
+                std::unordered_map<std::string, std::set<int>> varToParams;
+                std::unordered_map<std::string, bool> varIsGlobal;
+                std::unordered_set<std::string> localNames;
+                for (size_t pi = 0; pi < ci.paramNames.size(); ++pi) {
+                    const Type* pTy = (pi < ci.paramTypes.size()) ? ci.paramTypes[pi] : nullptr;
+                    localNames.insert(ci.paramNames[pi]);
+                    if (!pTy || pTy->isReference() || pTy->isArrayView() || pTy->isPointer() || pTy->isArray() || pTy->canContainBorrow()) {
+                        varToParams[ci.paramNames[pi]].insert(static_cast<int>(pi));
+                    }
+                }
+
+                auto gatherOrigins = [&](const ast::Expr* e, std::set<int>& pOut, bool& gOut) {
+                    std::function<void(const ast::Expr*)> go = [&](const ast::Expr* cur) {
+                        if (!cur) return;
+                        switch (cur->kind) {
+                            case ExprKind::Identifier: {
+                                const std::string& n = static_cast<const IdentifierExpr*>(cur)->name;
+                                auto itP = varToParams.find(n);
+                                if (itP != varToParams.end()) pOut.insert(itP->second.begin(), itP->second.end());
+                                if (varIsGlobal[n] || (!localNames.count(n) && ci.globals && ci.globals->count(n))) {
+                                    gOut = true;
+                                }
+                                break;
+                            }
+                            case ExprKind::Index:
+                                go(static_cast<const IndexExpr*>(cur)->array.get());
+                                break;
+                            case ExprKind::Field:
+                                go(static_cast<const FieldExpr*>(cur)->object.get());
+                                break;
+                            case ExprKind::TupleIndex:
+                                go(static_cast<const TupleIndexExpr*>(cur)->tuple.get());
+                                break;
+                            case ExprKind::Unary: {
+                                auto& u = static_cast<const UnaryExpr&>(*cur);
+                                if (u.op == UnaryOp::AddrOf || u.op == UnaryOp::Deref) go(u.operand.get());
+                                break;
+                            }
+                            case ExprKind::Cast:
+                                go(static_cast<const CastExpr*>(cur)->operand.get());
+                                break;
+                            case ExprKind::Ternary: {
+                                auto& t = static_cast<const TernaryExpr&>(*cur);
+                                go(t.thenExpr.get());
+                                go(t.elseExpr.get());
+                                break;
+                            }
+                            case ExprKind::Binary: {
+                                auto& b = static_cast<const BinaryExpr&>(*cur);
+                                if (b.op == BinaryOp::Add || b.op == BinaryOp::Sub) {
+                                    go(b.lhs.get());
+                                    go(b.rhs.get());
+                                }
+                                break;
+                            }
+                            case ExprKind::Call: {
+                                auto& c = static_cast<const CallExpr&>(*cur);
+                                if (c.callee == "move" && c.args.size() == 1) go(c.args[0].get());
+                                break;
+                            }
+                            default:
+                                break;
+                        }
+                    };
+                    go(e);
+                };
+
+                auto markWrite = [&](const ast::Expr* target) {
+                    if (!target) return;
+                    std::set<int> pSet;
+                    bool gHit = false;
+                    gatherOrigins(target, pSet, gHit);
+                    if (gHit && !ci.writesGlobals) { ci.writesGlobals = true; changed = true; }
+                    for (int p : pSet) {
+                        if (ci.mutatesParams.insert(p).second) changed = true;
+                    }
+                };
+                auto markRead = [&](const ast::Expr* expr) {
+                    if (!expr) return;
+                    std::set<int> pSet;
+                    bool gHit = false;
+                    gatherOrigins(expr, pSet, gHit);
+                    for (int p : pSet) {
+                        if (ci.readsSliceParams.insert(p).second) changed = true;
+                    }
+                };
+
+                bool localChanged = true;
+                int localIters = 0;
+                std::function<void(const ast::Expr*)> walkExpr = [&](const ast::Expr* e) {
+                    if (!e) return;
+                    switch (e->kind) {
+                        case ExprKind::Assign: {
+                            auto& ae = static_cast<const AssignExpr&>(*e);
+                            markWrite(ae.target.get());
+                            walkExpr(ae.value.get());
+                            if (ae.target && ae.target->kind == ExprKind::Identifier) {
+                                const std::string& lName = static_cast<const IdentifierExpr*>(ae.target.get())->name;
+                                std::set<int> rP; bool rG = false;
+                                gatherOrigins(ae.value.get(), rP, rG);
+                                if (!rP.empty()) {
+                                    auto& slot = varToParams[lName];
+                                    size_t before = slot.size();
+                                    slot.insert(rP.begin(), rP.end());
+                                    if (slot.size() > before) localChanged = true;
+                                }
+                                if (rG && !varIsGlobal[lName]) { varIsGlobal[lName] = true; localChanged = true; }
+                            }
+                            break;
+                        }
+                        case ExprKind::Unary: {
+                            auto& u = static_cast<const UnaryExpr&>(*e);
+                            if (u.op == UnaryOp::PreInc || u.op == UnaryOp::PreDec ||
+                                u.op == UnaryOp::PostInc || u.op == UnaryOp::PostDec) {
+                                markWrite(u.operand.get());
+                            }
+                            walkExpr(u.operand.get());
+                            break;
+                        }
+                        case ExprKind::Index: {
+                            auto& ix = static_cast<const IndexExpr&>(*e);
+                            markRead(ix.array.get());
+                            walkExpr(ix.array.get());
+                            walkExpr(ix.index.get());
+                            break;
+                        }
+                        case ExprKind::Call: {
+                            auto& ce = static_cast<const CallExpr&>(*e);
+                            for (const auto& a : ce.args) walkExpr(a.get());
+                            if (ce.calleeExpr) {
+                                if (!ci.callsUnknownExternal) { ci.callsUnknownExternal = true; changed = true; }
+                                for (const auto& a : ce.args) { markWrite(a.get()); markRead(a.get()); }
+                                break;
+                            }
+                            if (isPureEffectFn(ce.callee)) break;
+                            if (ce.callee == "__builtin_memcpy" || ce.callee == "__builtin_memmove" ||
+                                ce.callee == "mem::copy" || ce.callee == "mem::move") {
+                                if (!ce.args.empty()) markWrite(ce.args[0].get());
+                                if (ce.args.size() >= 3) markRead(ce.args[2].get());
+                                break;
+                            }
+                            if (ce.callee == "__builtin_memset" || ce.callee == "mem::set" ||
+                                ce.callee == "__builtin_set_unchecked") {
+                                if (!ce.args.empty()) markWrite(ce.args[0].get());
+                                break;
+                            }
+                            if (ce.callee == "__builtin_get_unchecked") {
+                                if (!ce.args.empty()) markRead(ce.args[0].get());
+                                break;
+                            }
+                            int calleeIdx = resolveCallee(ce.callee);
+                            if (calleeIdx < 0) {
+                                if (!ci.callsUnknownExternal) { ci.callsUnknownExternal = true; changed = true; }
+                                for (const auto& a : ce.args) { markWrite(a.get()); markRead(a.get()); }
+                            } else {
+                                const auto& callee = callables[static_cast<size_t>(calleeIdx)];
+                                if (callee.isExtern && !ci.callsUnknownExternal) {
+                                    ci.callsUnknownExternal = true;
+                                    changed = true;
+                                }
+                                if (callee.writesGlobals && !ci.writesGlobals) { ci.writesGlobals = true; changed = true; }
+                                if (callee.callsUnknownExternal && !ci.callsUnknownExternal) { ci.callsUnknownExternal = true; changed = true; }
+                                for (int mp : callee.mutatesParams) {
+                                    if (mp >= 0 && mp < static_cast<int>(ce.args.size())) markWrite(ce.args[mp].get());
+                                }
+                                for (int rp : callee.readsSliceParams) {
+                                    if (rp >= 0 && rp < static_cast<int>(ce.args.size())) markRead(ce.args[rp].get());
+                                }
+                                for (auto [da, db] : callee.requiresDisjointParams) {
+                                    if (da < 0 || db < 0 || da >= static_cast<int>(ce.args.size()) || db >= static_cast<int>(ce.args.size())) continue;
+                                    std::set<int> pa, pb; bool ga = false, gb = false;
+                                    gatherOrigins(ce.args[da].get(), pa, ga);
+                                    gatherOrigins(ce.args[db].get(), pb, gb);
+                                    for (int x : pa) for (int y : pb) {
+                                        if (x == y) continue;
+                                        auto pr = std::make_pair(std::min(x, y), std::max(x, y));
+                                        if (ci.requiresDisjointParams.insert(pr).second) changed = true;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        case ExprKind::MethodCall: {
+                            auto& mc = static_cast<const MethodCallExpr&>(*e);
+                            walkExpr(mc.object.get());
+                            for (const auto& a : mc.args) walkExpr(a.get());
+                            if (mc.methodName != "len" && mc.methodName != "length" && mc.methodName != "size" &&
+                                mc.methodName != "is_empty" && mc.methodName != "get" && mc.methodName != "view" &&
+                                mc.methodName != "as_slice") {
+                                markWrite(mc.object.get());
+                            }
+                            break;
+                        }
+                        case ExprKind::Binary:
+                            walkExpr(static_cast<const BinaryExpr*>(e)->lhs.get());
+                            walkExpr(static_cast<const BinaryExpr*>(e)->rhs.get());
+                            break;
+                        case ExprKind::Field:
+                            walkExpr(static_cast<const FieldExpr*>(e)->object.get());
+                            break;
+                        case ExprKind::TupleIndex:
+                            walkExpr(static_cast<const TupleIndexExpr*>(e)->tuple.get());
+                            break;
+                        case ExprKind::Cast:
+                            walkExpr(static_cast<const CastExpr*>(e)->operand.get());
+                            break;
+                        case ExprKind::Ternary:
+                            walkExpr(static_cast<const TernaryExpr*>(e)->condition.get());
+                            walkExpr(static_cast<const TernaryExpr*>(e)->thenExpr.get());
+                            walkExpr(static_cast<const TernaryExpr*>(e)->elseExpr.get());
+                            break;
+                        case ExprKind::ArrayInit:
+                            for (const auto& el : static_cast<const ArrayInitExpr*>(e)->elements) walkExpr(el.get());
+                            break;
+                        case ExprKind::Tuple:
+                            for (const auto& el : static_cast<const TupleExpr*>(e)->elements) walkExpr(el.get());
+                            break;
+                        case ExprKind::CompoundInit:
+                            for (const auto& f : static_cast<const CompoundInitExpr*>(e)->fields) walkExpr(f.value.get());
+                            break;
+                        default:
+                            break;
+                    }
+                };
+                std::function<void(const ast::Stmt&)> walkStmt = [&](const ast::Stmt& st) {
+                    switch (st.kind) {
+                        case StmtKind::Block:
+                            for (const auto& ch : static_cast<const BlockStmt&>(st).stmts) walkStmt(*ch);
+                            break;
+                        case StmtKind::VarDecl: {
+                            auto& vd = static_cast<const VarDeclStmt&>(st);
+                            localNames.insert(vd.name);
+                            walkExpr(vd.initializer.get());
+                            if (vd.initializer) {
+                                std::set<int> pSet; bool gHit = false;
+                                gatherOrigins(vd.initializer.get(), pSet, gHit);
+                                if (!pSet.empty()) {
+                                    auto& slot = varToParams[vd.name];
+                                    size_t before = slot.size();
+                                    slot.insert(pSet.begin(), pSet.end());
+                                    if (slot.size() > before) localChanged = true;
+                                }
+                                if (gHit && !varIsGlobal[vd.name]) { varIsGlobal[vd.name] = true; localChanged = true; }
+                            }
+                            break;
+                        }
+                        case StmtKind::Expr:
+                            walkExpr(static_cast<const ExprStmt&>(st).expr.get());
+                            break;
+                        case StmtKind::Return:
+                            walkExpr(static_cast<const ReturnStmt&>(st).value.get());
+                            break;
+                        case StmtKind::If: {
+                            auto& ifs = static_cast<const IfStmt&>(st);
+                            walkExpr(ifs.condition.get());
+                            if (ifs.thenBlock) walkStmt(*ifs.thenBlock);
+                            if (ifs.elseBlock) walkStmt(*ifs.elseBlock);
+                            break;
+                        }
+                        case StmtKind::While: {
+                            auto& ws = static_cast<const WhileStmt&>(st);
+                            walkExpr(ws.condition.get());
+                            if (ws.body) walkStmt(*ws.body);
+                            break;
+                        }
+                        case StmtKind::For: {
+                            auto& fs = static_cast<const ForStmt&>(st);
+                            if (fs.init) walkStmt(*fs.init);
+                            walkExpr(fs.condition.get());
+                            walkExpr(fs.increment.get());
+                            if (fs.body) walkStmt(*fs.body);
+                            break;
+                        }
+                        case StmtKind::ParallelFor: {
+                            auto& pf = static_cast<const ParallelForStmt&>(st);
+                            if (pf.init) walkStmt(*pf.init);
+                            walkExpr(pf.condition.get());
+                            walkExpr(pf.increment.get());
+                            if (pf.body) walkStmt(*pf.body);
+                            break;
+                        }
+                        case StmtKind::Switch: {
+                            auto& sw = static_cast<const SwitchStmt&>(st);
+                            walkExpr(sw.condition.get());
+                            for (const auto& c : sw.cases)
+                                for (const auto& cs : c.body) walkStmt(*cs);
+                            break;
+                        }
+                        case StmtKind::Match: {
+                            auto& ms = static_cast<const MatchStmt&>(st);
+                            walkExpr(ms.expr.get());
+                            for (const auto& arm : ms.cases)
+                                if (arm.body) walkStmt(*arm.body);
+                            break;
+                        }
+                        case StmtKind::Defer:
+                            if (static_cast<const DeferStmt&>(st).body) walkStmt(*static_cast<const DeferStmt&>(st).body);
+                            break;
+                        case StmtKind::Region:
+                            if (static_cast<const RegionStmt&>(st).body) walkStmt(*static_cast<const RegionStmt&>(st).body);
+                            break;
+                        default:
+                            break;
+                    }
+                };
+                while (localChanged && localIters++ < 16) {
+                    localChanged = false;
+                    walkStmt(*ci.fn->body);
+                }
+            }
+        }
+
+        for (const auto& ci : callables) {
+            if (ci.isExtern) continue;
+            auto registerEffects = [&](const std::string& name) {
+                FunctionBorrowSummary s;
+                if (auto* existing = checker_.getFunctionSummary(name)) s = *existing;
+                s.functionName = name;
+                s.effectsComputed = true;
+                s.writesGlobals = ci.writesGlobals;
+                s.callsUnknownExternal = ci.callsUnknownExternal;
+                s.mutatesParams.assign(ci.mutatesParams.begin(), ci.mutatesParams.end());
+                s.readsSliceParams.assign(ci.readsSliceParams.begin(), ci.readsSliceParams.end());
+                s.requiresDisjointParams.assign(ci.requiresDisjointParams.begin(), ci.requiresDisjointParams.end());
+                checker_.registerFunctionSummary(name, std::move(s));
+            };
+            registerEffects(ci.key);
+            if (!ci.altKey.empty() && ci.altKey != ci.key) registerEffects(ci.altKey);
+        }
     }
 
     // Pass 5: Check global constant/variable initializers and function bodies per module.

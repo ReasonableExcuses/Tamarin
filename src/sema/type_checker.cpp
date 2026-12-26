@@ -1140,6 +1140,7 @@ const Type* TypeChecker::instantiateGenericFunction(
     auto savedPforReads = parallelLoopReadArrays_;
     auto savedPforBaseReads = parallelLoopBaseReadOwner_;
     auto savedPforBaseWrites = parallelLoopBaseWriteOwner_;
+    auto savedPforDisjointSlices = parallelLoopDisjointSliceRoot_;
     auto savedTaskScopes = std::move(taskScopeStack_);
 
     auto modIt = genericFuncModules_.find(&tmpl);
@@ -1161,6 +1162,7 @@ const Type* TypeChecker::instantiateGenericFunction(
     parallelLoopReadArrays_.clear();
     parallelLoopBaseReadOwner_.clear();
     parallelLoopBaseWriteOwner_.clear();
+    parallelLoopDisjointSliceRoot_.clear();
     taskScopeStack_.clear();
 
     TypeSubstMap subst;
@@ -1315,6 +1317,7 @@ const Type* TypeChecker::instantiateGenericFunction(
     parallelLoopReadArrays_ = std::move(savedPforReads);
     parallelLoopBaseReadOwner_ = std::move(savedPforBaseReads);
     parallelLoopBaseWriteOwner_ = std::move(savedPforBaseWrites);
+    parallelLoopDisjointSliceRoot_ = std::move(savedPforDisjointSlices);
     taskScopeStack_ = std::move(savedTaskScopes);
 
     if (activeProgram_) {
@@ -1625,6 +1628,17 @@ bool TypeChecker::doesRegionOutlive(uint64_t srcRegion, uint64_t destRegion) con
 }
 
 void TypeChecker::registerFunctionSummary(const std::string& name, FunctionBorrowSummary summary) {
+    if (!summary.effectsComputed) {
+        auto it = functionSummaries_.find(name);
+        if (it != functionSummaries_.end() && it->second.effectsComputed) {
+            summary.effectsComputed = true;
+            summary.writesGlobals = it->second.writesGlobals;
+            summary.callsUnknownExternal = it->second.callsUnknownExternal;
+            summary.mutatesParams = it->second.mutatesParams;
+            summary.readsSliceParams = it->second.readsSliceParams;
+            summary.requiresDisjointParams = it->second.requiresDisjointParams;
+        }
+    }
     functionSummaries_[name] = std::move(summary);
 }
 
@@ -2382,6 +2396,79 @@ void TypeChecker::checkSpawnConflict(const SpawnEffects& newFx, bool isInLoop, S
             }
         }
     }
+}
+
+bool TypeChecker::isDisjointParallelSliceRange(const ast::Expr* rangeExpr) const {
+    if (!rangeExpr || rangeExpr->kind != ExprKind::Range) return false;
+    auto& re = static_cast<const RangeExpr&>(*rangeExpr);
+    if (!re.start || !re.end) return false;
+    auto getConstIntVal = [&](const ast::Expr* e, int64_t& out) -> bool {
+        if (!e) return false;
+        if (e->kind == ExprKind::IntLiteral) {
+            out = static_cast<int64_t>(static_cast<const IntLiteralExpr*>(e)->value);
+            return true;
+        }
+        if (e->kind == ExprKind::Identifier) {
+            auto s = syms_.lookup(static_cast<const IdentifierExpr*>(e)->name);
+            if (s && s->isConst && s->constIntValue.has_value()) {
+                out = *s->constIntValue;
+                return true;
+            }
+        }
+        return false;
+    };
+    auto isIndMulK = [&](const ast::Expr* e, std::string& indOut, int64_t& kOut) -> bool {
+        if (!e) return false;
+        if (e->kind == ExprKind::Identifier) {
+            const std::string& n = static_cast<const IdentifierExpr*>(e)->name;
+            if (parallelLoopInductionVars_.count(n)) { indOut = n; kOut = 1; return true; }
+            return false;
+        }
+        if (e->kind == ExprKind::Binary && static_cast<const BinaryExpr*>(e)->op == BinaryOp::Mul) {
+            auto& b = static_cast<const BinaryExpr&>(*e);
+            int64_t k = 0;
+            if (b.lhs && b.lhs->kind == ExprKind::Identifier &&
+                parallelLoopInductionVars_.count(static_cast<const IdentifierExpr*>(b.lhs.get())->name) &&
+                getConstIntVal(b.rhs.get(), k) && k > 0) {
+                indOut = static_cast<const IdentifierExpr*>(b.lhs.get())->name;
+                kOut = k;
+                return true;
+            }
+            if (b.rhs && b.rhs->kind == ExprKind::Identifier &&
+                parallelLoopInductionVars_.count(static_cast<const IdentifierExpr*>(b.rhs.get())->name) &&
+                getConstIntVal(b.lhs.get(), k) && k > 0) {
+                indOut = static_cast<const IdentifierExpr*>(b.rhs.get())->name;
+                kOut = k;
+                return true;
+            }
+        }
+        return false;
+    };
+    std::string ind;
+    int64_t k = 0;
+    if (!isIndMulK(re.start.get(), ind, k)) return false;
+    if (re.end->kind == ExprKind::Binary) {
+        auto& eb = static_cast<const BinaryExpr&>(*re.end);
+        int64_t c = 0;
+        if (eb.op == BinaryOp::Add && getConstIntVal(eb.rhs.get(), c) && c == k) {
+            std::string ind2; int64_t k2 = 0;
+            if (isIndMulK(eb.lhs.get(), ind2, k2) && ind2 == ind && k2 == k) return true;
+        }
+        if (eb.op == BinaryOp::Mul) {
+            int64_t k2 = 0;
+            auto checkIndPlus1 = [&](const ast::Expr* p) {
+                if (!p || p->kind != ExprKind::Binary || static_cast<const BinaryExpr*>(p)->op != BinaryOp::Add) return false;
+                auto& pb = static_cast<const BinaryExpr&>(*p);
+                int64_t one = 0;
+                return pb.lhs && pb.lhs->kind == ExprKind::Identifier &&
+                       static_cast<const IdentifierExpr*>(pb.lhs.get())->name == ind &&
+                       getConstIntVal(pb.rhs.get(), one) && one == 1;
+            };
+            if (checkIndPlus1(eb.lhs.get()) && getConstIntVal(eb.rhs.get(), k2) && k2 == k) return true;
+            if (checkIndPlus1(eb.rhs.get()) && getConstIntVal(eb.lhs.get(), k2) && k2 == k) return true;
+        }
+    }
+    return false;
 }
 
 void TypeChecker::recordParallelRead(const ast::Expr* expr) {
@@ -6883,6 +6970,118 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
         summary = getFunctionSummary(sym->mangledName);
     }
 
+    // Group B: Transitive parallel-for data-race effect enforcement (Bugs #10–#11).
+    if (parallelLoopScopeDepth_ > 0 && summary && summary->effectsComputed) {
+        auto isPureMathName = [](const std::string& n) {
+            size_t pos = n.rfind("::");
+            std::string base = (pos == std::string::npos) ? n : n.substr(pos + 2);
+            static const std::unordered_set<std::string> kPure = {
+                "sqrt", "sqrtf", "sin", "sinf", "cos", "cosf", "tan", "tanf",
+                "asin", "asinf", "acos", "acosf", "atan", "atanf", "atan2", "atan2f",
+                "pow", "powf", "exp", "expf", "log", "logf", "log10", "log10f",
+                "floor", "floorf", "ceil", "ceilf", "round", "roundf", "trunc", "truncf",
+                "fabs", "fabsf", "fabsd", "fma", "fmaf", "min", "max", "fmin", "fmax", "abs",
+                "ctz", "__builtin_ctz", "clz", "__builtin_clz", "popcount", "popcnt",
+                "bitrev", "bitreverse", "bswap", "__builtin_hash", "hash",
+                "reduce_add", "dot_product", "len", "length", "move"
+            };
+            return kPure.count(base) > 0;
+        };
+        if (!isPureMathName(expr.callee)) {
+            if (summary->writesGlobals) {
+                diag_.report(expr.loc, Severity::Error,
+                             "data-race safety violation: cannot call '" + expr.callee +
+                             "' inside parallel loop because it may mutate global state");
+            }
+            if (summary->callsUnknownExternal) {
+                diag_.report(expr.loc, Severity::Error,
+                             "data-race safety violation: cannot call '" + expr.callee +
+                             "' inside parallel loop because it invokes an external or unverified function");
+            }
+            auto isDisjointParallelArg = [&](const ast::Expr* arg, std::string& outRoot, bool& outIsWholeOuter) -> bool {
+                outRoot.clear();
+                outIsWholeOuter = false;
+                if (!arg) return true;
+                if (arg->kind == ExprKind::Identifier) {
+                    const std::string& n = static_cast<const IdentifierExpr*>(arg)->name;
+                    auto itD = parallelLoopDisjointSliceRoot_.find(n);
+                    if (itD != parallelLoopDisjointSliceRoot_.end()) {
+                        outRoot = itD->second;
+                        return true;
+                    }
+                    size_t depth = syms_.lookupScopeDepth(n);
+                    if (depth >= parallelLoopScopeDepth_) return true; // Loop-local variable
+                    outRoot = n;
+                    outIsWholeOuter = true;
+                    return false;
+                }
+                if (arg->kind == ExprKind::Index) {
+                    auto& ix = static_cast<const IndexExpr&>(*arg);
+                    if (ix.array && ix.array->kind == ExprKind::Identifier) {
+                        outRoot = static_cast<const IdentifierExpr*>(ix.array.get())->name;
+                        size_t depth = syms_.lookupScopeDepth(outRoot);
+                        if (depth >= parallelLoopScopeDepth_) return true;
+                        if (ix.index && ix.index->kind == ExprKind::Range) {
+                            if (isDisjointParallelSliceRange(ix.index.get())) return true;
+                            outIsWholeOuter = true;
+                            return false;
+                        }
+                        if (ix.index && ix.index->kind == ExprKind::Identifier &&
+                            parallelLoopInductionVars_.count(static_cast<const IdentifierExpr*>(ix.index.get())->name)) {
+                            return true;
+                        }
+                        if (ix.index && ix.index->kind == ExprKind::Binary) {
+                            auto& b = static_cast<const BinaryExpr&>(*ix.index);
+                            if ((b.op == BinaryOp::Add || b.op == BinaryOp::Sub) &&
+                                b.lhs && b.lhs->kind == ExprKind::Identifier &&
+                                parallelLoopInductionVars_.count(static_cast<const IdentifierExpr*>(b.lhs.get())->name) &&
+                                b.rhs && b.rhs->kind == ExprKind::IntLiteral) {
+                                return true;
+                            }
+                        }
+                        outIsWholeOuter = true;
+                        return false;
+                    }
+                }
+                return true;
+            };
+            for (int pIdx : summary->mutatesParams) {
+                if (pIdx < 0 || pIdx >= static_cast<int>(expr.args.size())) continue;
+                std::string root;
+                bool isWholeOuter = false;
+                if (!isDisjointParallelArg(expr.args[pIdx].get(), root, isWholeOuter)) {
+                    diag_.report(expr.args[pIdx]->loc, Severity::Error,
+                                 "data-race safety violation: cannot pass shared slice or reference '" + root +
+                                 "' to mutating helper '" + expr.callee + "' inside parallel loop");
+                } else if (!root.empty()) {
+                    auto pIt = parallelLoopDisjointSliceRoot_.find(expr.args[pIdx]->kind == ExprKind::Identifier
+                        ? static_cast<const IdentifierExpr*>(expr.args[pIdx].get())->name : "");
+                    bool isDisjSlice = (pIt != parallelLoopDisjointSliceRoot_.end()) ||
+                                       (expr.args[pIdx]->kind == ExprKind::Index &&
+                                        static_cast<const IndexExpr*>(expr.args[pIdx].get())->index &&
+                                        static_cast<const IndexExpr*>(expr.args[pIdx].get())->index->kind == ExprKind::Range);
+                    if (!isDisjSlice) {
+                        parallelLoopWrittenArrays_.insert(root);
+                    }
+                }
+            }
+            for (int pIdx : summary->readsSliceParams) {
+                if (pIdx < 0 || pIdx >= static_cast<int>(expr.args.size())) continue;
+                std::string root;
+                bool isWholeOuter = false;
+                isDisjointParallelArg(expr.args[pIdx].get(), root, isWholeOuter);
+                if (isWholeOuter && !root.empty()) {
+                    if (parallelLoopWrittenArrays_.count(root)) {
+                        diag_.report(expr.args[pIdx]->loc, Severity::Error,
+                                     "data-race safety violation: helper '" + expr.callee +
+                                     "' reads shared slice/array '" + root + "' that is written in parallel loop");
+                    }
+                    parallelLoopReadArrays_.insert(root);
+                }
+            }
+        }
+    }
+
     bool isExternal = (summary && summary->isExternal);
     if (!summary && sym) {
         isExternal = false;
@@ -9918,6 +10117,15 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
             }
 
             setVarProvenance(v.name, symProv);
+            if (parallelLoopScopeDepth_ > 0 && varTy && varTy->isArrayView() &&
+                v.initializer && v.initializer->kind == ExprKind::Index) {
+                auto& ix = static_cast<const IndexExpr&>(*v.initializer);
+                if (ix.array && ix.array->kind == ExprKind::Identifier &&
+                    isDisjointParallelSliceRange(ix.index.get())) {
+                    parallelLoopDisjointSliceRoot_[v.name] =
+                        static_cast<const IdentifierExpr*>(ix.array.get())->name;
+                }
+            }
 
             if (v.initializer && !varTy->isReference()) {
                 registerBorrowsInInitializer(v.name, varTy, v.initializer.get(), syms_.depth(), v.loc);
@@ -10505,10 +10713,12 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
             auto savedReadArrays = parallelLoopReadArrays_;
             auto savedBaseReads = parallelLoopBaseReadOwner_;
             auto savedBaseWrites = parallelLoopBaseWriteOwner_;
+            auto savedDisjointSlices = parallelLoopDisjointSliceRoot_;
             parallelLoopWrittenArrays_.clear();
             parallelLoopReadArrays_.clear();
             parallelLoopBaseReadOwner_.clear();
             parallelLoopBaseWriteOwner_.clear();
+            parallelLoopDisjointSliceRoot_.clear();
 
             std::vector<std::string> registeredReductions;
             for (const auto& r : pf.reductions) {
@@ -10787,6 +10997,7 @@ void TypeChecker::checkStmt(ast::Stmt& stmt, const Type* currentFuncReturnType) 
             parallelLoopReadArrays_ = savedReadArrays;
             parallelLoopBaseReadOwner_ = savedBaseReads;
             parallelLoopBaseWriteOwner_ = savedBaseWrites;
+            parallelLoopDisjointSliceRoot_ = savedDisjointSlices;
             popScope();
             syms_.popScope();
 

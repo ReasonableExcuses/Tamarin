@@ -556,7 +556,6 @@ static Arbiter make_empty_arbiter() {
 }
 
 static long step_island(
-    int isl,
     Body allBodies[],
     Arbiter prevArbs[],
     int prevHash[],
@@ -564,9 +563,9 @@ static long step_island(
     int curHash[],
     int prevCount[]
 ) {
-    int bBase = isl * MAX_BODIES;
-    int aBase = isl * MAX_ARBITERS;
-    int hBase = isl * HASH_SIZE;
+    int bBase = 0;
+    int aBase = 0;
+    int hBase = 0;
 
     // Clear current frame arbiter hash table.
     for (int i = 0; i < HASH_SIZE; ++i) {
@@ -691,7 +690,7 @@ static long step_island(
     for (int k = 0; k < curCount; ++k) {
         prevArbs[aBase + k] = curArbs[aBase + k];
     }
-    prevCount[isl] = curCount;
+    prevCount[0] = curCount;
     return contactSum;
 }
 
@@ -731,14 +730,26 @@ int main() {
     if (useParallel) {
         for (int s = 0; s < NUM_STEPS; ++s) {
             parallel for (int isl = 0; isl < NUM_ISLANDS; ++isl) {
-                long nc = step_island(isl, allBodies, prevArbs, prevHash, curArbs, curHash, prevCount);
+                Body bodies[] = allBodies[(isl * MAX_BODIES)..((isl + 1) * MAX_BODIES)];
+                Arbiter pArbs[] = prevArbs[(isl * MAX_ARBITERS)..((isl + 1) * MAX_ARBITERS)];
+                int pHash[] = prevHash[(isl * HASH_SIZE)..((isl + 1) * HASH_SIZE)];
+                Arbiter cArbs[] = curArbs[(isl * MAX_ARBITERS)..((isl + 1) * MAX_ARBITERS)];
+                int cHash[] = curHash[(isl * HASH_SIZE)..((isl + 1) * HASH_SIZE)];
+                int pCnt[] = prevCount[isl..(isl + 1)];
+                long nc = step_island(bodies, pArbs, pHash, cArbs, cHash, pCnt);
                 islContacts[isl] = islContacts[isl] + nc;
             }
         }
     } else {
         for (int s = 0; s < NUM_STEPS; ++s) {
             for (int isl = 0; isl < NUM_ISLANDS; ++isl) {
-                long nc = step_island(isl, allBodies, prevArbs, prevHash, curArbs, curHash, prevCount);
+                Body bodies[] = allBodies[(isl * MAX_BODIES)..((isl + 1) * MAX_BODIES)];
+                Arbiter pArbs[] = prevArbs[(isl * MAX_ARBITERS)..((isl + 1) * MAX_ARBITERS)];
+                int pHash[] = prevHash[(isl * HASH_SIZE)..((isl + 1) * HASH_SIZE)];
+                Arbiter cArbs[] = curArbs[(isl * MAX_ARBITERS)..((isl + 1) * MAX_ARBITERS)];
+                int cHash[] = curHash[(isl * HASH_SIZE)..((isl + 1) * HASH_SIZE)];
+                int pCnt[] = prevCount[isl..(isl + 1)];
+                long nc = step_island(bodies, pArbs, pHash, cArbs, cHash, pCnt);
                 islContacts[isl] = islContacts[isl] + nc;
             }
         }

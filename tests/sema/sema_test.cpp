@@ -4885,6 +4885,88 @@ TAMARIN_TEST(Sema, V130DanglingMoveAndStructRefReturn) {
     return true;
 }
 
+TAMARIN_TEST(Sema, V130ParallelForTransitiveEffects) {
+    // Bug #11 (r2_22): direct global scalar mutation via helper.
+    EXPECT_TRUE(expectSemaRejects(
+        "int g_count = 0;\n"
+        "void bump_g() { g_count = g_count + 1; }\n"
+        "int main() {\n"
+        "    parallel for (int i = 0; i < 16; ++i) { bump_g(); }\n"
+        "    return g_count;\n"
+        "}\n",
+        "mutate global state"));
+    // Bug #11: 2-hop helper mutation of global scalar.
+    EXPECT_TRUE(expectSemaRejects(
+        "int g_acc = 0;\n"
+        "void leaf() { g_acc = g_acc + 1; }\n"
+        "void mid() { leaf(); }\n"
+        "int main() {\n"
+        "    parallel for (int i = 0; i < 16; ++i) { mid(); }\n"
+        "    return g_acc;\n"
+        "}\n",
+        "mutate global state"));
+    // Bug #11: recursive cycle mutating global array.
+    EXPECT_TRUE(expectSemaRejects(
+        "int g_arr[16];\n"
+        "void rec_a(int n) { if (n > 0) { rec_b(n - 1); } }\n"
+        "void rec_b(int n) { g_arr[0] = n; rec_a(n); }\n"
+        "int main() {\n"
+        "    parallel for (int i = 0; i < 16; ++i) { rec_a(1); }\n"
+        "    return g_arr[0];\n"
+        "}\n",
+        "mutate global state"));
+    // Bug #11 (r3_pfor_write_via_slice_of_global): global array mutated via slice helper.
+    EXPECT_TRUE(expectSemaRejects(
+        "int g_buf[16];\n"
+        "void write_global_slice(int idx, int v) { int s[] = g_buf[0..16]; s[idx] = v; }\n"
+        "int main() {\n"
+        "    parallel for (int i = 0; i < 16; ++i) { write_global_slice(0, i); }\n"
+        "    return g_buf[0];\n"
+        "}\n",
+        "mutate global state"));
+    // Bug #10 (r2_5): helper writing non-disjoint index of outer slice.
+    EXPECT_TRUE(expectSemaRejects(
+        "void write_idx(int s[], int idx, int v) { s[idx] = v; }\n"
+        "int main() {\n"
+        "    int data[16];\n"
+        "    parallel for (int i = 0; i < 16; ++i) { write_idx(data, 0, i); }\n"
+        "    return data[0];\n"
+        "}\n",
+        "shared slice or reference"));
+    // Bug #10 (r4_pfor_helper_reads_slice_written): helper reads whole slice written in loop.
+    EXPECT_TRUE(expectSemaRejects(
+        "int sum_all(const int s[]) {\n"
+        "    int acc = 0;\n"
+        "    for (int k = 0; k < (int)len(s); ++k) { acc = acc + s[k]; }\n"
+        "    return acc;\n"
+        "}\n"
+        "int main() {\n"
+        "    int data[16];\n"
+        "    int out[16];\n"
+        "    parallel for (int i = 0; i < 16; ++i) {\n"
+        "        data[i] = i;\n"
+        "        out[i] = sum_all(data);\n"
+        "    }\n"
+        "    return out[0];\n"
+        "}\n",
+        "reads shared slice/array"));
+    // Valid: pure helper and disjoint stride-K subslice pass cleanly.
+    EXPECT_TRUE(expectSemaPasses(
+        "int pure_add(int a, int b) { return a + b; }\n"
+        "void fill_chunk(int c[], int v) {\n"
+        "    for (int k = 0; k < (int)len(c); ++k) { c[k] = v + k; }\n"
+        "}\n"
+        "int main() {\n"
+        "    int data[64];\n"
+        "    parallel for (int i = 0; i < 16; ++i) {\n"
+        "        int chunk[] = data[(i * 4)..((i + 1) * 4)];\n"
+        "        fill_chunk(chunk, pure_add(i, 1));\n"
+        "    }\n"
+        "    return data[0];\n"
+        "}\n"));
+    return true;
+}
+
 
 
 
