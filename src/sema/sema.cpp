@@ -1276,6 +1276,15 @@ void Sema::checkFunctionBodies(ast::Program& prog) {
                     }
                 }
                 if (!m.isConst) {
+                    if (auto mt = recTy->findMethod(m.name)) {
+                        for (int pi : mt->paramBorrowsStoredInThis) {
+                            if (std::find(mSummary.paramBorrowsStoredInThis.begin(),
+                                          mSummary.paramBorrowsStoredInThis.end(), pi) ==
+                                mSummary.paramBorrowsStoredInThis.end()) {
+                                mSummary.paramBorrowsStoredInThis.push_back(pi);
+                            }
+                        }
+                    }
                     collectStoredParamBorrows(*m.body, checker_, mSummary.paramBorrowsStoredInThis);
                 }
                 checker_.registerFunctionSummary(methodMangled, mSummary);

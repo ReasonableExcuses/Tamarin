@@ -371,7 +371,8 @@ private:
     std::unordered_map<const ast::LambdaExpr*, std::vector<LambdaCapture>> lambdaCaptures_;
 
     bool registerBorrow(const std::string& borrower, const std::string& target, const std::string& rootTarget,
-                        bool isMutable, size_t scopeDepth, SourceLocation loc);
+                        bool isMutable, size_t scopeDepth, SourceLocation loc,
+                        bool accumulate = false);
     bool checkBorrowMutation(const std::string& targetOrRoot, const std::string& targetExprStr,
                              SourceLocation loc, const std::string& exemptBorrower = "");
     void checkCallSiteBorrowSafety(const std::string& calleeName,

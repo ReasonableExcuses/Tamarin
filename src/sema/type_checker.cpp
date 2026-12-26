@@ -5,6 +5,7 @@
 #include <iostream>
 #include <iomanip>
 #include <algorithm>
+#include <set>
 
 namespace tamarin::sema {
 
@@ -476,61 +477,6 @@ const Type* TypeChecker::finalizeRecordType(ast::StructDecl& sd) {
             thisTy->vtable[vSlot] = m.isPureVirtual ? "" : mangleMethodName(sd.name, m.name, m.params.size());
         }
 
-        std::vector<int> storedBorrowParams;
-        if (!m.isConst && m.body) {
-            std::function<void(const ast::Stmt&)> scanStored = [&](const ast::Stmt& st) {
-                if (st.kind == StmtKind::Block) {
-                    for (const auto& ch : static_cast<const BlockStmt&>(st).stmts) scanStored(*ch);
-                } else if (st.kind == StmtKind::If) {
-                    const auto& ifs = static_cast<const IfStmt&>(st);
-                    if (ifs.thenBlock) scanStored(*ifs.thenBlock);
-                    if (ifs.elseBlock) scanStored(*ifs.elseBlock);
-                } else if (st.kind == StmtKind::While) {
-                    const auto& ws = static_cast<const WhileStmt&>(st);
-                    if (ws.body) scanStored(*ws.body);
-                } else if (st.kind == StmtKind::For) {
-                    const auto& fs = static_cast<const ForStmt&>(st);
-                    if (fs.body) scanStored(*fs.body);
-                } else if (st.kind == StmtKind::Expr) {
-                    const auto* e = static_cast<const ExprStmt&>(st).expr.get();
-                    if (e && e->kind == ExprKind::Assign) {
-                        const auto& ae = static_cast<const AssignExpr&>(*e);
-                        if (ae.target && ae.target->kind == ExprKind::Field) {
-                            const auto& fe = static_cast<const FieldExpr&>(*ae.target);
-                            if (fe.object &&
-                                (fe.object->kind == ExprKind::This ||
-                                 (fe.object->kind == ExprKind::Identifier &&
-                                  static_cast<const IdentifierExpr&>(*fe.object).name == "this")) &&
-                                ae.value) {
-                                const ast::Expr* rhs = ae.value.get();
-                                if (rhs->kind == ExprKind::Index) {
-                                    rhs = static_cast<const IndexExpr*>(rhs)->array.get();
-                                } else if (rhs->kind == ExprKind::Unary &&
-                                           static_cast<const UnaryExpr*>(rhs)->op == UnaryOp::AddrOf) {
-                                    rhs = static_cast<const UnaryExpr*>(rhs)->operand.get();
-                                }
-                                if (rhs && rhs->kind == ExprKind::Identifier) {
-                                    const std::string& rName = static_cast<const IdentifierExpr&>(*rhs).name;
-                                    for (size_t pi = 0; pi < paramNames.size(); ++pi) {
-                                        if (paramNames[pi] == rName) {
-                                            const Type* pTy = (pi < paramTypes.size()) ? paramTypes[pi] : nullptr;
-                                            if (pTy && (pTy->isReference() || pTy->isArrayView() || pTy->isPointer() || pTy->canContainBorrow())) {
-                                                if (std::find(storedBorrowParams.begin(), storedBorrowParams.end(), static_cast<int>(pi)) == storedBorrowParams.end()) {
-                                                    storedBorrowParams.push_back(static_cast<int>(pi));
-                                                }
-                                            }
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            };
-            scanStored(*m.body);
-        }
-
         thisTy->methods.push_back(MethodType{
             .name = m.name,
             .definingClass = sd.name,
@@ -546,8 +492,360 @@ const Type* TypeChecker::finalizeRecordType(ast::StructDecl& sd) {
             .isUnsafe = m.isUnsafe,
             .vtableSlot = vSlot,
             .access = static_cast<int>(m.access),
-            .paramBorrowsStoredInThis = std::move(storedBorrowParams),
+            .paramBorrowsStoredInThis = {},
         });
+    }
+
+    // Transitive, fail-closed fixed-point inference of `paramBorrowsStoredInThis`
+    // across local copies, branches, loops, and `this.<helper>(...)` calls (Bugs #2–#4).
+    {
+        auto isBorrowableParamTy = [](const Type* t) {
+            return t && (t->isReference() || t->isArrayView() || t->isPointer() || t->canContainBorrow());
+        };
+        auto isThisExpr = [](const ast::Expr* e) {
+            if (!e) return false;
+            if (e->kind == ExprKind::This) return true;
+            if (e->kind == ExprKind::Identifier && static_cast<const IdentifierExpr*>(e)->name == "this") return true;
+            if (e->kind == ExprKind::Unary && static_cast<const UnaryExpr*>(e)->op == UnaryOp::Deref) {
+                const auto* op = static_cast<const UnaryExpr*>(e)->operand.get();
+                return op && (op->kind == ExprKind::This ||
+                              (op->kind == ExprKind::Identifier && static_cast<const IdentifierExpr*>(op)->name == "this"));
+            }
+            return false;
+        };
+        auto isThisTarget = [&](const ast::Expr* e) {
+            const ast::Expr* cur = e;
+            while (cur) {
+                if (cur->kind == ExprKind::Field) cur = static_cast<const FieldExpr*>(cur)->object.get();
+                else if (cur->kind == ExprKind::Index) cur = static_cast<const IndexExpr*>(cur)->array.get();
+                else if (cur->kind == ExprKind::TupleIndex) cur = static_cast<const TupleIndexExpr*>(cur)->tuple.get();
+                else break;
+            }
+            return isThisExpr(cur);
+        };
+        auto isThisFieldTarget = [&](const ast::Expr* e) {
+            return e && (e->kind == ExprKind::Field || e->kind == ExprKind::Index || e->kind == ExprKind::TupleIndex) &&
+                   isThisTarget(e);
+        };
+
+        std::vector<size_t> mIndices;
+        mIndices.reserve(sd.methods.size());
+        for (size_t i = 0; i < sd.methods.size(); ++i) {
+            size_t found = thisTy->methods.size();
+            for (size_t j = thisTy->methods.size(); j > 0; --j) {
+                auto& mt = thisTy->methods[j - 1];
+                if (mt.definingClass == sd.name && mt.name == sd.methods[i].name &&
+                    mt.paramTypes.size() == sd.methods[i].params.size()) {
+                    found = j - 1;
+                    break;
+                }
+            }
+            mIndices.push_back(found);
+        }
+
+        std::vector<std::set<int>> storedSets(sd.methods.size());
+        auto collectHelperParams = [&](const std::string& hName, size_t argCount) -> std::set<int> {
+            std::set<int> res;
+            bool matchedAny = false;
+            bool unknownOrOpaque = false;
+            for (size_t k = 0; k < sd.methods.size(); ++k) {
+                if (sd.methods[k].name != hName) continue;
+                matchedAny = true;
+                if (!sd.methods[k].body || sd.methods[k].isPureVirtual) {
+                    unknownOrOpaque = true;
+                    continue;
+                }
+                if (sd.methods[k].params.size() == argCount) {
+                    for (int p : storedSets[k]) res.insert(p);
+                }
+            }
+            if (!matchedAny || unknownOrOpaque) {
+                // Fail closed on opaque/external/pure-virtual helper calls on `this`.
+                for (size_t a = 0; a < argCount; ++a) res.insert(static_cast<int>(a));
+            }
+            return res;
+        };
+
+        bool changed = true;
+        int outerIters = 0;
+        while (changed && outerIters++ < 64) {
+            changed = false;
+            for (size_t mi = 0; mi < sd.methods.size(); ++mi) {
+                const auto& m = sd.methods[mi];
+                size_t mtIdx = mIndices[mi];
+                if (m.isConst || !m.body || mtIdx >= thisTy->methods.size()) continue;
+                const auto& mt = thisTy->methods[mtIdx];
+
+                std::unordered_map<std::string, std::set<int>> varToParams;
+                for (size_t pi = 0; pi < mt.paramNames.size(); ++pi) {
+                    const Type* pTy = (pi < mt.paramTypes.size()) ? mt.paramTypes[pi] : nullptr;
+                    if (isBorrowableParamTy(pTy)) {
+                        varToParams[mt.paramNames[pi]].insert(static_cast<int>(pi));
+                    }
+                }
+
+                std::function<void(const ast::Expr*, std::set<int>&)> gatherExprParams =
+                    [&](const ast::Expr* e, std::set<int>& out) {
+                    if (!e) return;
+                    switch (e->kind) {
+                        case ExprKind::Identifier: {
+                            auto it = varToParams.find(static_cast<const IdentifierExpr*>(e)->name);
+                            if (it != varToParams.end()) out.insert(it->second.begin(), it->second.end());
+                            break;
+                        }
+                        case ExprKind::Index: {
+                            auto& ix = static_cast<const IndexExpr*>(e)->array;
+                            gatherExprParams(ix.get(), out);
+                            break;
+                        }
+                        case ExprKind::Field:
+                            gatherExprParams(static_cast<const FieldExpr*>(e)->object.get(), out);
+                            break;
+                        case ExprKind::TupleIndex:
+                            gatherExprParams(static_cast<const TupleIndexExpr*>(e)->tuple.get(), out);
+                            break;
+                        case ExprKind::Unary: {
+                            auto& u = static_cast<const UnaryExpr&>(*e);
+                            if (u.op == UnaryOp::AddrOf || u.op == UnaryOp::Deref) {
+                                gatherExprParams(u.operand.get(), out);
+                            }
+                            break;
+                        }
+                        case ExprKind::Cast:
+                            gatherExprParams(static_cast<const CastExpr*>(e)->operand.get(), out);
+                            break;
+                        case ExprKind::Ternary: {
+                            auto& t = static_cast<const TernaryExpr&>(*e);
+                            gatherExprParams(t.thenExpr.get(), out);
+                            gatherExprParams(t.elseExpr.get(), out);
+                            break;
+                        }
+                        case ExprKind::CompoundInit:
+                            for (const auto& f : static_cast<const CompoundInitExpr*>(e)->fields)
+                                gatherExprParams(f.value.get(), out);
+                            break;
+                        case ExprKind::ArrayInit:
+                            for (const auto& el : static_cast<const ArrayInitExpr*>(e)->elements)
+                                gatherExprParams(el.get(), out);
+                            break;
+                        case ExprKind::Tuple:
+                            for (const auto& el : static_cast<const TupleExpr*>(e)->elements)
+                                gatherExprParams(el.get(), out);
+                            break;
+                        case ExprKind::Binary: {
+                            auto& b = static_cast<const BinaryExpr&>(*e);
+                            if (b.op == BinaryOp::Add || b.op == BinaryOp::Sub) {
+                                gatherExprParams(b.lhs.get(), out);
+                                gatherExprParams(b.rhs.get(), out);
+                            }
+                            break;
+                        }
+                        case ExprKind::MethodCall: {
+                            auto& mc = static_cast<const MethodCallExpr&>(*e);
+                            gatherExprParams(mc.object.get(), out);
+                            for (const auto& a : mc.args) gatherExprParams(a.get(), out);
+                            break;
+                        }
+                        case ExprKind::Call: {
+                            auto& c = static_cast<const CallExpr&>(*e);
+                            for (const auto& a : c.args) gatherExprParams(a.get(), out);
+                            break;
+                        }
+                        default:
+                            break;
+                    }
+                };
+
+                bool localChanged = true;
+                int localIters = 0;
+                std::function<void(const ast::Stmt&)> scanStmt = [&](const ast::Stmt& st) {
+                    auto handleExprSideEffects = [&](const ast::Expr* e) {
+                        if (!e) return;
+                        if (e->kind == ExprKind::Assign) {
+                            const auto& ae = static_cast<const AssignExpr&>(*e);
+                            std::set<int> rhsP;
+                            gatherExprParams(ae.value.get(), rhsP);
+                            if (isThisFieldTarget(ae.target.get())) {
+                                for (int p : rhsP) {
+                                    if (storedSets[mi].insert(p).second) changed = true;
+                                }
+                            } else if (ae.target && ae.target->kind == ExprKind::Identifier) {
+                                const std::string& lName = static_cast<const IdentifierExpr&>(*ae.target).name;
+                                auto& slot = varToParams[lName];
+                                size_t before = slot.size();
+                                slot.insert(rhsP.begin(), rhsP.end());
+                                if (slot.size() > before) localChanged = true;
+                            } else if (ae.target && (ae.target->kind == ExprKind::Field || ae.target->kind == ExprKind::Index)) {
+                                // Propagate alias flows into local struct/array fields conservatively.
+                                const ast::Expr* root = ae.target.get();
+                                while (root) {
+                                    if (root->kind == ExprKind::Field) root = static_cast<const FieldExpr*>(root)->object.get();
+                                    else if (root->kind == ExprKind::Index) root = static_cast<const IndexExpr*>(root)->array.get();
+                                    else break;
+                                }
+                                if (root && root->kind == ExprKind::Identifier) {
+                                    auto& slot = varToParams[static_cast<const IdentifierExpr*>(root)->name];
+                                    size_t before = slot.size();
+                                    slot.insert(rhsP.begin(), rhsP.end());
+                                    if (slot.size() > before) localChanged = true;
+                                }
+                            }
+                        } else if (e->kind == ExprKind::MethodCall) {
+                            const auto& mc = static_cast<const MethodCallExpr&>(*e);
+                            if (isThisExpr(mc.object.get())) {
+                                auto hParams = collectHelperParams(mc.methodName, mc.args.size());
+                                for (int hp : hParams) {
+                                    if (hp >= 0 && hp < static_cast<int>(mc.args.size())) {
+                                        std::set<int> aP;
+                                        gatherExprParams(mc.args[hp].get(), aP);
+                                        for (int p : aP) {
+                                            if (storedSets[mi].insert(p).second) changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                            for (const auto& a : mc.args) {
+                                if (a && (a->kind == ExprKind::Assign || a->kind == ExprKind::MethodCall || a->kind == ExprKind::Call)) {
+                                    // Nested side effects are handled defensively below by recursion.
+                                }
+                            }
+                        } else if (e->kind == ExprKind::Call) {
+                            const auto& ce = static_cast<const CallExpr&>(*e);
+                            bool passesThis = false;
+                            for (const auto& a : ce.args) {
+                                if (isThisExpr(a.get()) ||
+                                    (a && a->kind == ExprKind::Unary &&
+                                     static_cast<const UnaryExpr*>(a.get())->op == UnaryOp::AddrOf &&
+                                     isThisTarget(static_cast<const UnaryExpr*>(a.get())->operand.get()))) {
+                                    passesThis = true;
+                                    break;
+                                }
+                            }
+                            if (passesThis) {
+                                // Fail closed: free function receiving `this` may store any borrowable arg into `this`.
+                                for (const auto& a : ce.args) {
+                                    if (isThisExpr(a.get())) continue;
+                                    std::set<int> aP;
+                                    gatherExprParams(a.get(), aP);
+                                    for (int p : aP) {
+                                        if (storedSets[mi].insert(p).second) changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    std::function<void(const ast::Expr*)> walkExpr = [&](const ast::Expr* e) {
+                        if (!e) return;
+                        handleExprSideEffects(e);
+                        switch (e->kind) {
+                            case ExprKind::Binary:
+                                walkExpr(static_cast<const BinaryExpr*>(e)->lhs.get());
+                                walkExpr(static_cast<const BinaryExpr*>(e)->rhs.get());
+                                break;
+                            case ExprKind::Unary:
+                                walkExpr(static_cast<const UnaryExpr*>(e)->operand.get());
+                                break;
+                            case ExprKind::Assign:
+                                walkExpr(static_cast<const AssignExpr*>(e)->value.get());
+                                break;
+                            case ExprKind::Call:
+                                for (const auto& a : static_cast<const CallExpr*>(e)->args) walkExpr(a.get());
+                                break;
+                            case ExprKind::MethodCall:
+                                walkExpr(static_cast<const MethodCallExpr*>(e)->object.get());
+                                for (const auto& a : static_cast<const MethodCallExpr*>(e)->args) walkExpr(a.get());
+                                break;
+                            case ExprKind::Ternary:
+                                walkExpr(static_cast<const TernaryExpr*>(e)->condition.get());
+                                walkExpr(static_cast<const TernaryExpr*>(e)->thenExpr.get());
+                                walkExpr(static_cast<const TernaryExpr*>(e)->elseExpr.get());
+                                break;
+                            default:
+                                break;
+                        }
+                    };
+                    switch (st.kind) {
+                        case StmtKind::Block:
+                            for (const auto& ch : static_cast<const BlockStmt&>(st).stmts) scanStmt(*ch);
+                            break;
+                        case StmtKind::VarDecl: {
+                            const auto& vd = static_cast<const VarDeclStmt&>(st);
+                            walkExpr(vd.initializer.get());
+                            std::set<int> initP;
+                            gatherExprParams(vd.initializer.get(), initP);
+                            if (!initP.empty()) {
+                                auto& slot = varToParams[vd.name];
+                                size_t before = slot.size();
+                                slot.insert(initP.begin(), initP.end());
+                                if (slot.size() > before) localChanged = true;
+                            }
+                            break;
+                        }
+                        case StmtKind::Expr:
+                            walkExpr(static_cast<const ExprStmt&>(st).expr.get());
+                            break;
+                        case StmtKind::Return:
+                            walkExpr(static_cast<const ReturnStmt&>(st).value.get());
+                            break;
+                        case StmtKind::If: {
+                            const auto& ifs = static_cast<const IfStmt&>(st);
+                            walkExpr(ifs.condition.get());
+                            if (ifs.thenBlock) scanStmt(*ifs.thenBlock);
+                            if (ifs.elseBlock) scanStmt(*ifs.elseBlock);
+                            break;
+                        }
+                        case StmtKind::While: {
+                            const auto& ws = static_cast<const WhileStmt&>(st);
+                            walkExpr(ws.condition.get());
+                            if (ws.body) scanStmt(*ws.body);
+                            break;
+                        }
+                        case StmtKind::For: {
+                            const auto& fs = static_cast<const ForStmt&>(st);
+                            if (fs.init) scanStmt(*fs.init);
+                            walkExpr(fs.condition.get());
+                            walkExpr(fs.increment.get());
+                            if (fs.body) scanStmt(*fs.body);
+                            break;
+                        }
+                        case StmtKind::Switch: {
+                            const auto& sw = static_cast<const SwitchStmt&>(st);
+                            walkExpr(sw.condition.get());
+                            for (const auto& c : sw.cases)
+                                for (const auto& cs : c.body) scanStmt(*cs);
+                            break;
+                        }
+                        case StmtKind::Match: {
+                            const auto& ms = static_cast<const MatchStmt&>(st);
+                            walkExpr(ms.expr.get());
+                            for (const auto& arm : ms.cases)
+                                if (arm.body) scanStmt(*arm.body);
+                            break;
+                        }
+                        case StmtKind::Defer:
+                            if (static_cast<const DeferStmt&>(st).body)
+                                scanStmt(*static_cast<const DeferStmt&>(st).body);
+                            break;
+                        case StmtKind::Region:
+                            if (static_cast<const RegionStmt&>(st).body)
+                                scanStmt(*static_cast<const RegionStmt&>(st).body);
+                            break;
+                        default:
+                            break;
+                    }
+                };
+                while (localChanged && localIters++ < 16) {
+                    localChanged = false;
+                    scanStmt(*m.body);
+                }
+            }
+        }
+        for (size_t mi = 0; mi < sd.methods.size(); ++mi) {
+            size_t mtIdx = mIndices[mi];
+            if (mtIdx < thisTy->methods.size() && !storedSets[mi].empty()) {
+                thisTy->methods[mtIdx].paramBorrowsStoredInThis.assign(storedSets[mi].begin(), storedSets[mi].end());
+            }
+        }
     }
 
     if (!pureVirtuals.empty()) {
@@ -2877,7 +3175,8 @@ static bool borrowTargetsConflict(const std::string& targetA, const std::string&
 }
 
 bool TypeChecker::registerBorrow(const std::string& borrower, const std::string& target, const std::string& rootTarget,
-                                 bool isMutable, size_t scopeDepth, SourceLocation loc) {
+                                 bool isMutable, size_t scopeDepth, SourceLocation loc,
+                                 bool accumulate) {
     if (activeBorrowsStack_.empty()) return true;
 
     // Enforce aliasing rules: reject overlapping (mut, mut), (mut, imm), and (imm, mut)
@@ -2908,6 +3207,15 @@ bool TypeChecker::registerBorrow(const std::string& borrower, const std::string&
         for (auto& frame : activeBorrowsStack_) {
             for (auto& b : frame) {
                 if (b.borrower == borrower) {
+                    if (accumulate) {
+                        if (b.target == target && b.rootTarget == rootTarget) {
+                            b.isMutable = b.isMutable || isMutable;
+                            b.scopeDepth = std::max(b.scopeDepth, scopeDepth);
+                            b.loc = loc;
+                            return true;
+                        }
+                        continue;
+                    }
                     b.target = target;
                     b.rootTarget = rootTarget;
                     b.isMutable = isMutable;
@@ -5181,6 +5489,24 @@ const Type* TypeChecker::checkCall(CallExpr& expr) {
         const Type* varTy = sym->type->isReference() ? sym->type->elementType : sym->type;
         setExprType(&id, varTy);
         validateMoveVar(id.name, varTy ? varTy->toString() : "unknown", expr.loc);
+        // Preserve borrow/region/local-stack provenance across `move(x)` (Bug #1: `return move(doc)`).
+        ProvenanceSet moveProv = getVarProvenance(id.name);
+        auto lval = resolveLValuePath(&id);
+        if (lval.isValid && lval.bindingId > 0) {
+            moveProv.merge(getVarProvenance(lval.bindingId));
+            auto fit = bindingFieldProvenance_.find(lval.bindingId);
+            if (fit != bindingFieldProvenance_.end()) {
+                for (const auto& [fp, fprov] : fit->second) {
+                    moveProv.merge(fprov);
+                }
+            }
+        }
+        if (!moveProv.empty()) {
+            setExprProvenance(&expr, moveProv);
+            if (moveProv.hasRegion()) {
+                setExprRegionProvenance(&expr, moveProv.primaryRegionId());
+            }
+        }
         setExprType(&expr, varTy);
         return varTy;
     }
@@ -7180,6 +7506,27 @@ const Type* TypeChecker::checkCompoundInit(CompoundInitExpr& expr) {
                 adaptOptionOrResultExpr(f.value.get(), valTy, sft->type);
             }
             ProvenanceSet fProv = getExprProvenance(f.value.get());
+            // Tag reference/view struct fields initialized directly from locals or by-value params (Bug #5).
+            if (fProv.empty() && sft->type && (sft->type->isReference() || (sft->type->isArrayView() && valTy && valTy->isArray()))) {
+                const ast::Expr* rootE = f.value.get();
+                while (rootE) {
+                    if (rootE->kind == ExprKind::Unary && static_cast<const UnaryExpr*>(rootE)->op == UnaryOp::AddrOf)
+                        rootE = static_cast<const UnaryExpr*>(rootE)->operand.get();
+                    else if (rootE->kind == ExprKind::Field) rootE = static_cast<const FieldExpr*>(rootE)->object.get();
+                    else if (rootE->kind == ExprKind::Index) rootE = static_cast<const IndexExpr*>(rootE)->array.get();
+                    else if (rootE->kind == ExprKind::TupleIndex) rootE = static_cast<const TupleIndexExpr*>(rootE)->tuple.get();
+                    else break;
+                }
+                if (rootE && rootE->kind == ExprKind::Identifier) {
+                    const std::string& rName = static_cast<const IdentifierExpr*>(rootE)->name;
+                    auto rSym = syms_.lookup(rName);
+                    if (rSym && !rSym->isGlobal && (!rSym->isParameter || (rSym->type && !rSym->type->isReference() && !rSym->type->isArrayView()))) {
+                        size_t rDepth = syms_.lookupScopeDepth(rName);
+                        fProv.add(ProvenanceOrigin{ProvenanceKind::LocalStack, rDepth > 0 ? rDepth : syms_.depth(), rName});
+                        setExprProvenance(f.value.get(), fProv);
+                    }
+                }
+            }
             if (!fProv.empty()) {
                 aggregateProv.merge(fProv);
             }
@@ -7674,13 +8021,18 @@ const Type* TypeChecker::checkMethodCall(MethodCallExpr& expr) {
     }
 
     // Track borrows stored into receiver fields (e.g., JsonDocument::parse(src) storing `this.source = src`).
-    const std::vector<int>* storedBorrowIndices = nullptr;
-    if (!m->paramBorrowsStoredInThis.empty()) {
-        storedBorrowIndices = &m->paramBorrowsStoredInThis;
-    } else if (summary && !summary->paramBorrowsStoredInThis.empty()) {
-        storedBorrowIndices = &summary->paramBorrowsStoredInThis;
+    // Union both MethodType's transitive fixed-point list and any FunctionBorrowSummary entries.
+    std::vector<int> mergedStoredBorrows;
+    auto addStoredIdx = [&](int idx) {
+        if (std::find(mergedStoredBorrows.begin(), mergedStoredBorrows.end(), idx) == mergedStoredBorrows.end()) {
+            mergedStoredBorrows.push_back(idx);
+        }
+    };
+    for (int idx : m->paramBorrowsStoredInThis) addStoredIdx(idx);
+    if (summary) {
+        for (int idx : summary->paramBorrowsStoredInThis) addStoredIdx(idx);
     }
-    if (storedBorrowIndices) {
+    if (!mergedStoredBorrows.empty()) {
         auto [docPathT, docPathR] = extractBorrowTargetImpl(expr.object.get(), syms_, nullptr);
         std::string borrowerKey = docPathT.empty() ? docPathR : docPathT;
         std::string docName;
@@ -7695,7 +8047,7 @@ const Type* TypeChecker::checkMethodCall(MethodCallExpr& expr) {
         }
         if (borrowerKey.empty()) borrowerKey = docName;
         size_t docDepth = !docName.empty() ? syms_.lookupScopeDepth(docName) : 0;
-        for (int pIdx : *storedBorrowIndices) {
+        for (int pIdx : mergedStoredBorrows) {
             if (pIdx < 0 || pIdx >= static_cast<int>(expr.args.size())) continue;
             const ast::Expr* arg = expr.args[pIdx].get();
             ProvenanceSet aProv = getExprProvenance(arg);
@@ -7748,7 +8100,8 @@ const Type* TypeChecker::checkMethodCall(MethodCallExpr& expr) {
                             setVarProvenance(docName, merged);
                         }
                         registerBorrow(borrowerKey, argT.empty() ? argRoot : argT, argRoot,
-                                       /*isMutable=*/false, docDepth > 0 ? docDepth : syms_.depth(), expr.loc);
+                                       /*isMutable=*/false, docDepth > 0 ? docDepth : syms_.depth(), expr.loc,
+                                       /*accumulate=*/true);
                     }
                 }
             }

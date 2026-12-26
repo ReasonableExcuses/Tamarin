@@ -4736,6 +4736,155 @@ TAMARIN_TEST(Sema, V121P2ReleaseFieldAndNegConstIndex) {
     return true;
 }
 
+TAMARIN_TEST(Sema, V130ConditionalStoredBorrowAccumulates) {
+    // Bug #4 (1a): both branches' borrowed params must remain tracked on `d`.
+    EXPECT_TRUE(expectSemaRejects(
+        "struct Doc {\n"
+        "    const char source[];\n"
+        "    void pick(bool flag, const char a[], const char b[]) {\n"
+        "        if (flag) { this.source = a; } else { this.source = b; }\n"
+        "    }\n"
+        "    char first() const { return this.source[0]; }\n"
+        "};\n"
+        "int main() {\n"
+        "    char bufA[4] = {65, 66, 67, 68};\n"
+        "    char bufB[4] = {88, 89, 90, 87};\n"
+        "    Doc d;\n"
+        "    d.pick(true, bufA, bufB);\n"
+        "    bufA[0] = 33;\n"
+        "    return (int)d.first();\n"
+        "}\n",
+        "cannot mutate"));
+    // Branch B must also be tracked.
+    EXPECT_TRUE(expectSemaRejects(
+        "struct Doc {\n"
+        "    const char source[];\n"
+        "    void pick(bool flag, const char a[], const char b[]) {\n"
+        "        if (flag) { this.source = a; } else { this.source = b; }\n"
+        "    }\n"
+        "    char first() const { return this.source[0]; }\n"
+        "};\n"
+        "int main() {\n"
+        "    char bufA[4] = {65, 66, 67, 68};\n"
+        "    char bufB[4] = {88, 89, 90, 87};\n"
+        "    Doc d;\n"
+        "    d.pick(false, bufA, bufB);\n"
+        "    bufB[0] = 33;\n"
+        "    return (int)d.first();\n"
+        "}\n",
+        "cannot mutate"));
+    return true;
+}
+
+TAMARIN_TEST(Sema, V130TransitiveStoredBorrowInference) {
+    // Bug #2 (1b): indirect local copy before storing into `this.source`.
+    EXPECT_TRUE(expectSemaRejects(
+        "struct Doc {\n"
+        "    const char source[];\n"
+        "    void attach(const char input[]) {\n"
+        "        const char tmp[] = input;\n"
+        "        this.source = tmp;\n"
+        "    }\n"
+        "    char first() const { return this.source[0]; }\n"
+        "};\n"
+        "int main() {\n"
+        "    Doc d;\n"
+        "    if (true) {\n"
+        "        char local[4] = {65, 66, 67, 68};\n"
+        "        d.attach(local);\n"
+        "    }\n"
+        "    return (int)d.first();\n"
+        "}\n",
+        "shorter-lived"));
+    // Bug #3 (1c): helper method declared AFTER caller still propagates transitively.
+    EXPECT_TRUE(expectSemaRejects(
+        "struct Doc {\n"
+        "    const char source[];\n"
+        "    void attach_via_helper(const char input[]) { this.set_raw(input); }\n"
+        "    void set_raw(const char raw[]) { this.source = raw; }\n"
+        "    char first() const { return this.source[0]; }\n"
+        "};\n"
+        "int main() {\n"
+        "    Doc d;\n"
+        "    if (true) {\n"
+        "        char local[4] = {72, 69, 76, 76};\n"
+        "        d.attach_via_helper(local);\n"
+        "    }\n"
+        "    return (int)d.first();\n"
+        "}\n",
+        "shorter-lived"));
+    // Bug #2 (r2_2): indirect hold of Vec::as_slice() blocks mutating Vec.
+    EXPECT_TRUE(expectSemaRejects(
+        "struct OwnedBuf {\n"
+        "    int[] data;\n"
+        "    int len;\n"
+        "    void init() { this.len = 0; }\n"
+        "    void push(int x) { this.len = this.len + 1; }\n"
+        "    void release() { this.len = 0; }\n"
+        "    const int[] as_slice() const { return this.data; }\n"
+        "    ~OwnedBuf() {}\n"
+        "};\n"
+        "struct SliceHolder {\n"
+        "    const int[] s;\n"
+        "    void hold(const int[] input) { const int[] tmp = input; this.s = tmp; }\n"
+        "};\n"
+        "int main() {\n"
+        "    OwnedBuf v;\n"
+        "    v.init();\n"
+        "    v.push(42);\n"
+        "    SliceHolder h;\n"
+        "    h.hold(v.as_slice());\n"
+        "    v.release();\n"
+        "    return h.s[0];\n"
+        "}\n",
+        "while active borrow"));
+    return true;
+}
+
+TAMARIN_TEST(Sema, V130DanglingMoveAndStructRefReturn) {
+    // Bug #1 (r2_1 / 1e): returning `move(doc)` when `doc` borrows a local owning buffer.
+    EXPECT_TRUE(expectSemaRejects(
+        "struct SrcStr {\n"
+        "    char[] data;\n"
+        "    void init() {}\n"
+        "    const char[] view() const { return this.data; }\n"
+        "    ~SrcStr() {}\n"
+        "};\n"
+        "struct ViewDoc {\n"
+        "    const char[] source;\n"
+        "    void init() {}\n"
+        "    void parse(const char src[]) { this.source = src; }\n"
+        "    ~ViewDoc() {}\n"
+        "};\n"
+        "ViewDoc build_dangling() {\n"
+        "    SrcStr s;\n"
+        "    s.init();\n"
+        "    ViewDoc doc;\n"
+        "    doc.init();\n"
+        "    doc.parse(s.view());\n"
+        "    return move(doc);\n"
+        "}\n"
+        "int main() {\n"
+        "    ViewDoc d = build_dangling();\n"
+        "    return 0;\n"
+        "}\n",
+        "cannot return struct"));
+    // Bug #5: returning struct holding `const int&` bound to a local via compound init.
+    EXPECT_TRUE(expectSemaRejects(
+        "struct View { const int& r; };\n"
+        "View bad() {\n"
+        "    int x = 42;\n"
+        "    View v = { x };\n"
+        "    return v;\n"
+        "}\n"
+        "int main() {\n"
+        "    View v = bad();\n"
+        "    return v.r;\n"
+        "}\n",
+        "cannot return struct"));
+    return true;
+}
+
 
 
 

@@ -53,6 +53,9 @@ public struct JsonNode {
 
 public struct JsonDocument {
     const char source[];
+    char owned_buf[];
+    int owned_len;
+    int owned_cap;
     JsonNode nodes[];
     int node_count;
     int node_capacity;
@@ -62,6 +65,8 @@ public struct JsonDocument {
     int decoded_cap;
 
     void init() {
+        this.owned_len = 0;
+        this.owned_cap = 0;
         this.node_capacity = 32;
         this.node_count = 0;
         this.root_node = -1;
@@ -76,6 +81,15 @@ public struct JsonDocument {
     }
 
     void release() {
+        if (this.owned_cap > 0) {
+            // SAFETY: owned_cap > 0 guarantees owned_buf is a live owned heap allocation.
+            unsafe {
+                __builtin_free(this.owned_buf);
+                this.owned_buf = __builtin_alloc<char>(0);
+            }
+            this.owned_cap = 0;
+            this.owned_len = 0;
+        }
         if (this.node_capacity > 0) {
             // SAFETY: node_capacity > 0 guarantees nodes is a live owned heap allocation.
             unsafe {
@@ -214,12 +228,10 @@ public struct JsonDocument {
         }
     }
 
-    bool parse(const char input[]) {
-        this.source = input;
+    bool parse_from_source(int slen) {
         this.node_count = 0;
         this.decoded_len = 0;
         this.root_node = -1;
-        int slen = (int)len(input);
         int pos = 0;
         this.skip_whitespace(pos, slen);
         if (pos >= slen) {
@@ -237,6 +249,48 @@ public struct JsonDocument {
         }
         this.root_node = root;
         return true;
+    }
+
+    bool parse(const char input[]) {
+        if (this.owned_cap > 0) {
+            // SAFETY: owned_cap > 0 guarantees owned_buf is a live owned heap allocation.
+            unsafe {
+                __builtin_free(this.owned_buf);
+                this.owned_buf = __builtin_alloc<char>(0);
+            }
+            this.owned_cap = 0;
+            this.owned_len = 0;
+        }
+        this.source = input;
+        return this.parse_from_source((int)len(input));
+    }
+
+    // Takes ownership of `input`, copies its bytes into an internal owned buffer,
+    // and frees `input` on return. Resulting JsonDocument has no external borrows
+    // and can be safely returned from functions.
+    bool parse_owned(str::String input) {
+        if (this.owned_cap > 0) {
+            // SAFETY: owned_cap > 0 guarantees owned_buf is a live owned heap allocation.
+            unsafe {
+                __builtin_free(this.owned_buf);
+                this.owned_buf = __builtin_alloc<char>(0);
+            }
+            this.owned_cap = 0;
+            this.owned_len = 0;
+        }
+        const char src[] = input.view();
+        int slen = (int)len(src);
+        if (slen > 0) {
+            // SAFETY: slen > 0; memcpy copies exact slen bytes from live input.view().
+            unsafe { this.owned_buf = __builtin_alloc<char>(slen); }
+            __builtin_memcpy<char>(this.owned_buf, 0, src, 0, slen);
+            this.owned_cap = slen;
+            this.owned_len = slen;
+            this.source = this.owned_buf[0..slen];
+        } else {
+            this.source = "";
+        }
+        return this.parse_from_source(slen);
     }
 
     int parse_value(int& pos, int end, int depth) {

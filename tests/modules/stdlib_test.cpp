@@ -2486,3 +2486,49 @@ TAMARIN_TEST(Stdlib, V120EmptyVecZeroAllocSafety) {
     EXPECT_EQ(ret, 0);
     return true;
 }
+
+TAMARIN_TEST(Stdlib, V130JsonDocumentParseOwned) {
+    auto tempDir = std::filesystem::temp_directory_path() / "tamarin_v130_json_owned";
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+    std::filesystem::create_directories(tempDir, ec);
+
+    const std::string code =
+        "import std.json as json;\n"
+        "import std.string as str;\n"
+        "json::JsonDocument build_owned() {\n"
+        "    str::String s;\n"
+        "    s.init_from(\"{\\\"msg\\\":\\\"hello_owned_world\\\",\\\"num\\\":42}\");\n"
+        "    json::JsonDocument doc;\n"
+        "    doc.init();\n"
+        "    bool ok = doc.parse_owned(move(s));\n"
+        "    if (!ok) { doc.release(); }\n"
+        "    return move(doc);\n"
+        "}\n"
+        "int main() {\n"
+        "    json::JsonDocument d = build_owned();\n"
+        "    str::String spray;\n"
+        "    spray.init_from(\"XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\");\n"
+        "    int r = d.root();\n"
+        "    if (r < 0) return 1;\n"
+        "    int nMsg = d.find_field(r, \"msg\");\n"
+        "    if (nMsg < 0 || !d.str_equals(nMsg, \"hello_owned_world\")) return 2;\n"
+        "    int nNum = d.find_field(r, \"num\");\n"
+        "    if (nNum < 0 || d.as_int(nNum) != 42) return 3;\n"
+        "    str::String s2;\n"
+        "    s2.init_from(\"{\\\"k\\\":99}\");\n"
+        "    if (!d.parse_owned(move(s2))) return 4;\n"
+        "    int nk = d.find_field(d.root(), \"k\");\n"
+        "    if (nk < 0 || d.as_int(nk) != 99) return 5;\n"
+        "    d.release();\n"
+        "    spray.release();\n"
+        "    return 0;\n"
+        "}\n";
+
+    int ret = -1;
+    bool ok = compileAndRunStdlibSnippet(tempDir, "v130_json_owned", code, ret);
+    std::filesystem::remove_all(tempDir, ec);
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(ret, 0);
+    return true;
+}
