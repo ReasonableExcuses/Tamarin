@@ -3554,6 +3554,40 @@ void TypeChecker::checkCallSiteBorrowSafety(const std::string& calleeName,
         }
     }
 
+    // Group C: Enforce transitive interprocedural disjoint-parameter contracts (Bug #8).
+    if (const auto* fnSum = getFunctionSummary(calleeName);
+        fnSum && !fnSum->requiresDisjointParams.empty()) {
+        auto extractArgStorage = [&](const ast::Expr* arg) -> CallMutBorrow {
+            std::string tStr, rTarget;
+            std::tie(tStr, rTarget) = extractBorrowTargetImpl(arg, syms_, &activeBorrowsStack_);
+            if (rTarget.empty()) {
+                ProvenanceSet ap = getExprProvenance(arg);
+                for (const auto& o : ap.origins) {
+                    if ((o.kind == ProvenanceKind::LocalStack || o.kind == ProvenanceKind::ParameterBorrow) && !o.detail.empty()) {
+                        tStr = o.detail;
+                        rTarget = o.detail;
+                        break;
+                    }
+                }
+            }
+            return {tStr.empty() ? rTarget : tStr, rTarget, resolveBaseStorage(rTarget)};
+        };
+        for (auto [ia, ib] : fnSum->requiresDisjointParams) {
+            if (ia < 0 || ib < 0 || ia >= static_cast<int>(args.size()) || ib >= static_cast<int>(args.size())) continue;
+            auto aInfo = extractArgStorage(args[ia].get());
+            auto bInfo = extractArgStorage(args[ib].get());
+            if (aInfo.root.empty() || bInfo.root.empty()) continue;
+            bool sameRootConflict = borrowTargetsConflict(aInfo.target, aInfo.root, bInfo.target, bInfo.root);
+            bool sharedBaseConflict = (aInfo.root != bInfo.root &&
+                                       !aInfo.baseStorage.empty() && aInfo.baseStorage == bInfo.baseStorage);
+            if (sameRootConflict || sharedBaseConflict) {
+                diag_.report(args[ib]->loc, Severity::Error,
+                             "cannot pass overlapping or aliased slices/references ('" + aInfo.target +
+                             "' and '" + bInfo.target + "') to '" + calleeName + "' which requires disjoint parameters");
+            }
+        }
+    }
+
     // Clean up temporary borrows
     if (!activeBorrowsStack_.empty() && !tempBorrows.empty()) {
         auto& topFrame = activeBorrowsStack_.back();

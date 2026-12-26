@@ -4967,6 +4967,57 @@ TAMARIN_TEST(Sema, V130ParallelForTransitiveEffects) {
     return true;
 }
 
+TAMARIN_TEST(Sema, V130InterproceduralDisjointSlices) {
+    // Bug #8 (4c): 1-hop bounce with two slices sharing base array `data`.
+    EXPECT_TRUE(expectSemaRejects(
+        "void swap_ref(int& a, int& b) { int t = a; a = b; b = t; }\n"
+        "void bounce(int x[], int y[]) { swap_ref(x[0], y[0]); }\n"
+        "int main() {\n"
+        "    int data[8] = {1, 2, 3, 4, 5, 6, 7, 8};\n"
+        "    int a[] = data[0..6];\n"
+        "    int b[] = data[0..6];\n"
+        "    bounce(a, b);\n"
+        "    return data[0];\n"
+        "}\n",
+        "requires disjoint parameters"));
+    // 2-hop transitive bounce through middle helper.
+    EXPECT_TRUE(expectSemaRejects(
+        "void swap_ref(int& a, int& b) { int t = a; a = b; b = t; }\n"
+        "void bounce1(int x[], int y[]) { swap_ref(x[0], y[0]); }\n"
+        "void bounce2(int p[], int q[]) { bounce1(p, q); }\n"
+        "int main() {\n"
+        "    int data[8] = {1, 2, 3, 4, 5, 6, 7, 8};\n"
+        "    int a[] = data[0..6];\n"
+        "    int b[] = data[1..7];\n"
+        "    bounce2(a, b);\n"
+        "    return data[0];\n"
+        "}\n",
+        "requires disjoint parameters"));
+    // Same array passed directly as both arguments.
+    EXPECT_TRUE(expectSemaRejects(
+        "void swap_ref(int& a, int& b) { int t = a; a = b; b = t; }\n"
+        "void bounce(int x[], int y[]) { swap_ref(x[0], y[0]); }\n"
+        "int main() {\n"
+        "    int data[8] = {1, 2, 3, 4, 5, 6, 7, 8};\n"
+        "    bounce(data, data);\n"
+        "    return data[0];\n"
+        "}\n",
+        "requires disjoint parameters"));
+    // Disjoint base arrays must still pass cleanly.
+    EXPECT_TRUE(expectSemaPasses(
+        "void swap_ref(int& a, int& b) { int t = a; a = b; b = t; }\n"
+        "void bounce(int x[], int y[]) { swap_ref(x[0], y[0]); }\n"
+        "int main() {\n"
+        "    int buf1[4] = {1, 2, 3, 4};\n"
+        "    int buf2[4] = {5, 6, 7, 8};\n"
+        "    int a[] = buf1[0..4];\n"
+        "    int b[] = buf2[0..4];\n"
+        "    bounce(a, b);\n"
+        "    return buf1[0] + buf2[0];\n"
+        "}\n"));
+    return true;
+}
+
 
 
 
