@@ -499,13 +499,17 @@ def main() -> int:
                         has_ubsan_err = (
                             "SUMMARY: UndefinedBehaviorSanitizer" in se_err
                             or any(
-                                "runtime error:" in ln and "TAMARIN runtime error:" not in ln
+                                "runtime error:" in ln.replace("TAMARIN runtime error:", "")
                                 for ln in se_err.splitlines()
                             )
                         )
+                        has_san_marker = (
+                            "AddressSanitizer:" in se_err
+                            or "LeakSanitizer:" in se_err
+                            or "ThreadSanitizer:" in se_err
+                        )
                         if (
-                            "ERROR: AddressSanitizer" in se_err
-                            or "ERROR: LeakSanitizer" in se_err
+                            has_san_marker
                             or has_ubsan_err
                             or (not is_tam_trap and is_crash_exit(se_ec))
                         ):

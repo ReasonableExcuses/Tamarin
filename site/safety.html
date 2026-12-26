@@ -141,7 +141,7 @@
               <tr><th>Suite</th><th>Scope</th><th class="num">Passed</th><th>Status</th></tr>
             </thead>
             <tbody>
-              <tr><td><code>tamarin_tests</code></td><td>Lexer, Parser, Sema, IR, BCE, Codegen, Modules, Stdlib, Troop, <code>@cfg</code>, LSP, Fmt, Soundness</td><td class="num">720 / 720</td><td><span class="badge badge-ok">PASS</span></td></tr>
+              <tr><td><code>tamarin_tests</code> / Unit</td><td>Lexer, Parser, Sema, IR, BCE, Codegen, Modules, Stdlib, Troop, <code>@cfg</code>, LSP, Fmt, Soundness (720 + 3)</td><td class="num">723 / 723</td><td><span class="badge badge-ok">PASS</span></td></tr>
               <tr><td>Rust soundness</td><td>Borrowing, mutation aliasing, dangling ref rejection</td><td class="num">16 / 16</td><td><span class="badge badge-ok">PASS</span></td></tr>
               <tr><td>Dark corners</td><td>Circular refs, conditional escapes, field splitting</td><td class="num">14 / 14</td><td><span class="badge badge-ok">PASS</span></td></tr>
               <tr><td>Boss corners</td><td>Pointer provenance, lifetime extension, dynamic scopes</td><td class="num">6 / 6</td><td><span class="badge badge-ok">PASS</span></td></tr>
@@ -153,9 +153,9 @@
               <tr><td><code>@cfg</code> &amp; cross-target</td><td>Conditional compilation &amp; Linux/macOS/Windows object emission</td><td class="num">5 / 5</td><td><span class="badge badge-ok">PASS</span></td></tr>
               <tr><td><code>tamarin-bindgen</code></td><td>Adversarial C header translation gauntlet</td><td class="num">132 / 132</td><td><span class="badge badge-ok">PASS</span></td></tr>
               <tr><td><code>tamarin-lsp</code></td><td>LSP 3.17 protocol &amp; lifecycle E2E</td><td class="num">44 / 44</td><td><span class="badge badge-ok">PASS</span></td></tr>
-              <tr><td>Graphics ecosystem</td><td>Raylib 5.5 2D/3D, SDL3 platform, multi-backend <code>SDL_GPU</code></td><td class="num">6 / 6</td><td><span class="badge badge-ok">PASS</span></td></tr>
+              <tr><td>Graphics ecosystem</td><td>Raylib 5.5 2D/3D, SDL3 platform, multi-backend <code>SDL_GPU</code> (2 skipped headless)</td><td class="num">4 / 4</td><td><span class="badge badge-ok">PASS</span></td></tr>
               <tr><td>Compat &amp; ABI freeze</td><td>Version sync, C ABI freeze, 1.x surface freeze, <code>tamarin fmt</code>, Zero-Unsafe Guard</td><td class="num">5 / 5</td><td><span class="badge badge-ok">PASS</span></td></tr>
-              <tr><td><strong>Total</strong></td><td><strong><code>python tests/run_all.py</code> (Windows 11 AMD64)</strong></td><td class="num"><strong>983 / 983</strong></td><td><span class="badge badge-ok">100%</span></td></tr>
+              <tr><td><strong>Total</strong></td><td><strong><code>python tests/run_all.py</code> (Linux/macOS/Windows CI; 2 skipped headless)</strong></td><td class="num"><strong>994 / 994</strong></td><td><span class="badge badge-ok">100%</span></td></tr>
             </tbody>
           </table>
         </div>
