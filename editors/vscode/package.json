@@ -2,7 +2,7 @@
   "name": "tamarin-vscode",
   "displayName": "Tamarin Language Support",
   "description": "Rich language support for the Tamarin programming language powered by tamarin-lsp",
-  "version": "1.2.1",
+  "version": "1.3.0",
   "publisher": "tamarin-lang",
   "icon": "icons/icon.png",
   "repository": {

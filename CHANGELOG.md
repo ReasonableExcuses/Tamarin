@@ -11,6 +11,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.3.0] - 2026-12-26
+
+### Added
+- **Owning `JsonDocument::parse_owned(str::String input)` (`lib/std/json.tmn`)**: Transfers ownership of input JSON into an internal owned buffer (freed automatically on re-parse/`release()`/`~JsonDocument()`), so callers can safely return a `JsonDocument` from functions with zero borrow lifetime headaches while `parse(view)` stays strict and fail-closed.
+- **Linux TSan soundness fuzzing in CI (`.github/workflows/sanitizers.yml`, `scripts/fuzz_soundness.py`)**: Expanded grammar fuzzer to target `parallel for` helper races, disjoint stride-`K` subslices, interprocedural `swap` slice aliasing, conditional stored borrows, `JsonDocument::parse_owned`, and `Channel<int>`/`Channel<Vec<int>>`. Added `--tsan` pass alongside the existing ASan+UBSan+LSan fuzzer.
+- **Regression tests**: `Sema.V130ConditionalStoredBorrowAccumulates`, `Sema.V130TransitiveStoredBorrowInference`, `Sema.V130DanglingMoveAndStructRefReturn`, `Stdlib.V130JsonDocumentParseOwned`, `Sema.V130ParallelForTransitiveEffects`, `Sema.V130InterproceduralDisjointSlices`, and `Stdlib.V130ChannelOwnedVecAndNoSentinel`.
+
+### Fixed
+- **Stored borrows & dangling returns (Bugs #1–#5, `fab9dd1`)**:
+  - `registerBorrow(..., accumulate=true)` accumulates all branch borrow roots on `this` (`if/else` Bug #4).
+  - Replaced shallow `scanStored` with transitive fixed-point `paramBorrowsStoredInThis` inference across local copies, branches, loops, `switch`/`match`, and `this.<helper>(...)` calls (Bugs #2–#3).
+  - Propagated `LocalStack`/region/field provenance across `move(x)` (`return move(doc)`) and `CompoundInit` reference/array-view fields (`struct View { const int& r; }`, Bugs #1 & #5).
+- **Transitive `parallel for` effect analysis (Bugs #10–#11, `26faac6`)**: Added unified `Pass 4.5` fixed-point analyzer across all modules computing `writesGlobals`, `callsUnknownExternal`, `mutatesParams`, and `readsSliceParams` (handling 2-hop helpers, recursive cycles, global arrays via slices, and slice read+write races). Sliced `tamarin_box2d` per island so every worker receives a genuinely disjoint subslice.
+- **Interprocedural disjoint-slice contracts (Bug #8, `529ab85`)**: `Pass 4.5` computes transitive `requiresDisjointParams` pairs and `checkCallSiteBorrowSafety` rejects overlapping/aliased slice or ref arguments across 1-hop and 2-hop calls (`bounce(a, b)`).
+- **`Channel<T>` rework (`lib/std/sync.tmn`)**: Removed `__builtin_memset` from `init()` and removed the closed-empty `buffer[0]` magic sentinel from `recv()` (traps deterministically; use `try_recv(out)`). Supports owning payloads (`Channel<Vec<int>>`) by claiming CAS slots before moving `val` once outside the retry loop and dropping unconsumed occupied slots on `release()`.
+
+---
+
 ## [1.2.1] - 2026-12-25
 
 ### Fixed

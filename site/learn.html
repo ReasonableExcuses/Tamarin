@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Learn &amp; Migrate â€” Tamarin</title>
+  <title>Learn &amp; Migrate Ã¢â‚¬â€ Tamarin</title>
   <meta name="description" content="Get started with Tamarin in 15 minutes and migrate from C/C++ or Rust with side-by-side concept mappings.">
   <link rel="icon" type="image/svg+xml" href="assets/icon_black.svg" media="(prefers-color-scheme: light)">
   <link rel="icon" type="image/svg+xml" href="assets/icon_white.svg" media="(prefers-color-scheme: dark)">
@@ -17,7 +17,7 @@
         <img class="logo logo-light" src="assets/icon_black.svg" alt="" width="22" height="22">
         <img class="logo logo-dark" src="assets/icon_white.svg" alt="" width="22" height="22">
         <span>Tamarin</span>
-        <span class="brand-version">v1.2.1</span>
+        <span class="brand-version">v1.3.0</span>
       </a>
       <nav class="site-nav" id="site-nav" aria-label="Primary">
         <a href="install.html">Install</a>
@@ -134,7 +134,7 @@ tamarin build -g -O0 -I path/to/lib src/main.tmn -o wordstat</code></pre>
 
       <section id="ownership">
         <h2>3. Ownership, borrows, and slices</h2>
-        <p>Tamarin infers pointer provenance and borrow lifetimes automatically â€” you write C-like signatures with no lifetime syntax (<code>'a</code>).</p>
+        <p>Tamarin infers pointer provenance and borrow lifetimes automatically Ã¢â‚¬â€ you write C-like signatures with no lifetime syntax (<code>'a</code>).</p>
         <ul>
           <li><strong>Borrows:</strong> <code>T&amp;</code> is an exclusive mutable borrow; <code>const T&amp;</code> is a shared immutable borrow. Returning a reference or pointer to a local stack variable is a compile error.</li>
           <li><strong>Affine moves:</strong> Owning containers (<code>Vec&lt;T&gt;</code>, <code>String</code>, <code>HashMap&lt;K, V&gt;</code>, <code>BTreeMap&lt;K, V&gt;</code>, <code>File</code>) require explicit <code>move(x)</code> when transferred by value and are dropped deterministically via stack drop flags.</li>
@@ -291,7 +291,7 @@ void step_all(Body[32768] bodies, float dt) {
           <li><strong>No lifetime annotations (<code>'a</code>):</strong> Tamarin infers provenance and scoped borrows automatically.</li>
           <li><strong>Contextual keywords:</strong> <code>tag</code>, <code>span</code>, <code>min</code>, and <code>max</code> can be used as normal variable, field, or function names.</li>
           <li><strong>Calling C libraries:</strong> Generate bindings with <code>tamarin bindgen header.h -o bindings.tmn</code>. Use <code>unsafe extern "C"</code> when you want strict <code>unsafe</code> gating at call sites.</li>
-          <li><strong>Binary footprint:</strong> No unwinding/formatting runtime bloat â€” Tamarin binaries are typically 2&times;&ndash;4&times; smaller than equivalent Rust release builds.</li>
+          <li><strong>Binary footprint:</strong> No unwinding/formatting runtime bloat Ã¢â‚¬â€ Tamarin binaries are typically 2&times;&ndash;4&times; smaller than equivalent Rust release builds.</li>
         </ul>
       </section>
     </article>

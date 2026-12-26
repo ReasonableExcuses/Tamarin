@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Safety &amp; Verification â€” Tamarin</title>
+  <title>Safety &amp; Verification Ã¢â‚¬â€ Tamarin</title>
   <meta name="description" content="How Tamarin enforces memory and concurrency safety: borrow checking, affine moves, BCE passes, unsafe and unsafe extern C boundaries, ASan/UBSan/TSan CI, and the 976/976 scorecard.">
   <link rel="icon" type="image/svg+xml" href="assets/icon_black.svg" media="(prefers-color-scheme: light)">
   <link rel="icon" type="image/svg+xml" href="assets/icon_white.svg" media="(prefers-color-scheme: dark)">
@@ -17,7 +17,7 @@
         <img class="logo logo-light" src="assets/icon_black.svg" alt="" width="22" height="22">
         <img class="logo logo-dark" src="assets/icon_white.svg" alt="" width="22" height="22">
         <span>Tamarin</span>
-        <span class="brand-version">v1.2.1</span>
+        <span class="brand-version">v1.3.0</span>
       </a>
       <nav class="site-nav" id="site-nav" aria-label="Primary">
         <a href="install.html">Install</a>
@@ -83,9 +83,9 @@
           <li>Calling any <code>unsafe</code> function/method or referencing an <code>unsafe</code> function pointer.</li>
         </ul>
         <p>Even inside <code>unsafe { ... }</code>, borrow checking, lifetime escape checks, definite initialization, and <code>parallel for</code> data-race checks remain enforced. Closures cannot inherit an enclosing <code>unsafe</code> scope. Safe containers in <code>lib/std/*</code> encapsulate narrow audited <code>unsafe</code> blocks with <code>// SAFETY:</code> invariants and expose safe APIs (including zero-initialized <code>Vec::init_filled</code> and <code>Vec::resize</code>).</p>
-        <p><code>scripts/check_zero_unsafe.py</code> runs as part of Suite 14 in <code>tests/run_all.py</code> and verifies that all 12 flagship/safe source files contain zero <code>unsafe</code> blocks and zero raw/unchecked built-ins, and that all 149 <code>unsafe</code> blocks in <code>lib/std/*</code> carry adjacent <code>// SAFETY:</code> invariants. <code>scripts/check_doc_snippets.py</code> type-checks code snippets across both <code>site/*.html</code> (8 snippets) and <code>docs/*.md</code> (17 snippets).</p>
+        <p><code>scripts/check_zero_unsafe.py</code> runs as part of Suite 14 in <code>tests/run_all.py</code> and verifies that all 12 flagship/safe source files contain zero <code>unsafe</code> blocks and zero raw/unchecked built-ins, and that all 152 <code>unsafe</code> blocks in <code>lib/std/*</code> carry adjacent <code>// SAFETY:</code> invariants. <code>scripts/check_doc_snippets.py</code> type-checks code snippets across both <code>site/*.html</code> (8 snippets) and <code>docs/*.md</code> (17 snippets).</p>
         <div class="note note-ok">
-          <p><strong>Resolved in <code>v1.2.1</code>:</strong> Saturating float&rarr;int casts (Bug #14), deterministic null-GEP traps (Bug #13), field-receiver borrow checks (Bug #6), implicit mutable <code>this</code> aliasing (Bug #9), <code>&amp;(*p)</code> reborrow tracking (Bug #7), non-reduction reads inside <code>parallel (reduction(...))</code> (Bug #12), field <code>w.d.release()</code> borrower-key clearing (<code>r2_8</code>), and static negative constant array index checks (<code>4b</code>). Architectural Bugs #1&ndash;#5, #8, and #10&ndash;#11 remain tracked in <a href="https://github.com/ReasonableExcuses/Tamarin/blob/main/SAFETY_MODEL.md">SAFETY_MODEL.md</a> for <code>v1.3</code>/<code>v2.0</code> Path B.</p>
+          <p><strong>Resolved in <code>v1.3.0</code> (14 / 14 audit P0s closed):</strong> Transitive stored-borrow &amp; dangling-return tracking (Bugs #1&ndash;#5) with owning <code>JsonDocument::parse_owned</code>, whole-program transitive <code>parallel for</code> effect analysis (Bugs #10&ndash;#11) with per-island disjoint slicing in <code>tamarin_box2d</code>, interprocedural disjoint-slice contracts (Bug #8), and reworked <code>Channel&lt;T&gt;</code> (no <code>__builtin_memset</code> or closed-empty sentinel; supports <code>Channel&lt;Vec&lt;int&gt;&gt;</code>). Remaining <code>v2.0.0</code> breaking Path B items (banning safe <code>*T</code>/<code>null</code>, banning stored borrows in user structs outside <code>unsafe</code>, <code>--strict-ffi</code> default, gating <code>async</code>/<code>region</code>) are tracked in <a href="https://github.com/ReasonableExcuses/Tamarin/blob/main/SAFETY_MODEL.md">SAFETY_MODEL.md</a>.</p>
         </div>
       </section>
 
@@ -134,14 +134,14 @@
       </section>
 
       <section id="scorecard">
-        <h2>Verification scorecard (<code>v1.2.1</code>)</h2>
+        <h2>Verification scorecard (<code>v1.3.0</code>)</h2>
         <div class="table-wrap">
           <table>
             <thead>
               <tr><th>Suite</th><th>Scope</th><th class="num">Passed</th><th>Status</th></tr>
             </thead>
             <tbody>
-              <tr><td><code>tamarin_tests</code> / Unit</td><td>Lexer, Parser, Sema, IR, BCE, Codegen, Modules, Stdlib, Troop, <code>@cfg</code>, LSP, Fmt, Soundness (720 + 3)</td><td class="num">723 / 723</td><td><span class="badge badge-ok">PASS</span></td></tr>
+              <tr><td><code>tamarin_tests</code> / Unit</td><td>Lexer, Parser, Sema, IR, BCE, Codegen, Modules, Stdlib, Troop, <code>@cfg</code>, LSP, Fmt, Soundness (727 + 3)</td><td class="num">730 / 730</td><td><span class="badge badge-ok">PASS</span></td></tr>
               <tr><td>Rust soundness</td><td>Borrowing, mutation aliasing, dangling ref rejection</td><td class="num">16 / 16</td><td><span class="badge badge-ok">PASS</span></td></tr>
               <tr><td>Dark corners</td><td>Circular refs, conditional escapes, field splitting</td><td class="num">14 / 14</td><td><span class="badge badge-ok">PASS</span></td></tr>
               <tr><td>Boss corners</td><td>Pointer provenance, lifetime extension, dynamic scopes</td><td class="num">6 / 6</td><td><span class="badge badge-ok">PASS</span></td></tr>
@@ -155,7 +155,7 @@
               <tr><td><code>tamarin-lsp</code></td><td>LSP 3.17 protocol &amp; lifecycle E2E</td><td class="num">44 / 44</td><td><span class="badge badge-ok">PASS</span></td></tr>
               <tr><td>Graphics ecosystem</td><td>Raylib 5.5 2D/3D, SDL3 platform, multi-backend <code>SDL_GPU</code> (2 skipped headless)</td><td class="num">4 / 4</td><td><span class="badge badge-ok">PASS</span></td></tr>
               <tr><td>Compat &amp; ABI freeze</td><td>Version sync, C ABI freeze, 1.x surface freeze, <code>tamarin fmt</code>, Zero-Unsafe Guard</td><td class="num">5 / 5</td><td><span class="badge badge-ok">PASS</span></td></tr>
-              <tr><td><strong>Total</strong></td><td><strong><code>python tests/run_all.py</code> (Linux/macOS/Windows CI; 2 skipped headless)</strong></td><td class="num"><strong>994 / 994</strong></td><td><span class="badge badge-ok">100%</span></td></tr>
+              <tr><td><strong>Total</strong></td><td><strong><code>python tests/run_all.py</code> (Linux/macOS/Windows CI; 2 skipped headless)</strong></td><td class="num"><strong>1001 / 1001</strong></td><td><span class="badge badge-ok">100%</span></td></tr>
             </tbody>
           </table>
         </div>

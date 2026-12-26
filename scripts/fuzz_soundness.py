@@ -63,9 +63,10 @@ class ProgramGenerator:
         use_slice = r.random() < 0.55
         use_ptr = r.random() < 0.50
 
-        parts: list[str] = [f"// fuzz_soundness case #{idx}"]
+        imports: list[str] = []
         if use_vec:
-            parts.append("import std.collections.vec as vec;")
+            imports.append("import std.collections.vec as vec;")
+        parts: list[str] = []
 
         parts.append("struct Pair { int a; int b; };")
         if use_enum:
@@ -311,7 +312,7 @@ class ProgramGenerator:
             body.append(f"    acc = acc + rec_sum({self._rec_depth}, 0);")
 
         if use_pfor:
-            pfmode = r.choice(["reduction_ok", "helper_race", "array_diag"])
+            pfmode = r.choice(["reduction_ok", "helper_race", "helper_global", "helper_slice_race", "disjoint_chunk", "array_diag"])
             if pfmode == "reduction_ok":
                 body.append("    int rsum = 0;")
                 body.append("    parallel (reduction(+:rsum)) for (int pi = 0; pi < 16; ++pi) { rsum = rsum + pi; }")
@@ -320,11 +321,61 @@ class ProgramGenerator:
                 body.append("    int shared = 0;")
                 body.append("    parallel for (int pi = 0; pi < 16; ++pi) { bump(shared, 1); }")
                 body.append("    acc = acc + shared;")
+            elif pfmode == "helper_global":
+                parts.insert(0, "int g_fuzz_cnt = 0;\nvoid fuzz_bump_g() { g_fuzz_cnt = g_fuzz_cnt + 1; }")
+                body.append("    parallel for (int pi = 0; pi < 16; ++pi) { fuzz_bump_g(); }")
+                body.append("    acc = acc + g_fuzz_cnt;")
+            elif pfmode == "helper_slice_race":
+                parts.insert(0, "void fuzz_wr0(int s[], int v) { s[0] = v; }")
+                body.append("    int sdata[16];")
+                body.append("    parallel for (int pi = 0; pi < 16; ++pi) { fuzz_wr0(sdata, pi); }")
+                body.append("    acc = acc + sdata[0];")
+            elif pfmode == "disjoint_chunk":
+                parts.insert(0, "void fuzz_fill_chunk(int c[], int v) { for (int k = 0; k < (int)len(c); ++k) { c[k] = v + k; } }")
+                body.append("    int cdata[64];")
+                body.append("    parallel for (int pi = 0; pi < 16; ++pi) {")
+                body.append("        int ch[] = cdata[(pi * 4)..((pi + 1) * 4)];")
+                body.append("        fuzz_fill_chunk(ch, pi);")
+                body.append("    }")
+                body.append("    acc = acc + cdata[7];")
             else:
                 body.append("    int pdata[16];")
                 body.append("    for (int pi = 0; pi < 16; ++pi) { pdata[pi] = pi; }")
                 body.append("    parallel for (int pi = 0; pi < 16; ++pi) { pdata[pi] = pdata[pi] * 2; }")
                 body.append("    acc = acc + pdata[3];")
+
+        # Targeted v1.3.0 probes: interprocedural disjoint slices, conditional stored borrows, JsonDocument::parse_owned, Channel<T>
+        v130_mode = r.choice(["none", "none", "bounce_alias", "bounce_disjoint", "cond_store", "json_owned", "chan_int", "chan_vec"])
+        if v130_mode == "bounce_alias" and use_swap:
+            parts.append("void fz_bounce(int a[], int b[]) { swap_int(a[0], b[0]); }")
+            body.append("    int bdata[8] = {1,2,3,4,5,6,7,8};")
+            body.append("    int ba[] = bdata[0..4]; int bb[] = bdata[2..6];")
+            body.append("    fz_bounce(ba, bb); acc = acc + bdata[0];")
+        elif v130_mode == "bounce_disjoint" and use_swap:
+            parts.append("void fz_bounce_ok(int a[], int b[]) { swap_int(a[0], b[0]); }")
+            body.append("    int bd1[4] = {1,2,3,4}; int bd2[4] = {5,6,7,8};")
+            body.append("    fz_bounce_ok(bd1, bd2); acc = acc + bd1[0] + bd2[0];")
+        elif v130_mode == "cond_store":
+            parts.append("struct FzDoc { const char src[]; void pick(bool f, const char a[], const char b[]) { if (f) { this.src = a; } else { this.src = b; } } char first() const { return this.src[0]; } };")
+            body.append("    char fa[4] = {65,66,67,68}; char fb[4] = {69,70,71,72};")
+            body.append("    FzDoc fd; fd.pick(x > 0, fa, fb);")
+            if r.random() < 0.5:
+                body.append("    fa[0] = 33;")
+            body.append("    acc = acc + (int)fd.first();")
+        elif v130_mode == "json_owned":
+            imports.append("import std.json as fz_json;")
+            imports.append("import std.string as fz_str;")
+            parts.append('fz_json::JsonDocument fz_mk_owned() { fz_str::String s; s.init_from("{\\"v\\":7}"); fz_json::JsonDocument d; d.init(); d.parse_owned(move(s)); return move(d); }')
+            body.append('    fz_json::JsonDocument fjd = fz_mk_owned();')
+            body.append('    int fjn = fjd.find_field(fjd.root(), "v"); if (fjn >= 0) { acc = acc + fjd.as_int(fjn); } fjd.release();')
+        elif v130_mode == "chan_int":
+            imports.append("import std.sync as fz_sync;")
+            body.append("    fz_sync::Channel<int> fch; fch.init(4); fch.try_send(x); int fco = 0; if (fch.try_recv(fco)) { acc = acc + fco; } fch.close(); fch.release();")
+        elif v130_mode == "chan_vec":
+            imports.append("import std.sync as fz_sync;")
+            if "import std.collections.vec as vec;" not in imports:
+                imports.append("import std.collections.vec as vec;")
+            body.append("    fz_sync::Channel<vec::Vec<int>> fvch; fvch.init(4); vec::Vec<int> fvr; fvr.init(); fvr.push(9); fvch.try_send(move(fvr)); vec::Vec<int> fvo; fvo.init(); if (fvch.try_recv(fvo)) { acc = acc + fvo.get(0); } fvo.release(); fvch.close(); fvch.release();")
 
         # Arithmetic stress (avoid trivial constant folding)
         amode = r.choice(["normal", "shift_w", "ovf", "div_dyn", "nan_cast"])
@@ -353,7 +404,8 @@ class ProgramGenerator:
         body.append("    return outCode;")
 
         parts.append("int main() {\n" + "\n".join(body) + "\n}")
-        return "\n\n".join(parts) + "\n"
+        header = [f"// fuzz_soundness case #{idx}"] + imports
+        return "\n\n".join(header + parts) + "\n"
 
 
 def run_cmd(cmd: list[str], timeout: float = 15.0, env: dict[str, str] | None = None) -> tuple[int, str, str]:
@@ -384,6 +436,7 @@ def main() -> int:
     ap.add_argument("--tamarin", type=Path, default=None, help="Path to tamarin binary")
     ap.add_argument("--out-dir", type=Path, default=None, help="Directory to save repros (default: temp dir)")
     ap.add_argument("--sanitize", action="store_true", help="Compile & run accepted programs under ASan+UBSan+LSan (Linux/Clang)")
+    ap.add_argument("--tsan", action="store_true", help="Compile & run concurrent accepted programs under TSan (Linux/Clang)")
     args = ap.parse_args()
 
     tam = args.tamarin or find_tamarin()
@@ -409,6 +462,8 @@ def main() -> int:
         "o0_o3_diverge": 0,
         "sanitizer_run": 0,
         "sanitizer_hits": 0,
+        "tsan_run": 0,
+        "tsan_hits": 0,
     }
     ext = ".exe" if os.name == "nt" else ""
     t0 = time.perf_counter()
@@ -422,6 +477,9 @@ def main() -> int:
         if cand.exists():
             rt_lib = cand
             break
+    tsan_rt_lib = ROOT / "build-tsan" / "libtamarin_runtime.a"
+    if not tsan_rt_lib.exists():
+        tsan_rt_lib = None
 
     with tempfile.TemporaryDirectory(prefix="tam_fuzz_work_") as work_s:
         work = Path(work_s)
@@ -519,6 +577,31 @@ def main() -> int:
                                 encoding="utf-8",
                             )
 
+            if args.tsan and clang_exe and tsan_rt_lib and os.name != "nt" and ("parallel " in src or "Channel<" in src):
+                ll = work / f"fuzz_{i:04d}_tsan.ll"
+                obj = work / f"fuzz_{i:04d}_tsan.o"
+                tbin = work / f"fuzz_{i:04d}_tsan"
+                em_ec, em_out, _ = run_cmd([str(tam), "build", "-O0", "--emit-llvm", "--emit=obj", "--strict-ffi", "-I", str(lib), str(tmn), "-o", str(obj)], timeout=20)
+                if em_ec == 0:
+                    ll_lines = []
+                    for ln in em_out.splitlines():
+                        if ln.startswith("TAMARIN: Successfully "):
+                            break
+                        ll_lines.append(ln)
+                    ll.write_text("\n".join(ll_lines) + "\n", encoding="utf-8")
+                    cc_ec, _, _ = run_cmd([clang_exe, "-fsanitize=thread", "-fno-omit-frame-pointer", "-O1", "-g", str(ll), str(tsan_rt_lib), "-lm", "-lpthread", "-ldl", "-o", str(tbin)], timeout=30)
+                    if cc_ec == 0 and tbin.exists():
+                        stats["tsan_run"] += 1
+                        tenv = os.environ.copy()
+                        tenv["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
+                        te_ec, _, te_err = run_cmd([str(tbin)], timeout=5, env=tenv)
+                        if "ThreadSanitizer:" in te_err or (not is_deterministic_trap(te_ec, te_err) and is_crash_exit(te_ec)):
+                            stats["tsan_hits"] += 1
+                            (repro_dir / f"tsan_{i:04d}.tmn").write_text(
+                                f"// tsan_exit={te_ec}\n// {te_err[:400]!r}\n" + src,
+                                encoding="utf-8",
+                            )
+
     dt = time.perf_counter() - t0
     print(f"=== Tamarin Soundness Fuzz Report ({dt:.1f}s, seed={args.seed}) ===")
     for k, v in stats.items():
@@ -530,6 +613,7 @@ def main() -> int:
         + stats["run_crash_or_hang"]
         + stats["o0_o3_diverge"]
         + stats["sanitizer_hits"]
+        + stats["tsan_hits"]
     )
     return 1 if bad > 0 else 0
 

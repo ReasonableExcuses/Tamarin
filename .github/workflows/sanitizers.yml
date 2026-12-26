@@ -168,3 +168,23 @@ jobs:
             /tmp/tam-tsan/box2d.ll build-tsan/libtamarin_runtime.a \
             -lm -lpthread -ldl -o /tmp/tam-tsan/box2d
           /tmp/tam-tsan/box2d --parallel
+
+      - name: Build plain runtime archives for generated fuzz binaries
+        run: |
+          cmake -B build-runtime -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLLVM_DIR="${{ env.LLVM_DIR }}"
+          cmake --build build-runtime --target tamarin_runtime tamarin_runtime_static --parallel
+
+      - name: Run concurrent soundness grammar fuzzer under TSan
+        env:
+          TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1"
+        run: |
+          TAMARIN_RUNTIME_LIB="$PWD/build-runtime/libtamarin_runtime.a" \
+          TAMARIN_RUNTIME_STATIC_LIB="$PWD/build-runtime/libtamarin_runtime_static.a" \
+          python3 scripts/fuzz_soundness.py \
+            --tamarin ./build-tsan/tamarin \
+            --tsan \
+            --count 200 \
+            --seed 20261227 \
+            --out-dir /tmp/tam-tsan-fuzz

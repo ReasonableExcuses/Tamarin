@@ -6,7 +6,7 @@
 
 > **The Soundness Law:** Any program containing zero `unsafe`, zero `extern "C"`, and passing `tamarin check --strict-ffi -I lib` must never ICE/crash/hang, cause UAF, double-free, OOB, uninit read, raw null deref, leak, data race, or silent `-O0` vs `-O3` divergence.
 >
-> **Status after `v1.2.1` (`3bec101`):** All 6 surgical P0 bugs (#6, #7, #9, #12, #13, #14) and 2 P2 cleanups (`r2_8` field `release()`, `4b` static negative const index) are **FIXED**. Local grammar fuzzing across **2,000 programs** (`seed=20261226` and `seed=991337`, 396 accepted) now reports **0 ICEs, 0 crashes, 0 hangs, and 0 `-O0` vs `-O3` divergences**. The **8 architectural P0 bugs** (#1–#5, #8, #10–#11) remain **OPEN** and are scheduled for `v1.3`/`v2.0` Path B.
+> **Status after `v1.3.0` (`fab9dd1`, `26faac6`, `529ab85`):** **14 / 14 P0 soundness bugs from the `v1.2.0` audit are now CLOSED** structurally (`#6`, `#7`, `#9`, `#12`–`#14` in `v1.2.1`; `#1`–`#5`, `#8`, `#10`–`#11` in `v1.3.0`). `JsonDocument::parse_owned(move(str))` provides an owning borrow-free JSON API, and `Channel<T>` removes its `__builtin_memset` zeroed `buffer[0]` sentinel and supports owning payloads (`Channel<Vec<int>>`). Local expanded grammar fuzzing across **2,000 programs** (`seed=20261226` and `seed=771337`, 294 accepted) reports **0 ICEs, 0 crashes, 0 hangs, and 0 `-O0` vs `-O3` divergences**. Remaining `v2.0.0` Path B hardening items (breaking changes): banning safe `*T`/`null`, banning stored borrows in user structs outside `unsafe`, making `--strict-ffi` the default, gating `async`/`region`, and multi-level `o.inner.v.init()` (`5c`).
 
 ---
 
@@ -21,15 +21,15 @@
 | Literal `*null` & simple null `Load`/`Store` | **Deterministic runtime trap** | `*((int*)null)` rejected statically; direct null pointer `Load`/`Store` trapped in `v1.1.1`. |
 | **Null deref via GEP (`p->b`, `p + 1`)** | **FIXED in `v1.2.1` (`9ac3846`) — deterministic trap** | Recursive `isProvenNonNull` + null checks before `GetFieldPtr` and non-slice `GetArrayElemPtr`. `r3_null_field_read`, `r3_null_field_write`, and `r3_null_ptr_arith_read` trap via `@__tamarin_null_error()` at `-O0`/`-O3`. |
 | Integer-to-pointer laundering (`(int*)addr`) | **Guaranteed statically** | `7a`, `7b`, `r2_16`, `r2_17` rejected in safe mode. |
-| Local stack reference return (direct, `match`, enum, identity helper) | **Best-effort / has known holes** | `1g`, `r3_result_slice_escape`, `r2_11`, `r2_12`, `r2_13` rejected. **Bypassed** by `struct View { const int& r; }` (`r3_return_struct_with_local_ref_via_method`). |
-| Stored-field borrows (`paramBorrowsStoredInThis` / `JsonDocument`) | **Best-effort / has known holes (P0)** | Direct `this.source = input;` works (`1d`, `1f`, `1i`, `1j`, `1k`, `r2_8` rejected). **Bypassed** by conditional `if/else` (`1a`), local temp (`1b`, `r2_2`), helper method (`1c`), and returning local `JsonDocument` via `move(doc)` (`1e`, **`r2_1` live heap UAF with `O0=0, O3=97`**). |
-| `Vec::as_slice()` borrow tracking (`V1`/`V2`) | **Best-effort — Bug #6 FIXED in `v1.2.1` (`3bec101`)** | Direct `v.push()`/`v.release()` and field `h.v.push()` (`r2_19`) both rejected. Indirect `s.hold(v.as_slice())` (`r2_2`) remains **OPEN** (`v1.3`/`v2.0` Path B). |
-| Aliasing & `swap(int&, int&)` disjointness | **Best-effort — Bugs #7 & #9 FIXED in `v1.2.1` (`3bec101`)** | `&(*p)` (`2d`/`r2_3`) and `s.bad_swap(s.x)` (`4e`) rejected. Interprocedural slice params (`4c`, Bug #8) remain **OPEN** (`v1.3`/`v2.0` Path B). |
+| Local stack reference return (direct, `match`, enum, identity helper) | **FIXED in `v1.3.0` (`fab9dd1`)** | `1g`, `r3_result_slice_escape`, `r2_11`–`r2_13`, and `struct View { const int& r; }` (Bug #5, `r3_return_struct_with_local_ref_via_method`) all rejected. |
+| Stored-field borrows (`paramBorrowsStoredInThis` / `JsonDocument`) | **FIXED in `v1.3.0` (`fab9dd1`)** | Transitive fixed-point inference + `accumulate` borrow tracking + `move()` provenance propagation close Bugs #1–#4 (`1a`, `1b`, `1c`, `1e`, `r2_1`, `r2_2`). `JsonDocument::parse_owned(move(str))` returns cleanly with zero borrows. |
+| `Vec::as_slice()` borrow tracking (`V1`/`V2`) | **FIXED in `v1.2.1`/`v1.3.0` (`3bec101`, `fab9dd1`)** | Direct `v.push()`/`v.release()`, field `h.v.push()` (`r2_19`), and indirect `h.hold(v.as_slice())` (`r2_2`) all rejected. |
+| Aliasing & `swap(int&, int&)` disjointness | **FIXED in `v1.2.1`/`v1.3.0` (`3bec101`, `529ab85`)** | `&(*p)` (`2d`/`r2_3`), `s.bad_swap(s.x)` (`4e`), and transitive interprocedural `bounce(a, b)` (Bug #8, `4c`) all rejected. |
 | Loop-aware NLL | **Best-effort — Bug #7 FIXED in `v1.2.1` (`3bec101`)** | `2a` passes; `2b`–`2e`, `2i`–`2m`, `r2_15` rejected. `&(*p)` pinned and traced to root `x` without breaking plain `*p` NLL expiry. |
 | Affine `move()` & `Vec<Vec<T>>` drop flags | **Mostly sound in tested probes** | `3a`–`3g`, `3i` passed; `3b`, `3e`, `r2_14` rejected. Needs Linux ASan/LSan verification for `3a`/`3c`/`3f`/`3g`. |
 | Scoped `h.v.init()` | **Best-effort (1-level; `5c` deferred)** | `5a`, `5b`, `5d`, `5e` rejected; `5f` safe. Nested `o.inner.v.init()` (`5c`) deferred to `v1.3`/`v2.0` (requires multi-level definite-init tracking). |
-| `parallel for` data-race freedom | **Best-effort — Bug #12 FIXED in `v1.2.1` (`3bec101`)** | Non-reduction reads of reduction vars rejected. Helper-function writes to globals or slice params (Bugs #10–#11: `r2_5`, `r2_22`, `r3_pfor_write_via_slice_of_global`, `r4_pfor_helper_reads_slice_written`) remain **OPEN** (`v1.3`/`v2.0` Path B). |
-| `Channel<T>` with owning `T` | **Statically blocked (limitation)** | `Channel<Vec<int>>` fails inside `lib/std/sync.tmn:136` (`__builtin_memset cannot overwrite resource-owning elements`). |
+| `parallel for` data-race freedom | **FIXED in `v1.2.1`/`v1.3.0` (`3bec101`, `26faac6`)** | Non-reduction reads rejected; Pass 4.5 transitive fixed-point rejects helpers writing globals, calling unknown externs, writing non-disjoint slices, or reading written slices (Bugs #10–#11). Disjoint stride-`K` subslices (`tamarin_box2d`) stay allowed. |
+| `Channel<T>` with owning `T` | **FIXED in `v1.3.0`** | Removed `__builtin_memset` and closed-empty `buffer[0]` sentinel; `Channel<Vec<int>>` works with `move()` and drops unconsumed slots on `release()`. |
 | Closures capturing refs / slices | **Guaranteed statically in tested probes** | `r3_closure_captures_ref_then_mut` and `r3_closure_captures_slice_then_push` rejected. |
 | `async` / `region` | **Experimental, enabled without flag** | `7g` compiles and runs in safe `--strict-ffi` mode with no experimental opt-in gate. |
 | Raw `extern "C"` FFI | **Opt-in gated (`--strict-ffi`)** | Default mode allows plain `extern "C"` with scalars/`*T` without `unsafe`. 9/9 pure-std apps pass `--strict-ffi`; 3 GUI apps (`gui_test`: 59, `raytracer_sdl3`: 36, `physics_sandbox`: 133 errors) do not. |
@@ -276,7 +276,17 @@ python scripts/fuzz_soundness.py --count 1000 --seed 20261226
 - **Seed `991337` (`--count 1000`, unseen):** `1,000` generated, `809` rejected, `191` accepted, **`191` run OK, `0` ICE/hang, `0` build fail, `0` crash/hang, `0` `-O0` vs `-O3` divergence**.
 - **Linux ASan+UBSan+LSan:** Wired into `.github/workflows/sanitizers.yml` (`--sanitize --count 300 --seed 20261226`).
 
-*(Note: Architectural Bugs #1–#5, #8, and #10–#11 remain **OPEN** and are scheduled for `v1.3`/`v2.0` Path B. P2 `5c` nested `o.inner.v.init()` is deferred to `v1.3`/`v2.0`.)*
+### `v1.3.0` Post-Fix Expanded Re-Fuzz (Windows x86_64, `-O0` vs `-O3`)
+- **Seed `20261226` (`--count 1000`):** `1,000` generated, `851` rejected, `149` accepted, **`149` run OK, `0` ICE/hang, `0` build fail, `0` crash/hang, `0` `-O0` vs `-O3` divergence**.
+- **Seed `771337` (`--count 1000`, unseen):** `1,000` generated, `855` rejected, `145` accepted, **`145` run OK, `0` ICE/hang, `0` build fail, `0` crash/hang, `0` `-O0` vs `-O3` divergence**.
+- **Linux ASan+UBSan+LSan & TSan fuzzing:** Wired into `.github/workflows/sanitizers.yml` (`--sanitize --count 300 --seed 20261226` and `--tsan --count 200 --seed 20261227`).
+
+### Remaining `v2.0.0` Path B Breaking Items
+- Ban raw `*T` / `null` outside `unsafe`.
+- Ban storing references/slices in user structs outside `unsafe` (prefer indices, `Handle<T>`, or owning types).
+- Make `--strict-ffi` the default.
+- Gate `async` / `region` behind an explicit opt-in flag until formally verified.
+- Multi-level `o.inner.v.init()` (`5c`) deferred.
 
 ---
 

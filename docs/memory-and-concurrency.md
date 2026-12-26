@@ -1,6 +1,6 @@
 # Tamarin Memory Safety and Concurrency Model
 
-**Version:** 1.2.1  
+**Version:** 1.3.0  
 **Classification:** Formal Semantic Safety Specification  
 
 ---

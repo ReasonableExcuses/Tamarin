@@ -129,11 +129,10 @@ public:
         this.capacity = realCap;
         this.closed = 0;
         this.mask = (long)(realCap - 1);
-        // SAFETY: realCap is a power of two in [2, 2^30]; zero buffer so recv() on a closed
-        // empty channel never observes uninitialized bytes.
+        // SAFETY: realCap is a power of two in [2, 2^30]. Slot occupancy is tracked strictly
+        // by sequence[] and dequeue_pos..enqueue_pos so uninitialized slots are never read or dropped.
         unsafe {
             this.buffer = __builtin_alloc<T>(realCap);
-            __builtin_memset<T>(this.buffer, 0, 0, realCap);
             this.sequence = __builtin_alloc<long>(realCap);
             for (int i = 0; i < realCap; i++) {
                 __builtin_set_unchecked<long>(this.sequence, i, (long)i);
@@ -149,8 +148,19 @@ public:
 
     void release() {
         if (this.capacity > 0) {
-            // SAFETY: capacity > 0 guarantees both slices are live heap allocations owned by this channel.
+            // SAFETY: capacity > 0 and release() runs with exclusive ownership; drop only
+            // live unconsumed slots in [dequeue_pos, enqueue_pos) before freeing backing storage.
             unsafe {
+                long dpos = __builtin_atomic_load<long>(this.dequeue_pos);
+                long epos = __builtin_atomic_load<long>(this.enqueue_pos);
+                while (dpos < epos) {
+                    long idx = dpos & this.mask;
+                    long seq = __builtin_atomic_load<long>(this.sequence[idx]);
+                    if (seq == dpos + 1) {
+                        __builtin_drop_at<T>(this.buffer, idx);
+                    }
+                    dpos = dpos + 1;
+                }
                 __builtin_free(this.buffer);
                 __builtin_free(this.sequence);
                 this.buffer = __builtin_alloc<T>(0);
@@ -173,6 +183,8 @@ public:
         if (this.capacity <= 0 || __builtin_atomic_load<int>(this.closed) != 0) {
             return false;
         }
+        long claimPos = 0;
+        long claimIdx = -1;
         long pos = __builtin_atomic_load<long>(this.enqueue_pos);
         while (true) {
             if (__builtin_atomic_load<int>(this.closed) != 0) {
@@ -183,10 +195,9 @@ public:
             long dif = seq - pos;
             if (dif == 0) {
                 if (__builtin_atomic_cmpxchg<long>(this.enqueue_pos, pos, pos + 1)) {
-                    // SAFETY: idx = pos & mask is in [0, capacity); CAS claimed exclusive write slot.
-                    unsafe { __builtin_set_unchecked<T>(this.buffer, idx, val); }
-                    __builtin_atomic_store<long>(this.sequence[idx], pos + 1);
-                    return true;
+                    claimPos = pos;
+                    claimIdx = idx;
+                    break;
                 }
                 pos = __builtin_atomic_load<long>(this.enqueue_pos);
             } else if (dif < 0) {
@@ -195,15 +206,41 @@ public:
                 pos = __builtin_atomic_load<long>(this.enqueue_pos);
             }
         }
-        return false;
+        if (claimIdx < 0) {
+            return false;
+        }
+        // SAFETY: claimIdx = claimPos & mask is in [0, capacity); CAS claimed exclusive write slot.
+        unsafe { __builtin_set_unchecked<T>(this.buffer, claimIdx, move(val)); }
+        __builtin_atomic_store<long>(this.sequence[claimIdx], claimPos + 1);
+        return true;
     }
 
     void send(T val) {
-        while (!this.try_send(val)) {
+        if (this.capacity <= 0 || __builtin_atomic_load<int>(this.closed) != 0) {
+            return;
+        }
+        long claimPos = 0;
+        long claimIdx = -1;
+        long pos = __builtin_atomic_load<long>(this.enqueue_pos);
+        while (true) {
             if (__builtin_atomic_load<int>(this.closed) != 0 || this.capacity <= 0) {
                 return;
             }
+            long idx = pos & this.mask;
+            long seq = __builtin_atomic_load<long>(this.sequence[idx]);
+            long dif = seq - pos;
+            if (dif == 0) {
+                if (__builtin_atomic_cmpxchg<long>(this.enqueue_pos, pos, pos + 1)) {
+                    claimPos = pos;
+                    claimIdx = idx;
+                    break;
+                }
+            }
+            pos = __builtin_atomic_load<long>(this.enqueue_pos);
         }
+        // SAFETY: claimIdx = claimPos & mask is in [0, capacity); CAS claimed exclusive write slot.
+        unsafe { __builtin_set_unchecked<T>(this.buffer, claimIdx, move(val)); }
+        __builtin_atomic_store<long>(this.sequence[claimIdx], claimPos + 1);
     }
 
     bool try_recv(T& outVal) {
@@ -232,7 +269,8 @@ public:
         return false;
     }
 
-    // Spins until an item is dequeued; traps if uninitialized/released, or returns zeroed buffer[0] if closed empty.
+    // Spins until an item is dequeued; traps deterministically if closed-empty or released.
+    // Prefer `try_recv(out)` when a channel may be closed while empty.
     T recv() {
         if (this.capacity <= 0) {
             return this.buffer[-1];
@@ -252,13 +290,11 @@ public:
                 }
             } else if (dif < 0) {
                 if (__builtin_atomic_load<int>(this.closed) != 0) {
-                    // SAFETY: capacity > 0 and buffer is zero-initialized on init().
-                    unsafe { return __builtin_get_unchecked<T>(this.buffer, 0); }
+                    return this.buffer[-1];
                 }
             }
         }
-        // SAFETY: capacity > 0 and buffer is zero-initialized on init().
-        unsafe { return __builtin_get_unchecked<T>(this.buffer, 0); }
+        return this.buffer[-1];
     }
 
     bool is_empty() {

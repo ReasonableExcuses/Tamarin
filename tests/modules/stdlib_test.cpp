@@ -2278,11 +2278,12 @@ TAMARIN_TEST(Stdlib, UnsafeAuditEdgeCases) {
         "import std.string as str;\n"
         "\n"
         "int main() {\n"
-        "    // Channel: closed empty channel returns zeroed sentinel, double release safe.\n"
+        "    // Channel: closed empty channel returns false from try_recv(), double release safe.\n"
         "    sync::Channel<int> ch;\n"
         "    ch.init(4);\n"
         "    ch.close();\n"
-        "    if (ch.recv() != 0) return 1;\n"
+        "    int chOut = 123;\n"
+        "    if (ch.try_recv(chOut)) return 1;\n"
         "    ch.release();\n"
         "    ch.release();\n"
         "\n"
@@ -2527,6 +2528,47 @@ TAMARIN_TEST(Stdlib, V130JsonDocumentParseOwned) {
 
     int ret = -1;
     bool ok = compileAndRunStdlibSnippet(tempDir, "v130_json_owned", code, ret);
+    std::filesystem::remove_all(tempDir, ec);
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(ret, 0);
+    return true;
+}
+
+TAMARIN_TEST(Stdlib, V130ChannelOwnedVecAndNoSentinel) {
+    auto tempDir = std::filesystem::temp_directory_path() / "tamarin_v130_channel_vec";
+    std::error_code ec;
+    std::filesystem::remove_all(tempDir, ec);
+    std::filesystem::create_directories(tempDir, ec);
+
+    const std::string code =
+        "import std.sync as sync;\n"
+        "import std.collections.vec as vec;\n"
+        "int main() {\n"
+        "    sync::Channel<vec::Vec<int>> ch;\n"
+        "    ch.init(4);\n"
+        "    vec::Vec<int> a;\n"
+        "    a.init();\n"
+        "    a.push(11);\n"
+        "    a.push(22);\n"
+        "    if (!ch.try_send(move(a))) return 1;\n"
+        "    vec::Vec<int> b;\n"
+        "    b.init();\n"
+        "    b.push(33);\n"
+        "    // Leave `b` in channel to verify release() drops unconsumed owning payloads.\n"
+        "    if (!ch.try_send(move(b))) return 2;\n"
+        "    vec::Vec<int> out;\n"
+        "    out.init();\n"
+        "    if (!ch.try_recv(out)) return 3;\n"
+        "    if (out.size() != 2 || out.get(0) != 11 || out.get(1) != 22) return 4;\n"
+        "    out.release();\n"
+        "    ch.close();\n"
+        "    ch.release();\n"
+        "    ch.release();\n"
+        "    return 0;\n"
+        "}\n";
+
+    int ret = -1;
+    bool ok = compileAndRunStdlibSnippet(tempDir, "v130_channel_vec", code, ret);
     std::filesystem::remove_all(tempDir, ec);
     EXPECT_TRUE(ok);
     EXPECT_EQ(ret, 0);

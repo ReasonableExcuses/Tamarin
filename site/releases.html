@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Releases &amp; Roadmap â€” Tamarin</title>
+  <title>Releases &amp; Roadmap Ã¢â‚¬â€ Tamarin</title>
   <meta name="description" content="Tamarin release history (v1.1.0, v1.0.0, v0.18.5), 1.x compatibility guarantees, and post-1.1.0 roadmap.">
   <link rel="icon" type="image/svg+xml" href="assets/icon_black.svg" media="(prefers-color-scheme: light)">
   <link rel="icon" type="image/svg+xml" href="assets/icon_white.svg" media="(prefers-color-scheme: dark)">
@@ -17,7 +17,7 @@
         <img class="logo logo-light" src="assets/icon_black.svg" alt="" width="22" height="22">
         <img class="logo logo-dark" src="assets/icon_white.svg" alt="" width="22" height="22">
         <span>Tamarin</span>
-        <span class="brand-version">v1.2.1</span>
+        <span class="brand-version">v1.3.0</span>
       </a>
       <nav class="site-nav" id="site-nav" aria-label="Primary">
         <a href="install.html">Install</a>
@@ -40,7 +40,8 @@
       <div class="sidebar-group">
         <p class="sidebar-title">Releases</p>
         <ul class="sidebar-links">
-          <li><a href="#v1-2-1">v1.2.1 (latest)</a></li>
+          <li><a href="#v1-3-0">v1.3.0 (latest)</a></li>
+          <li><a href="#v1-2-1">v1.2.1</a></li>
           <li><a href="#v1-2-0">v1.2.0</a></li>
           <li><a href="#v1-1-1">v1.1.1</a></li>
           <li><a href="#v1-1-0">v1.1.0</a></li>
@@ -64,10 +65,25 @@
         <p class="lead">Tamarin follows Semantic Versioning. Full commit-level details are in <a href="https://github.com/ReasonableExcuses/Tamarin/blob/main/CHANGELOG.md">CHANGELOG.md</a> and prebuilt archives are on <a href="https://github.com/ReasonableExcuses/Tamarin/releases">GitHub Releases</a>.</p>
       </div>
 
+      <section id="v1-3-0" class="release-entry">
+        <div class="release-head">
+          <h2>v1.3.0</h2>
+          <span class="badge badge-ok">Latest</span>
+          <span class="meta">2026-12-26 &middot; <a href="https://github.com/ReasonableExcuses/Tamarin/releases/tag/v1.3.0">Download</a></span>
+        </div>
+        <p>Path B soundness tightening closing all <strong>14 / 14</strong> P0 bugs from <code>SAFETY_MODEL.md</code>, plus owning <code>JsonDocument::parse_owned</code>, reworked <code>Channel&lt;T&gt;</code>, and expanded Linux ASan+UBSan+LSan + TSan fuzzing.</p>
+        <ul>
+          <li><strong>Bugs #1&ndash;#5 (<code>fab9dd1</code>):</strong> Transitive fixed-point <code>paramBorrowsStoredInThis</code> inference, accumulating conditional stored borrows, provenance preservation across <code>move(x)</code> and compound struct initializers, and owning <code>JsonDocument::parse_owned(str::String)</code>.</li>
+          <li><strong>Bugs #10&ndash;#11 (<code>26faac6</code>):</strong> Whole-program <code>Pass 4.5</code> fixed-point effect analysis rejecting helpers that mutate globals, call unknown externs, or access non-disjoint slices inside <code>parallel for</code>; per-island disjoint slicing in <code>tamarin_box2d</code>.</li>
+          <li><strong>Bug #8 (<code>529ab85</code>):</strong> Transitive <code>requiresDisjointParams</code> enforcement rejecting overlapping slices across 1-hop and 2-hop calls (<code>bounce(a, b)</code>).</li>
+          <li><strong><code>Channel&lt;T&gt;</code> &amp; fuzzing:</strong> Removed <code>__builtin_memset</code> and closed-empty <code>buffer[0]</code> sentinel so <code>Channel&lt;Vec&lt;int&gt;&gt;</code> works safely; added <code>--tsan</code> fuzzing alongside ASan+UBSan+LSan in CI.</li>
+          <li><strong>Remaining <code>v2.0.0</code> Path B items:</strong> Banning safe <code>*T</code>/<code>null</code>, banning stored borrows in user structs outside <code>unsafe</code>, making <code>--strict-ffi</code> default, gating <code>async</code>/<code>region</code>, and nested <code>o.inner.v.init()</code> (<code>5c</code>).</li>
+        </ul>
+      </section>
+
       <section id="v1-2-1" class="release-entry">
         <div class="release-head">
           <h2>v1.2.1</h2>
-          <span class="badge badge-ok">Latest</span>
           <span class="meta">2026-12-25 &middot; <a href="https://github.com/ReasonableExcuses/Tamarin/releases/tag/v1.2.1">Download</a></span>
         </div>
         <p>Surgical P0 soundness fixes from the <code>v1.2.0</code> adversarial audit (<code>SAFETY_MODEL.md</code>) plus Linux ASan+UBSan+LSan grammar fuzzing in CI.</p>
