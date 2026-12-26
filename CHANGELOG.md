@@ -43,7 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Linux ASan+UBSan+LSan soundness fuzzing in CI (`.github/workflows/sanitizers.yml`, `scripts/fuzz_soundness.py`)**: Runs `python3 scripts/fuzz_soundness.py --sanitize --count 300 --seed 20261226` on Ubuntu 24.04 (fixed UBSan matcher to ignore Tamarin's own `TAMARIN runtime error:` deterministic traps).
 - **Regression tests (`720 / 720` passed)**: `CodeGen.V121SaturatingFloatToIntCasts`, `CodeGen.V121NullGepTraps`, `Sema.V121HolderFieldBorrowPush`, `Sema.V121MethodThisAliasRef`, `Sema.V121AddrOfDerefReborrow`, `Sema.V121ReductionVarRead`, and `Sema.V121P2ReleaseFieldAndNegConstIndex`.
-- **Open architectural items**: Bugs #1–#5, #8, and #10–#11 remain documented as **OPEN** in `SAFETY_MODEL.md` for `v1.3`/`v2.0` Path B.
+- **Open architectural items (resolved in `v1.3.0`)**: Bugs #1–#5, #8, and #10–#11 were temporarily left open in `v1.2.1` and subsequently closed in `v1.3.0`.
 
 ---
 

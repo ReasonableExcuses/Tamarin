@@ -53,7 +53,7 @@
         <p class="sidebar-title">Policy &amp; Plans</p>
         <ul class="sidebar-links">
           <li><a href="#compat">1.x compatibility</a></li>
-          <li><a href="#roadmap">Post-1.2.0 roadmap</a></li>
+          <li><a href="#roadmap">Post-1.3.0 roadmap</a></li>
         </ul>
       </div>
     </aside>
@@ -71,13 +71,13 @@
           <span class="badge badge-ok">Latest</span>
           <span class="meta">2026-12-26 &middot; <a href="https://github.com/ReasonableExcuses/Tamarin/releases/tag/v1.3.0">Download</a></span>
         </div>
-        <p>Path B soundness tightening closing all <strong>14 / 14</strong> P0 bugs from <code>SAFETY_MODEL.md</code>, plus owning <code>JsonDocument::parse_owned</code>, reworked <code>Channel&lt;T&gt;</code>, and expanded Linux ASan+UBSan+LSan + TSan fuzzing.</p>
+        <p>Path B soundness tightening closing all <strong>14 / 14</strong> audit P0 bugs, plus owning <code>JsonDocument::parse_owned</code>, reworked <code>Channel&lt;T&gt;</code>, and expanded Linux ASan+UBSan+LSan + TSan fuzzing.</p>
         <ul>
           <li><strong>Bugs #1&ndash;#5 (<code>fab9dd1</code>):</strong> Transitive fixed-point <code>paramBorrowsStoredInThis</code> inference, accumulating conditional stored borrows, provenance preservation across <code>move(x)</code> and compound struct initializers, and owning <code>JsonDocument::parse_owned(str::String)</code>.</li>
           <li><strong>Bugs #10&ndash;#11 (<code>26faac6</code>):</strong> Whole-program <code>Pass 4.5</code> fixed-point effect analysis rejecting helpers that mutate globals, call unknown externs, or access non-disjoint slices inside <code>parallel for</code>; per-island disjoint slicing in <code>tamarin_box2d</code>.</li>
           <li><strong>Bug #8 (<code>529ab85</code>):</strong> Transitive <code>requiresDisjointParams</code> enforcement rejecting overlapping slices across 1-hop and 2-hop calls (<code>bounce(a, b)</code>).</li>
           <li><strong><code>Channel&lt;T&gt;</code> &amp; fuzzing:</strong> Removed <code>__builtin_memset</code> and closed-empty <code>buffer[0]</code> sentinel so <code>Channel&lt;Vec&lt;int&gt;&gt;</code> works safely; added <code>--tsan</code> fuzzing alongside ASan+UBSan+LSan in CI.</li>
-          <li><strong>Remaining <code>v2.0.0</code> Path B items:</strong> Banning safe <code>*T</code>/<code>null</code>, banning stored borrows in user structs outside <code>unsafe</code>, making <code>--strict-ffi</code> default, gating <code>async</code>/<code>region</code>, and nested <code>o.inner.v.init()</code> (<code>5c</code>).</li>
+          <li><strong>Planned for <code>v1.4.0</code> (non-breaking <code>1.x</code> opt-in edition):</strong> <code>safety = "strict"</code> / <code>edition = "2027"</code> (CLI <code>--edition=2027</code> or <code>--strict-safety</code>, default for <code>troop new</code>) turning on default <code>--strict-ffi</code>, banning raw <code>*T</code>/<code>null</code> outside <code>unsafe</code>, banning stored borrows in user structs outside <code>unsafe</code>, and gating experimental <code>async</code>/<code>region</code>.</li>
         </ul>
       </section>
 
@@ -86,12 +86,12 @@
           <h2>v1.2.1</h2>
           <span class="meta">2026-12-25 &middot; <a href="https://github.com/ReasonableExcuses/Tamarin/releases/tag/v1.2.1">Download</a></span>
         </div>
-        <p>Surgical P0 soundness fixes from the <code>v1.2.0</code> adversarial audit (<code>SAFETY_MODEL.md</code>) plus Linux ASan+UBSan+LSan grammar fuzzing in CI.</p>
+        <p>Surgical P0 soundness fixes from the <code>v1.2.0</code> adversarial audit plus Linux ASan+UBSan+LSan grammar fuzzing in CI.</p>
         <ul>
           <li><strong>Bugs #14 &amp; #13 (<code>9ac3846</code>):</strong> Switched float&rarr;int casts to saturating <code>@llvm.fptosi.sat</code>/<code>@llvm.fptoui.sat</code> (fixing all 43/43 fuzzer hits); added recursive <code>isProvenNonNull</code> and null checks before <code>GetFieldPtr</code>/non-slice <code>GetArrayElemPtr</code> so <code>p-&gt;b</code> and <code>p + 1</code> trap deterministically at <code>-O0</code>/<code>-O3</code>.</li>
           <li><strong>Bugs #6, #7, #9, #12 &amp; P2s (<code>3bec101</code>):</strong> Rejected field-receiver mutation under active slice borrows (<code>h.v.push()</code>), implicit mutable <code>this</code> aliasing (<code>s.bad_swap(s.x)</code>), <code>&amp;(*p)</code> reborrow aliasing, non-reduction reads inside <code>parallel (reduction(...))</code>, and negative constant array indices; fixed <code>w.d.release()</code> borrower-key clearing.</li>
           <li><strong>Re-fuzz &amp; CI:</strong> 2,000-program local Windows grammar fuzz (<code>seed=20261226</code> &amp; <code>991337</code>, 396 accepted) hit <strong>0 ICEs, 0 crashes, 0 divergences</strong>; wired <code>--sanitize --count 300</code> into Ubuntu 24.04 sanitizer CI. <code>tamarin_tests</code>: <strong>720 / 720</strong> passed.</li>
-          <li><strong>Open (scheduled for <code>v1.3</code>/<code>v2.0</code> Path B):</strong> Architectural Bugs #1&ndash;#5, #8, #10&ndash;#11 and nested <code>o.inner.v.init()</code> (<code>5c</code>) remain documented in <code>SAFETY_MODEL.md</code>.</li>
+          <li><strong>Resolved in <code>v1.3.0</code>:</strong> Architectural Bugs #1&ndash;#5, #8, and #10&ndash;#11 were closed in <code>v1.3.0</code>; nested <code>o.inner.v.init()</code> (<code>5c</code>) remains deferred.</li>
         </ul>
       </section>
 
@@ -171,11 +171,12 @@
       </section>
 
       <section id="roadmap">
-        <h2>Post-1.2.0 roadmap</h2>
+        <h2>Post-1.3.0 roadmap</h2>
         <ul>
+          <li><strong><code>v1.4.0</code> opt-in strict edition (<code>safety = "strict"</code> / <code>edition = "2027"</code>):</strong> Non-breaking Rust-edition-style profile selectable via <code>--edition=2027</code> or <code>--strict-safety</code> (and default for <code>troop new</code>, keeping the <code>1.x</code> compat default ABI-compatible). Turns on default <code>--strict-ffi</code>, bans raw <code>*T</code>/<code>null</code> outside <code>unsafe</code>, bans stored borrows in user structs outside <code>unsafe</code>, and gates experimental <code>async</code>/<code>region</code>.</li>
           <li><strong><code>troop</code> package registry:</strong> Git-backed static package index with SHA-256 integrity verification.</li>
           <li><strong>Linux &amp; Windows arm64 packaging:</strong> Extend CI and release archive matrices beyond macOS arm64.</li>
-          <li><strong>Continued BCE &amp; LSP polish:</strong> Further reduce remaining bounds checks in serial row loops (e.g., PNG <code>unfilter</code>) and expand incremental <code>tamarin-lsp</code> features.</li>
+          <li><strong>Continued BCE &amp; LSP polish:</strong> Further reduce remaining bounds checks in serial row loops (e.g., PNG <code>unfilter</code>), add multi-level <code>o.inner.v.init()</code> (<code>5c</code>), and expand incremental <code>tamarin-lsp</code> features.</li>
           <li><strong>Self-hosting (deferred):</strong> Long-term exploration once the <code>1.x</code> compiler and ecosystem are mature.</li>
         </ul>
       </section>
